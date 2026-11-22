@@ -25,6 +25,8 @@
         <el-menu
           router
           :default-active="activeMenu"
+          :collapse="compactNavigation"
+          :collapse-transition="false"
           class="side-menu"
         >
           <!-- 动态渲染菜单 -->
@@ -97,7 +99,7 @@
 </template>
 
 <script setup>
-import { computed, markRaw, onErrorCaptured, ref, watch } from 'vue';
+import { computed, markRaw, onErrorCaptured, onMounted, onUnmounted, ref, watch } from 'vue';
 import {
   Platform,
   User,
@@ -132,6 +134,13 @@ import { BRAND } from '../constants/brand.js';
 const userStore = useUserStore();
 const router = useRouter();
 const route = useRoute();
+const compactScreen = window.matchMedia('(max-width: 640px)')
+const compactNavigation = ref(compactScreen.matches)
+function syncNavigation(event) {
+  compactNavigation.value = event.matches
+}
+onMounted(() => compactScreen.addEventListener('change', syncNavigation))
+onUnmounted(() => compactScreen.removeEventListener('change', syncNavigation))
 const pageRenderError = ref(null)
 const pageReloadToken = ref(0)
 const pageRenderKey = computed(() => `${route.fullPath}:${pageReloadToken.value}`)
@@ -446,6 +455,16 @@ export default {
 
 .page-wrapper::-webkit-scrollbar-thumb {
   background: transparent;
+}
+
+@media (max-width: 640px) {
+  .navbar { padding-inline: 12px; }
+  .user-area { gap: 6px; }
+  .username { display: none; }
+  .sidebar { width: 64px; flex-basis: 64px; }
+  .side-menu { padding: 12px 0 0; }
+  .sidebar-footer { display: none; }
+  .page-wrapper { padding: 12px; }
 }
 
 .page-render-error {

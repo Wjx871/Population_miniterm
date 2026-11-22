@@ -13,9 +13,9 @@
         <img src="/media/hero-illustration-v2.png" class="ill-img" alt="蓝色人口信息卡片三维插画" />
       </div>
       <div class="hero-actions">
-        <p class="actions-title">常用入口 <span>悬停展开</span></p>
+        <p class="actions-title">常用入口</p>
         <div class="action-card-stack" aria-label="常用入口">
-          <button v-for="(action, index) in heroActions" :key="action.label" type="button" class="action-card" :class="[`card-${index + 1}`, action.tone]" @click="runHeroAction(action)">
+          <button v-for="action in heroActions" :key="action.label" type="button" class="action-card" :class="action.tone" @click="runHeroAction(action)">
             <span class="card-glow"></span>
             <span class="card-top"><span class="icon-wrap"><el-icon :class="{ 'is-loading': action.refresh && refreshing }"><component :is="action.icon" /></el-icon></span><small>{{ action.kicker }}</small></span>
             <strong>{{ action.label }}</strong>
@@ -70,7 +70,7 @@ const quickActions=computed(()=>[{label:'人口综合查询',to:'/queries/compre
 const heroActions=computed(()=>[
   { label:'人口综合查询', kicker:'QUERY', description:'快速检索人口档案', icon:Search, to:'/queries/comprehensive', tone:'blue', permission:PERMISSIONS.POPULATION_VIEW },
   { label:'数据大屏', kicker:'INSIGHTS', description:'查看实时数据总览', icon:DataAnalysis, to:'/statistics/dashboard', tone:'teal', permission:PERMISSIONS.STATISTICS_VIEW },
-  { label:'刷新数据', kicker:'REFRESH', description:'同步当前工作台数据', icon:Refresh, tone:'violet', refresh:true },
+  { label:'刷新数据', kicker:'REFRESH', description:'同步工作台数据', icon:Refresh, tone:'violet', refresh:true },
 ].filter(action=>!action.permission || can(action.permission)))
 function runHeroAction(action){ if(action.refresh) return refresh(); if(action.to) router.push(action.to) }
 async function loadSummary(){const [overviewResult,chartsResult]=await Promise.allSettled([getDashboardOverview(),getDashboardCharts({days:30,regionLimit:8})]);const failure=[overviewResult,chartsResult].find(result=>result.status==='rejected');summaryError.value=failure?getApiErrorMessage(failure.reason,'首页统计加载失败，请稍后重试'):'';if(overviewResult.status==='fulfilled')Object.assign(overview,normalizeDashboardOverview(overviewResult.value));if(chartsResult.status==='fulfilled')Object.assign(charts,normalizeDashboardCharts(chartsResult.value))}
@@ -80,6 +80,7 @@ onMounted(refresh)
 </script>
 <style scoped>
 .dashboard-page {
+  container: dashboard / inline-size;
   display: flex;
   flex-direction: column;
   gap: 16px;
@@ -88,10 +89,10 @@ onMounted(refresh)
 /* 头部横幅 */
 .hero-banner {
   display: grid;
-  grid-template-columns: minmax(390px, 1fr) minmax(350px, 0.95fr) auto;
-  column-gap: 24px;
+  grid-template-columns: minmax(0, 1fr) minmax(0, .95fr) minmax(346px, 372px);
+  gap: 24px;
   align-items: center;
-  height: 230px;
+  min-height: 230px;
   padding: 24px 36px;
   border-radius: var(--radius-large);
   background:
@@ -104,10 +105,9 @@ onMounted(refresh)
 }
 
 .hero-content {
-  flex: 1;
+  min-width: 0;
   position: relative;
   z-index: 2;
-  transform: translateY(-36px);
 }
 
 .eyebrow {
@@ -154,9 +154,8 @@ onMounted(refresh)
 }
 
 .ill-img {
-  width: min(540px, 42vw);
-  max-width: none;
-  height: 246px;
+  width: min(540px, 100%);
+  height: 180px;
   object-fit: contain;
   opacity: .96;
   transform: translate(-8px, -31px) scaleX(1.16) scaleY(1.25);
@@ -165,31 +164,92 @@ onMounted(refresh)
   mask-image: linear-gradient(90deg, transparent 0%, #000 13%, #000 87%, transparent 100%);
 }
 
-/* 右侧常用入口：层叠卡牌，鼠标悬停时浮起并恢复强调色。 */
 .hero-actions {
   position: relative;
   z-index: 2;
-  width: 306px;
-  transform: translate(-2px, -8px);
+  min-width: 0;
 }
 
 .actions-title {
-  font-size: 13px;
-  color: #4b5563;
   margin: 0 0 12px 8px;
+  color: #4b5563;
+  font-size: 13px;
   font-weight: 500;
 }
-.actions-title span{font-size:11px;font-weight:400;color:#8b9bb2;margin-left:6px}.action-card-stack{position:relative;width:282px;height:145px;isolation:isolate}.action-card{position:absolute;left:22px;top:8px;width:236px;height:122px;overflow:hidden;display:flex;flex-direction:column;align-items:flex-start;border:1px solid rgba(213,224,239,.9);border-radius:15px;padding:13px 16px;background:rgba(248,251,255,.9);color:#18314d;text-align:left;font-family:inherit;cursor:pointer;box-shadow:0 10px 24px rgba(47,78,120,.11);transition:transform .5s cubic-bezier(.2,.8,.2,1),filter .5s ease,box-shadow .5s ease,border-color .35s ease;transform-origin:center bottom}.action-card::after{content:'';position:absolute;right:-35px;top:-40px;width:130px;height:130px;border-radius:50%;background:currentColor;opacity:.07}.card-1{z-index:1;transform:translate(-24px,-12px) rotate(-7deg);filter:grayscale(.85) saturate(.6)}.card-2{z-index:2;transform:translate(1px,2px) rotate(-3deg);filter:grayscale(.55) saturate(.78)}.card-3{z-index:3;transform:translate(27px,16px) rotate(1deg)}.action-card:hover{z-index:5;filter:none;border-color:rgba(255,255,255,.95);box-shadow:0 18px 32px rgba(32,69,119,.21)}.card-1:hover{transform:translate(-24px,-39px) rotate(-4deg)}.card-2:hover{transform:translate(1px,-25px) rotate(-1deg)}.card-3:hover{transform:translate(27px,-9px) rotate(2deg)}.action-card:focus-visible{outline:3px solid rgba(47,99,226,.32);outline-offset:3px}.card-top{position:relative;z-index:1;display:flex;align-items:center;gap:8px;width:100%}.icon-wrap{display:grid;place-items:center;width:29px;height:29px;border-radius:9px;background:rgba(255,255,255,.78);font-size:16px;box-shadow:inset 0 0 0 1px rgba(255,255,255,.7)}.card-top small{font-size:10px;letter-spacing:.12em;font-weight:700;opacity:.68}.action-card strong{position:relative;z-index:1;margin-top:10px;font-size:17px;line-height:1.1}.card-description{position:relative;z-index:1;margin-top:5px;color:#66809d;font-size:12px}.card-arrow{position:absolute;right:15px;bottom:12px;font-size:19px;transition:transform .25s}.action-card:hover .card-arrow{transform:translateX(5px)}.card-glow{position:absolute;inset:auto -34px -50px auto;width:118px;height:118px;border-radius:50%;background:currentColor;opacity:.1;filter:blur(7px)}.blue{color:#2869cb;background:linear-gradient(125deg,#eff6ff,#f9fcff)}.teal{color:#147d78;background:linear-gradient(125deg,#e8faf6,#f9fffd)}.violet{color:#6a55c9;background:linear-gradient(125deg,#f2efff,#fbfaff)}
+
+.action-card-stack {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 108px), 1fr));
+  gap: 10px;
+}
+
+.action-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  min-width: 0;
+  min-height: 112px;
+  padding: 12px 10px 27px;
+  overflow: hidden;
+  border: 1px solid rgba(213, 224, 239, .9);
+  border-radius: 13px;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  box-shadow: 0 10px 24px rgba(47, 78, 120, .11);
+  transition: transform .25s ease, box-shadow .25s ease, border-color .25s ease;
+}
+
+.action-card::after {
+  content: '';
+  position: absolute;
+  right: -35px;
+  top: -40px;
+  width: 130px;
+  height: 130px;
+  border-radius: 50%;
+  background: currentColor;
+  opacity: .07;
+}
+
+@media (hover: hover) and (prefers-reduced-motion: no-preference) {
+  .action-card:hover {
+    z-index: 2;
+    transform: translateY(-4px);
+    box-shadow: 0 14px 26px rgba(32, 69, 119, .18);
+  }
+}
+
+.action-card:focus-visible { outline: 3px solid rgba(47, 99, 226, .32); outline-offset: 3px; }
+.card-top { position: relative; z-index: 1; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
+.icon-wrap { display: grid; place-items: center; width: 29px; height: 29px; border-radius: 9px; background: rgba(255, 255, 255, .78); font-size: 16px; }
+.card-top small { font-size: 10px; letter-spacing: .08em; font-weight: 700; }
+.action-card strong, .card-description { position: relative; z-index: 1; overflow-wrap: anywhere; }
+.action-card strong { margin-top: 8px; font-size: 14px; line-height: 1.25; }
+.card-description { margin-top: 4px; color: #506b88; font-size: 11px; line-height: 1.4; }
+.card-arrow { position: absolute; right: 11px; bottom: 6px; font-size: 19px; }
+.card-glow { position: absolute; inset: auto -34px -50px auto; width: 118px; height: 118px; border-radius: 50%; background: currentColor; opacity: .1; filter: blur(7px); }
+.blue { color: #2869cb; background: linear-gradient(125deg, #eff6ff, #f9fcff); }
+.teal { color: #147d78; background: linear-gradient(125deg, #e8faf6, #f9fffd); }
+.violet { color: #6a55c9; background: linear-gradient(125deg, #f2efff, #fbfaff); }
 
 .stat-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));grid-auto-rows:115px;column-gap:20px;row-gap:18px;margin-top:3px}.content-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));grid-auto-rows:minmax(168px,auto);gap:16px;margin-top:-2px}.chart-card{padding:20px;border-radius:12px;background:#fff;border:none;box-shadow:0 4px 12px rgba(0,0,0,0.03);}.section-heading{display:flex;justify-content:space-between}.section-heading h2{font-size:15px;font-weight:600;color:#111827;}.section-heading p{font-size:12px;color:#6b7280;margin-top:4px}
 
-/* 横幅入口保持同一基线，避免遮挡中间插画；层叠交互由下方“常用入口”承担。 */
-.hero-actions{width:372px;transform:translate(-2px,-8px)}
-.action-card-stack{display:flex;width:372px;height:118px;gap:10px;align-items:stretch}
-.action-card{position:relative;left:auto;top:auto;width:calc((100% - 20px)/3);height:112px;min-width:0;padding:12px 11px;border-radius:13px;transform:none;filter:none}
-.card-1,.card-2,.card-3{z-index:auto;transform:none;filter:none}
-.action-card:hover,.card-1:hover,.card-2:hover,.card-3:hover{z-index:2;filter:none;transform:translateY(-8px)}
-.action-card strong{margin-top:8px;font-size:14px;white-space:nowrap}.card-description{margin-top:4px;font-size:11px;white-space:nowrap}.card-arrow{right:11px;bottom:9px}
+@container dashboard (max-width: 940px) {
+  .hero-banner { grid-template-columns: minmax(0, 1fr) minmax(346px, 1.45fr); padding-inline: 24px; }
+  .hero-illustration { display: none; }
+  .stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 
-@media(max-width:1280px){.hero-banner{grid-template-columns:minmax(300px,1fr) minmax(250px,.75fr) auto;padding-inline:28px}.ill-img{width:400px}.hero-actions,.action-card-stack{width:326px}.action-card{width:calc((100% - 16px)/3);padding-inline:9px}.stat-grid{grid-template-columns:repeat(2,minmax(0,1fr));grid-auto-rows:115px}}
-@media(max-width:900px){.hero-banner{display:flex;flex-direction:column;align-items:flex-start;gap:22px;height:auto;padding:26px}.hero-actions{width:100%;transform:none}.hero-illustration{display:none}.action-card-stack{width:100%;max-width:372px}.stat-grid,.content-grid{grid-template-columns:1fr}.stat-grid{grid-auto-rows:115px}}</style>
+@container dashboard (max-width: 660px) {
+  .hero-banner { grid-template-columns: minmax(0, 1fr); gap: 18px; padding: 20px; }
+  .hero-description { margin-bottom: 12px; }
+  .content-grid { grid-template-columns: minmax(0, 1fr); }
+}
+
+@container dashboard (max-width: 340px) {
+  .hero-banner { padding: 14px; }
+  .stat-grid { grid-template-columns: minmax(0, 1fr); }
+}
+</style>
