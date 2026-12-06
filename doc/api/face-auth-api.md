@@ -1,28 +1,38 @@
-# 人脸认证 API（R03，候选 v0.2）
+# 人脸认证 API（R04，候选 v0.2）
 
-接口以 [R00 施工契约](../course/face-auth/f0-construction-contract.md) §2 的公共 v0.2 候选为准，待张蕊与后端共同确认 v1.0。R03 默认关闭人脸真实能力，未接入推理或模板登记、更新、撤销、登录逻辑。原密码登录、登出与鉴权契约照常使用。
+接口以 [R00 施工契约](../course/face-auth/f0-construction-contract.md) §2 的公共 v0.2 候选为准，待张蕊与后端共同确认 v1.0。R04 实现本人状态、复验、登记、更新和撤销；登记、更新、复验默认关闭。正常 Profile 的公开人脸登录仍未实现。原密码登录、登出与鉴权契约照常使用。
 
 | 接口 | 身份与入参 | 正常 Profile | 隔离 `face-mock` |
 |---|---|---|---|
 | FAPI-01 `GET /api/me/face/status` | Bearer，无入参 | 查询本人主库模板状态 | 合成状态 |
 | FAPI-02 `POST /api/me/face/reauth` | Bearer，JSON `{purpose,currentPassword,consentAccepted,consentVersion}` | 当前密码复验、共享限频、一次性挑战和脱敏审计；功能关闭时返回 503 | 复验合成账号，返回内存挑战 |
-| FAPI-03 `POST /api/me/face/enroll` | Bearer，multipart | 合法请求 503 | 登记合成状态 |
-| FAPI-04 `POST /api/me/face/template/update` | Bearer，multipart | 合法请求 503；未注册旧 PUT | 更新合成模板版本 |
-| FAPI-05 `POST /api/me/face/revoke` | Bearer，JSON `{currentPassword}` | 合法请求 503 | 撤销合成状态，不退出 |
+| FAPI-03 `POST /api/me/face/enroll` | Bearer，multipart | 消费 ENROLL 挑战，推理通过后写入唯一有效模板；不可用时 503 | 登记合成状态 |
+| FAPI-04 `POST /api/me/face/template/update` | Bearer，multipart | 消费 UPDATE 挑战，推理通过后按版本更新；不可用时 503；未注册旧 PUT | 更新合成模板版本 |
+| FAPI-05 `POST /api/me/face/revoke` | Bearer，JSON `{currentPassword}` | 本人复验后原子撤销、清除模板字节；不依赖开关、推理或模板密钥 | 撤销合成状态，不退出 |
 | FAPI-06 `POST /api/auth/face/challenge` | 公开，JSON `{username}` | 合法请求 503 | 统一签发合成登录挑战 |
 | FAPI-07 `POST /api/auth/face/login` | 公开，multipart，加 `username` | 合法请求 503 | 仅允许隔离库的合成账号 `viewer` 取得既有 `LoginVO` |
 
-正常 Profile 的五个未实现业务路由不写模板、不消费挑战、不签发 JWT。HTTP 头和查询参数不能启用 Mock。除两个公开 **POST** 外，本人路由继续要求原有 JWT；过期、撤销或缺失 JWT 仍按原认证链返回 401（可能 `data=null`）。公开登录的 `401 FACE_AUTH_FAILED` 只表示本次登录失败，前端不要因此全局退出。本人密码不对返回 `422 REAUTH_FAILED`，不撤销 JWT。错误使用既有 `{code,message,data,timestamp}` 包装；限频返回 `data.retryAfterSeconds` 和 `Retry-After`。请求格式错误 400，上传大小超限 413。
+正常 Profile 的两条公开路由只校验请求，合法请求返回 503，不消费挑战或签发 JWT。HTTP 头和查询参数不能启用 Mock。本人路由继续要求原有 JWT；过期、撤销或缺失 JWT 仍按原认证链返回 401（可能 `data=null`）。隔离 Mock 及未来公开登录的 `401 FACE_AUTH_FAILED` 只表示本次登录失败，前端不要因此全局退出。本人密码不对返回 `422 REAUTH_FAILED`，保留有效 JWT。错误使用既有 `{code,message,data,timestamp}` 包装；限频返回 `data.retryAfterSeconds` 和 `Retry-After`。请求格式错误 400，上传大小超限 413。
 
-FAPI-01 只使用认证用户 ID；状态为 `NOT_ENROLLED`、`ACTIVE` 或 `REVOKED`。日期为 Unix 毫秒，未适用字段显式返回 null。仅 `SYSTEM_ADMIN` 受人脸登记和更新限制；只要已有 ACTIVE 模板，`canRevoke` 就为 true，包括服务停用和管理员遗留模板的场景。该字段表示契约规定的能力；R03 正常 Profile 的 FAPI-05 尚未实现。状态查询异常返回 503，不伪装成未登记。
+FAPI-01 只使用认证用户 ID；状态为 `NOT_ENROLLED`、`ACTIVE` 或 `REVOKED`。日期为 Unix 毫秒，未适用字段显式返回 null。仅 `SYSTEM_ADMIN` 受人脸登记和更新限制；只要已有 ACTIVE 模板，`canRevoke` 就为 true，包括服务停用和管理员遗留模板的场景。状态查询异常返回 503，不伪装成未登记。
 
-FAPI-02 的 `purpose` 仅接受 `ENROLL` 或 `UPDATE`。密码原样比对，须显式接受当前同意版本。挑战默认有效 120 秒，绑定本人、当前 JWT 会话及用途；更新还快照当前模板版本。只有挑战摘要和同意版本写库；登记/更新成功的同意记录留待后续业务事务。复验成功本身不改变模板。
+FAPI-02 的 `purpose` 仅接受 `ENROLL` 或 `UPDATE`。密码原样比对，须显式接受当前同意版本。挑战默认有效 120 秒，绑定本人、当前 JWT 会话及用途；更新还快照当前模板版本。挑战只存摘要和绑定信息，复验成功本身不改变模板。
+
+FAPI-03 每个账号最多一个 ACTIVE 模板；撤销后登记生成新的登记周期。FAPI-04 成功更新会替换密文、生成新的 `templateVersion`，并保留原 `enrolledAt`；并发或挑战版本不符返回 409。推理调用前挑战已经独立消费，推理或后续提交失败不会恢复挑战，原模板和同意记录保留。成功才提交模板、同意和脱敏审计。
+
+FAPI-05 每次都要原样复验当前密码、通过本人共享限频并重新检查账号和会话；`SYSTEM_ADMIN` 可以清理本人遗留模板。撤销会在同一事务清空密文、nonce、认证标签，撤回有效同意。重复撤销保留首次 `revokedAt`；未登记仍为 NOT_ENROLLED。撤销不注销 JWT。查询、撤销在推理或模板密钥不可用时仍可单独使用；两者均需要主库，撤销另需独立限频密钥。
 
 ## 上传与采样
 
-三条上传路由只接收 `multipart/form-data` 请求体，无查询参数。前端交由 `FormData` 生成 boundary。依次追加单值 `challengeId`、按采集顺序重复的 JPEG 文件 part `frames`；FAPI-07 另需单值 `username`。拒绝 `frames[]`、重复单值、未知字段、压缩请求和畸形 multipart。允许 3 至 8 帧，每帧最多 200 KiB，总请求（含边界）最多 3 MiB。R03 在内存校验媒体类型与 JPEG 魔数，尚不执行完整 JPEG 解码、像素尺寸或视觉核验。
+三条上传路由只接收 `multipart/form-data` 请求体，无查询参数。前端交由 `FormData` 生成 boundary。依次追加单值 `challengeId`、按采集顺序重复的 JPEG 文件 part `frames`；FAPI-07 另需单值 `username`。拒绝 `frames[]`、重复单值、未知字段、压缩请求和畸形 multipart。允许 3 至 8 帧，每帧最多 200 KiB，总请求（含边界）最多 3 MiB。Java 入口在内存校验媒体类型与 JPEG 魔数；完整解码、像素和视觉门禁由内网推理服务负责。
 
 挑战返回 `capturePolicy`，包括 `targetFrames`、`captureIntervalMs`、`maxFrames`、`maxWidth`、`maxHeight`、`maxFrameBytes` 和 `maxRequestBytes`。候选值 `6/500/8` 指目标 6 帧、间隔 500 ms、上限 8 帧；`8/750/8` 是另一联调用例。按正脸、规定动作、回正采集；显示可镜像，上传保持非镜像。重拍在未提交前可沿用挑战，提交后不要自动重放，失败或结果不明时按错误或重新查状态处理。策略启动校验拒绝目标小于 3、目标大于上限、上限大于 8 或间隔非正数。
+
+## 私有推理配置（仅获准环境）
+
+保持 `face.auth.enabled` 和 `face.auth.service-available` 默认 false。登记、更新及复验可用需要两个开关、好用的模板密钥，以及配置正确的私有客户端。客户端读取 `FACE_INFERENCE_BASE_URL`（HTTP(S) 源地址，不含路径、查询或凭证）、`FACE_INTERNAL_TOKEN`、`FACE_INFERENCE_CONNECT_TIMEOUT_MS`（默认 1500）、`FACE_INFERENCE_READ_TIMEOUT_MS`（默认 5000，含响应体）。`FACE_MODEL_BUNDLE_VERSION`、`FACE_PREPROCESS_VERSION`、`FACE_POLICY_VERSION` 要与推理端完全一致；R04 默认值仅为候选占位，不能据此宣告真实模型通过。
+
+启用实际私有客户端时须在 JVM 启动参数加 `-Djdk.httpclient.disableRetryConnect=true`。JDK 按进程读取此开关；未设时客户端不可用，应用不在运行中修改全局属性。客户端不跟随重定向、不重放请求体，且不透传浏览器 JWT。隐藏响应内部 ID、模型分数和向量；不可识别的报文、版本错配、连接或推理不可用返回公开 503。批准使用真实库和模型前继续用下面的隔离 Mock。
 
 ## 启动隔离联调
 

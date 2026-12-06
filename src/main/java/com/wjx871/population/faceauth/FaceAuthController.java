@@ -20,6 +20,7 @@ import org.springframework.web.bind.annotation.RestController;
 class FaceAuthController {
     private final FaceStatusService statuses;
     private final FaceReauthService reauth;
+    private final FaceLifecycleService lifecycle;
     private final FaceMultipartValidator multipart;
     private final FaceAuthProperties properties;
     private final ObjectProvider<FaceMockShell> mockShell;
@@ -50,9 +51,12 @@ class FaceAuthController {
     }
 
     @PostMapping(path = "/api/me/face/revoke", consumes = MediaType.APPLICATION_JSON_VALUE)
-    ApiResponse<FaceStatus> revoke(@AuthenticationPrincipal AuthenticatedUser user, @RequestBody JsonNode body) {
+    ApiResponse<FaceStatus> revoke(@AuthenticationPrincipal AuthenticatedUser user, HttpServletRequest request,
+            @RequestBody JsonNode body) {
+        var session = FaceSessionBinding.require(request);
         String password = FaceInputs.revoke(body);
-        return ApiResponse.ok(requireShell().revoke(user, password));
+        FaceMockShell mock = mockShell.getIfAvailable();
+        return ApiResponse.ok(mock == null ? lifecycle.revoke(user, session, password) : mock.revoke(user, password));
     }
 
     @PostMapping(path = "/api/auth/face/challenge", consumes = MediaType.APPLICATION_JSON_VALUE)
@@ -74,8 +78,8 @@ class FaceAuthController {
         var session = FaceSessionBinding.require(request);
         FaceMockShell mock = mockShell.getIfAvailable();
         var upload = multipart.read(request, false, capturePolicy(mock));
-        if (mock == null) throw unavailable();
-        return ApiResponse.ok(mock.submit(user, session, purpose, upload.challengeId()));
+        return ApiResponse.ok(mock == null ? lifecycle.submit(user, session, purpose, upload)
+                : mock.submit(user, session, purpose, upload.challengeId()));
     }
 
     private FaceCapturePolicy capturePolicy(FaceMockShell mock) {

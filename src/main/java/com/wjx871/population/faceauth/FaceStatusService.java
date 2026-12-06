@@ -15,10 +15,14 @@ class FaceStatusService {
     private final FaceAuthAvailability availability;
 
     FaceStatus status(AuthenticatedUser user) {
-        boolean restricted = restricted(user.roleCode());
+        return status(user.userId(), user.roleCode());
+    }
+
+    FaceStatus status(long userId, String roleCode) {
+        boolean restricted = restricted(roleCode);
         boolean available = availability.available();
         try {
-            var row = templates.selectStatus(user.userId());
+            var row = templates.selectStatus(userId);
             if (row == null) {
                 return FaceStatus.of(FaceStatus.TemplateStatus.NOT_ENROLLED, null, null, null,
                         null, restricted, available, properties.consent());

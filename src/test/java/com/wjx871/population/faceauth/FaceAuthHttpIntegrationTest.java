@@ -14,6 +14,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.wjx871.population.auth.AuthService;
+import com.wjx871.population.faceauth.inference.FaceInferenceClient;
 import com.wjx871.population.security.JwtService;
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
@@ -33,6 +34,7 @@ import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
@@ -53,9 +55,11 @@ class FaceAuthHttpIntegrationTest {
     @Autowired ObjectMapper json;
     @Autowired FaceAuthProperties settings;
     @Autowired PasswordEncoder passwords;
+    @MockitoBean FaceInferenceClient inference;
 
     @BeforeEach
     void reset() {
+        when(inference.isConfigured()).thenReturn(true);
         db.update("DELETE FROM face_challenge");
         db.update("DELETE FROM face_template");
         db.update("DELETE FROM face_rate_limit");
@@ -212,8 +216,7 @@ class FaceAuthHttpIntegrationTest {
     }
 
     @Test
-    void normalProfileShellsCannotBeEnabledByRequestAndDoNotWriteOrSign() throws Exception {
-        enable();
+    void normalProfileCannotBeEnabledByRequestAndPublicShellsDoNotWriteOrSign() throws Exception {
         String token = token("viewer");
         for (String route : new String[]{"enroll", "template/update"}) {
             error(mvc.perform(upload(BASE + route, null).header("Authorization", token)
@@ -223,7 +226,7 @@ class FaceAuthHttpIntegrationTest {
         }
         error(mvc.perform(post(BASE + "revoke").header("Authorization", token)
                 .contentType(MediaType.APPLICATION_JSON).content("{\"currentPassword\":\"fixture\"}")),
-                503, "FACE_SERVICE_UNAVAILABLE");
+                422, "REAUTH_FAILED");
         error(mvc.perform(post("/api/auth/face/challenge").header("Authorization", "Bearer invalid.jwt")
                 .contentType(MediaType.APPLICATION_JSON).content("{\"username\":\"viewer\"}")),
                 503, "FACE_SERVICE_UNAVAILABLE");
@@ -304,12 +307,16 @@ class FaceAuthHttpIntegrationTest {
     }
 
     static MockHttpServletRequestBuilder upload(String path, String username, String frame, String id) {
+        return upload(path, username, frame, id, 3);
+    }
+
+    static MockHttpServletRequestBuilder upload(String path, String username, String frame, String id, int frameCount) {
         var body = new ByteArrayOutputStream();
         write(body, "--r03\r\nContent-Disposition: form-data; name=\"challengeId\"\r\n\r\n" + id + "\r\n");
         if (username != null) {
             write(body, "--r03\r\nContent-Disposition: form-data; name=\"username\"\r\n\r\n" + username + "\r\n");
         }
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < frameCount; i++) {
             write(body, "--r03\r\nContent-Disposition: form-data; name=\"" + frame + "\"; filename=\"fixture.jpg\""
                     + "\r\nContent-Type: image/jpeg\r\n\r\n");
             body.writeBytes(new byte[]{(byte) 0xff, (byte) 0xd8, (byte) 0xff, (byte) 0xd9});

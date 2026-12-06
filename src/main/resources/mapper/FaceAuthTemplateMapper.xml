@@ -11,6 +11,14 @@
         </constructor>
     </resultMap>
 
+    <resultMap id="activeRow" type="com.wjx871.population.faceauth.FaceAuthTemplateMapper$ActiveRow">
+        <constructor>
+            <idArg column="template_id" javaType="java.lang.Long"/>
+            <arg column="template_version" javaType="java.lang.String"/>
+            <arg column="row_version" javaType="java.lang.Long"/>
+        </constructor>
+    </resultMap>
+
     <!-- One current snapshot: ACTIVE wins over every historical REVOKED row. -->
     <select id="selectStatus" resultMap="statusRow">
         SELECT status, enrolled_at, updated_at, revoked_at, template_version
@@ -23,4 +31,62 @@
     <select id="selectActiveVersion" resultType="string">
         SELECT template_version FROM face_template WHERE active_user_id = #{userId}
     </select>
+
+    <select id="lockActive" resultMap="activeRow" flushCache="true" useCache="false">
+        SELECT template_id, template_version, row_version
+        FROM face_template
+        WHERE active_user_id = #{userId}
+        FOR UPDATE
+    </select>
+
+    <insert id="insertActive">
+        INSERT INTO face_template (
+            user_id, template_version, status, embedding_ciphertext, aes_nonce, aes_tag,
+            key_version, aad_version, model_version, preprocess_version, policy_version,
+            consent_version, enrolled_at, updated_at
+        ) VALUES (
+            #{write.userId}, #{write.templateVersion}, 'ACTIVE',
+            #{write.payload.ciphertext}, #{write.payload.nonce}, #{write.payload.tag},
+            #{write.payload.keyVersion}, #{write.payload.aadVersion}, #{write.modelVersion},
+            #{write.preprocessVersion}, #{write.policyVersion}, #{write.consentVersion},
+            #{write.writtenAt}, #{write.writtenAt}
+        )
+    </insert>
+
+    <update id="updateActive">
+        UPDATE face_template
+        SET template_version = #{write.templateVersion},
+            embedding_ciphertext = #{write.payload.ciphertext},
+            aes_nonce = #{write.payload.nonce},
+            aes_tag = #{write.payload.tag},
+            key_version = #{write.payload.keyVersion},
+            aad_version = #{write.payload.aadVersion},
+            model_version = #{write.modelVersion},
+            preprocess_version = #{write.preprocessVersion},
+            policy_version = #{write.policyVersion},
+            consent_version = #{write.consentVersion},
+            updated_at = #{write.writtenAt},
+            row_version = row_version + 1
+        WHERE template_id = #{expected.templateId}
+          AND active_user_id = #{write.userId}
+          AND status = 'ACTIVE'
+          AND template_version = #{expected.templateVersion}
+          AND row_version = #{expected.rowVersion}
+    </update>
+
+    <update id="revokeActive">
+        UPDATE face_template
+        SET status = 'REVOKED',
+            embedding_ciphertext = NULL,
+            aes_nonce = NULL,
+            aes_tag = NULL,
+            revoked_at = #{revokedAt},
+            updated_at = #{revokedAt},
+            row_version = row_version + 1
+        WHERE template_id = #{expected.templateId}
+          AND active_user_id = #{userId}
+          AND status = 'ACTIVE'
+          AND template_version = #{expected.templateVersion}
+          AND row_version = #{expected.rowVersion}
+    </update>
 </mapper>

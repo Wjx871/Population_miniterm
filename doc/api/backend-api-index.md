@@ -1,10 +1,11 @@
 # Backend V1 API 总索引
 
-所有响应使用 `ApiResponse<T>`；除登录和健康检查外均需 Bearer JWT。以下为正式模块入口，细节以关联文档和 Controller 为准。
+业务响应使用 `ApiResponse<T>`；除登录、健康检查和标注为公开的路由外均需 Bearer JWT。以下为模块入口，细节以关联文档和 Controller 为准。
 
 | 模块 | 正式入口 | 详细文档 |
 |---|---|---|
 | 认证 | `/api/auth/login`,`/me`,`/logout` | [auth-rbac-api.md](auth-rbac-api.md) |
+| 人脸认证（v0.2 候选，采集与推理默认关闭） | 本人 `/api/me/face/*`；公开 POST `/api/auth/face/challenge`、`/api/auth/face/login` 正常 Profile 暂返回 503 | [face-auth-api.md](face-auth-api.md) |
 | 用户、角色、权限 | 当前用户信息及初始化 RBAC；V1 无在线管理 CRUD | [auth-rbac-api.md](auth-rbac-api.md) |
 | 人口 | `/api/persons` | [household-master-data-api.md](household-master-data-api.md) |
 | 家庭户、成员、户主 | `/api/households` | [household-master-data-api.md](household-master-data-api.md) |

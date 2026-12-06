@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.wjx871.population.faceauth.FaceAuthUserLockMapper">
+    <resultMap id="userRow" type="com.wjx871.population.faceauth.FaceAuthUserLockMapper$UserRow">
+        <constructor>
+            <arg column="role_id" javaType="java.lang.Long"/>
+            <arg column="status" javaType="java.lang.String"/>
+            <arg column="password_hash" javaType="java.lang.String"/>
+        </constructor>
+    </resultMap>
+
+    <resultMap id="roleRow" type="com.wjx871.population.faceauth.FaceAuthUserLockMapper$RoleRow">
+        <constructor>
+            <arg column="role_code" javaType="java.lang.String"/>
+            <arg column="status" javaType="java.lang.String"/>
+        </constructor>
+    </resultMap>
+
+    <select id="lockUser" resultMap="userRow" flushCache="true" useCache="false">
+        SELECT role_id, status, password_hash FROM sys_user WHERE user_id = #{userId} FOR UPDATE
+    </select>
+
+    <select id="lockRole" databaseId="mysql" resultMap="roleRow" flushCache="true" useCache="false">
+        SELECT role_code, status FROM sys_role WHERE role_id = #{roleId} FOR SHARE
+    </select>
+
+    <select id="lockRole" databaseId="h2" resultMap="roleRow" flushCache="true" useCache="false">
+        SELECT role_code, status FROM sys_role WHERE role_id = #{roleId} FOR UPDATE
+    </select>
+</mapper>
