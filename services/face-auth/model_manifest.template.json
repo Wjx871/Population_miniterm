@@ -1,0 +1,31 @@
+{
+  "modelBundleVersion": "PENDING_VERIFICATION",
+  "policyVersion": "PENDING_VERIFICATION",
+  "preprocessVersion": "r01-bgr112-sface-native-v1",
+  "models": [
+    {
+      "role": "yunet",
+      "filename": "face_detection_yunet_2023mar.onnx",
+      "sha256": "PENDING_VERIFICATION",
+      "sizeBytes": "PENDING_VERIFICATION",
+      "inputSpec": {
+        "layout": "HWC",
+        "dtype": "uint8",
+        "colorOrder": "BGR",
+        "shape": [null, null, 3]
+      }
+    },
+    {
+      "role": "sface",
+      "filename": "face_recognition_sface_2021dec.onnx",
+      "sha256": "PENDING_VERIFICATION",
+      "sizeBytes": "PENDING_VERIFICATION",
+      "inputSpec": {
+        "layout": "HWC",
+        "dtype": "uint8",
+        "colorOrder": "BGR",
+        "shape": [112, 112, 3]
+      }
+    }
+  ]
+}
