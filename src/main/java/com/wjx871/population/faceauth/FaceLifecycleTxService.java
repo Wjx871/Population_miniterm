@@ -22,6 +22,7 @@ import java.util.UUID;
 import lombok.RequiredArgsConstructor;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -40,7 +41,7 @@ public class FaceLifecycleTxService {
     private final FaceAuthAuditService audit;
     private final Clock clock;
 
-    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    @Transactional(propagation = Propagation.REQUIRES_NEW, isolation = Isolation.READ_COMMITTED)
     public FaceStatus storeTemplate(AuthenticatedUser user, VerifiedSession session,
             ConsumedFaceChallenge consumed, FaceInferenceResult result) {
         requireUnexpired(session);
@@ -55,7 +56,6 @@ public class FaceLifecycleTxService {
         if (FaceStatusService.restricted(role.roleCode())) {
             throw new FaceAuthException(FaceErrorCode.FACE_FORBIDDEN);
         }
-        requireActiveSession(session);
         if (!availability.available()) {
             throw unavailable();
         }
@@ -64,7 +64,7 @@ public class FaceLifecycleTxService {
             throw new FaceAuthException(FaceErrorCode.CONSENT_CHANGED);
         }
         var active = templates.lockActive(userId);
-        requireUnexpired(session);
+        requireActiveSession(session);
         if (enroll ? active != null
                 : active == null || !active.templateVersion().equals(consumed.expectedTemplateVersion())) {
             throw conflict();
@@ -95,7 +95,7 @@ public class FaceLifecycleTxService {
         return statuses.status(userId, role.roleCode());
     }
 
-    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    @Transactional(propagation = Propagation.REQUIRES_NEW, isolation = Isolation.READ_COMMITTED)
     public FaceStatus revoke(AuthenticatedUser user, VerifiedSession session, String verifiedHash) {
         requireUnexpired(session);
         long userId = user.userId();

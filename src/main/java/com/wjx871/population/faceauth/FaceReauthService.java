@@ -1,9 +1,11 @@
 package com.wjx871.population.faceauth;
 
 import com.wjx871.population.auth.AuthMapper;
+import com.wjx871.population.cache.StrictRedisException;
 import com.wjx871.population.faceauth.ratelimit.FaceRateLimitService;
 import com.wjx871.population.security.AuthenticatedUser;
 import com.wjx871.population.security.JwtAuthenticationFilter.VerifiedSession;
+import com.wjx871.population.security.RevocationStoreUnavailableException;
 import com.wjx871.population.security.TokenRevocationService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.dao.DataAccessException;
@@ -50,7 +52,7 @@ class FaceReauthService {
                 throw new FaceAuthException(FaceErrorCode.AUTH_REQUIRED);
             }
             return issuer.issue(user.userId(), FaceSessionBinding.hashJti(session), body.purpose(), body.consentVersion());
-        } catch (DataAccessException | TransactionException e) {
+        } catch (DataAccessException | TransactionException | RevocationStoreUnavailableException | StrictRedisException e) {
             throw new FaceAuthException(FaceErrorCode.FACE_SERVICE_UNAVAILABLE);
         }
     }

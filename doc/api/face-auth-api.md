@@ -38,6 +38,8 @@ FAPI-07 沿用相同用户名规范和独立的登录尝试限频桶，要求挑
 
 启用实际私有客户端时须在 JVM 启动参数加 `-Djdk.httpclient.disableRetryConnect=true`。JDK 按进程读取此开关；未设时客户端不可用，应用不在运行中修改全局属性。客户端不跟随重定向、不重放请求体，且不透传浏览器 JWT。隐藏响应内部 ID、模型分数和向量；不可识别的报文、版本错配、连接或推理不可用返回公开 503。批准使用真实库和模型前继续用下面的隔离 Mock。
 
+使用 `security.jwt.revocation.mode=DURABLE_DB_REQUIRED` 时，T2 持有主库连接，权威 JWT 撤销查询会挂起 T2 另取一条主库连接。每实例按 `spring.datasource.hikari.maximum-pool-size >= 2 × 峰值并发 T2 + 其他主库流量余量` 规划，余量须覆盖密码登录、过滤链、限频、审计和后台任务。该预算以受外部约束的 T2 并发上限为前提；上线前须用隔离 MySQL 复测。等待私有推理 HTTP 时不占用 T1/T2 的主库连接。
+
 ## 启动隔离联调
 
 从仓库根目录在 PowerShell 7 启动。仅在本机回环地址运行，使用测试 classpath 的独立内存 H2 和已有合成账号；每次启动生成专用签名密钥。这里无需任何真实数据库、Redis、Python 推理服务或模型。
