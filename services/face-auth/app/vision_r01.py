@@ -263,6 +263,31 @@ def select_best_frontal_frame(frames: Sequence[R01FrameAnalysis]) -> R01FrameAna
     )
 
 
+def analyze_frame_quality(
+    detector: Detector, i: int, frame: np.ndarray, policy: QualityPolicy,
+) -> R01FrameAnalysis:
+    """Detect and evaluate basic quality without ruling out a turned pose."""
+    detections = detector.detect(frame)
+    if len(detections) != 1:
+        return R01FrameAnalysis(i, error_code="MULTI_FACE" if detections else "NO_FACE")
+    face = detections[0]
+    try:
+        metrics = _frame_metrics(frame, face, policy)
+    except FaceAnalyzeError as error:
+        if error.code != "LOW_QUALITY":
+            raise
+        return R01FrameAnalysis(i, face, error_code=error.code)
+    passed = (
+        face.score >= policy.min_detection_score
+        and min(face.bbox[2:]) >= policy.min_face_side_px
+        and metrics.face_ratio >= policy.min_face_ratio
+        and metrics.blur_var >= policy.min_blur_var
+        and policy.min_brightness <= metrics.brightness <= policy.max_brightness
+        and not metrics.out_of_bounds
+    )
+    return R01FrameAnalysis(i, face, metrics, None if passed else "LOW_QUALITY")
+
+
 class R01Vision:
     def __init__(
         self, detector: Detector, recognizer: Recognizer, quality: QualityPolicy = QualityPolicy(),
@@ -271,30 +296,11 @@ class R01Vision:
         self._recognizer = recognizer
         self._quality = quality
 
-    def _analyze_frame(self, i: int, frame: np.ndarray) -> R01FrameAnalysis:
-        detections = self._detector.detect(frame)
-        if len(detections) != 1:
-            return R01FrameAnalysis(i, error_code="MULTI_FACE" if detections else "NO_FACE")
-        face = detections[0]
-        policy = self._quality
-        try:
-            metrics = _frame_metrics(frame, face, policy)
-        except FaceAnalyzeError as error:
-            if error.code != "LOW_QUALITY":
-                raise
-            return R01FrameAnalysis(i, face, error_code=error.code)
-        passed = (
-            face.score >= policy.min_detection_score
-            and min(face.bbox[2:]) >= policy.min_face_side_px
-            and metrics.face_ratio >= policy.min_face_ratio
-            and metrics.blur_var >= policy.min_blur_var
-            and policy.min_brightness <= metrics.brightness <= policy.max_brightness
-            and not metrics.out_of_bounds
-        )
-        return R01FrameAnalysis(i, face, metrics, None if passed else "LOW_QUALITY")
-
     def analyze(self, frames: Sequence[np.ndarray]) -> R01SequenceResult:
-        analyzed = tuple(self._analyze_frame(i, frame) for i, frame in enumerate(frames))
+        analyzed = tuple(
+            analyze_frame_quality(self._detector, i, frame, self._quality)
+            for i, frame in enumerate(frames)
+        )
         # Never select a different frame to hide a second face in this sequence.
         if any(frame.error_code == "MULTI_FACE" for frame in analyzed):
             raise FaceAnalyzeError("MULTI_FACE")

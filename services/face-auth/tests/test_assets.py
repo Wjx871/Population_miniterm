@@ -35,7 +35,7 @@ def bundle(tmp_path, monkeypatch):
         manifest_path=None,
         model_bundle_version="fixture-bundle-1",
         policy_version="fixture-policy-1",
-        preprocess_version="r01-bgr112-sface-native-v1",
+        preprocess_version="r02-bgr112-sface-minifas80-v1",
         ort_intra_op_threads=2,
         ort_inter_op_threads=1,
     )
@@ -46,7 +46,12 @@ def bundle(tmp_path, monkeypatch):
         "models": [],
     }
     files = {}
-    for role, shape in [("yunet", [None, None, 3]), ("sface", [112, 112, 3])]:
+    for role, layout, dtype, shape in [
+        ("yunet", "HWC", "uint8", [None, None, 3]),
+        ("sface", "HWC", "uint8", [112, 112, 3]),
+        ("minifasnet_v1se", "NCHW", "float32", [1, 3, 80, 80]),
+        ("minifasnet_v2", "NCHW", "float32", [1, 3, 80, 80]),
+    ]:
         # Invalid protobuf field tag followed by arbitrary bytes. Not ONNX.
         blob = b"\xff\xff\x00 opaque fixture: " + role.encode("ascii")
         file = root / f"{role}.onnx"
@@ -58,8 +63,8 @@ def bundle(tmp_path, monkeypatch):
             "sha256": hashlib.sha256(blob).hexdigest(),
             "sizeBytes": len(blob),
             "inputSpec": {
-                "layout": "HWC",
-                "dtype": "uint8",
+                "layout": layout,
+                "dtype": dtype,
                 "colorOrder": "BGR",
                 "shape": shape,
             },
@@ -84,10 +89,90 @@ def _expect(bundle, code, *, expect_load=False):
 
 def test_approved_shape_passes_all_assets_to_cpu_loader(bundle):
     assert AssetVerifier(bundle.cfg, session_factory=bundle.factory).verify() == bundle.files
-    assert bundle.factory.call_count == 2
+    assert bundle.factory.call_count == 4
     for call, file in zip(bundle.factory.call_args_list, bundle.files.values(), strict=True):
         assert call.args == (file,)
         assert call.kwargs == {"intra_threads": 2, "inter_threads": 1}
+
+
+def test_verified_sessions_are_returned_for_all_roles_without_reload(bundle):
+    sessions = {
+        role: SimpleNamespace(get_providers=lambda: ["CPUExecutionProvider"])
+        for role in bundle.files
+    }
+    bundle.factory.side_effect = list(sessions.values())
+    paths, loaded = AssetVerifier(bundle.cfg, session_factory=bundle.factory).verify_with_sessions()
+    assert paths == bundle.files
+    assert loaded.keys() == sessions.keys()
+    assert all(loaded[role] is session for role, session in sessions.items())
+    assert bundle.factory.call_count == 4
+
+
+def test_r01_two_role_manifest_cannot_be_ready(bundle):
+    bundle.manifest["models"] = bundle.manifest["models"][:2]
+    _write_manifest(bundle)
+    _expect(bundle, "MANIFEST_INVALID")
+
+
+def test_checked_in_template_declares_all_roles_but_is_not_runnable(bundle):
+    template = Path(__file__).resolve().parents[1] / "model_manifest.template.json"
+    raw = template.read_text(encoding="utf-8")
+    manifest = json.loads(raw)
+    assert manifest["modelBundleVersion"] == manifest["policyVersion"] == "PENDING_VERIFICATION"
+    assert manifest["preprocessVersion"] == bundle.cfg.preprocess_version
+    assert {
+        model["role"]: model["inputSpec"] for model in manifest["models"]
+    } == {
+        model["role"]: model["inputSpec"] for model in bundle.manifest["models"]
+    }
+    assert all(
+        model["sha256"] == model["sizeBytes"] == "PENDING_VERIFICATION"
+        for model in manifest["models"]
+    )
+    (bundle.root / "manifest.json").write_text(raw, encoding="utf-8")
+    _expect(bundle, "MANIFEST_INVALID")
+
+
+@pytest.mark.parametrize("bad_role", ["minifasnet_v1se", "anti-spoof-mn3", "MINIFASNET_V2", {}])
+def test_missing_duplicate_or_unknown_pad_role(bundle, bad_role):
+    bundle.manifest["models"][3]["role"] = bad_role
+    _write_manifest(bundle)
+    _expect(bundle, "MANIFEST_INVALID")
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("shape", [1, 3, 112, 112]),
+        ("shape", [True, 3, 80, 80]),
+        ("colorOrder", "RGB"),
+        ("layout", "NHWC"),
+        ("dtype", "uint8"),
+    ],
+)
+def test_pad_input_spec_requires_exact_nchw_bgr80_float32(bundle, key, value):
+    bundle.manifest["models"][3]["inputSpec"][key] = value
+    _write_manifest(bundle)
+    _expect(bundle, "MANIFEST_INVALID")
+
+
+@pytest.mark.parametrize(("key", "value", "expected"), [
+    ("filename", "missing.onnx", "MODEL_MISSING"),
+    ("filename", "minifasnet_v2.pth", "MODEL_PATH_INVALID"),
+    ("sizeBytes", 1, "MODEL_SIZE_MISMATCH"),
+    ("sha256", hashlib.sha256(b"mismatched opaque blob").hexdigest(), "MODEL_HASH_MISMATCH"),
+])
+def test_final_pad_role_must_be_verified_before_loading_any_model(bundle, key, value, expected):
+    bundle.manifest["models"][3][key] = value
+    _write_manifest(bundle)
+    _expect(bundle, expected)
+
+
+def test_last_pad_session_must_initialize_before_any_results_are_returned(bundle):
+    cpu = bundle.factory.return_value
+    bundle.factory.side_effect = [cpu, cpu, cpu, RuntimeError("private path or data")]
+    _expect(bundle, "CPU_RUNTIME_FAILED", expect_load=True)
+    assert bundle.factory.call_count == 4
 
 
 def test_missing_manifest(bundle):

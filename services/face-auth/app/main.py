@@ -1,13 +1,12 @@
-"""Authenticated private HTTP endpoints for R01."""
+"""Authenticated private HTTP endpoints for R02."""
 
-from collections.abc import Callable, Mapping
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
 import hmac
 import logging
 from threading import BoundedSemaphore
 from time import monotonic_ns
-from types import MappingProxyType
 from typing import Any
 from uuid import uuid4
 
@@ -21,45 +20,45 @@ from .errors import (
     ERROR_HTTP_STATUS, OPTIONAL_REQUEST_ID, FaceAnalyzeError, build_reject_body, valid_identifier,
 )
 from .image_io import decode_jpeg
+from .liveness_r02 import LIVENESS_POLICY_VERSION, PREPROCESS_VERSION, R02FacePipeline
 from .multipart_parser import parse_multipart
-from .vision_r01 import PREPROCESS_VERSION, R01Vision, SFaceRecognizer, YuNetDetector, validate_embedding
+from .pad_r02 import PAD_POLICY_VERSION, PREPROCESS_VERSION as PAD_PREPROCESS_VERSION, MiniFasNetPassiveEvaluator
+from .vision_r01 import SFaceRecognizer, YuNetDetector, validate_embedding
 
 _LOG = logging.getLogger("face_auth")
 _LIVENESS_KEYS = frozenset({"activePassed", "passivePassed", "continuityPassed"})
 
 
-@dataclass(frozen=True, slots=True)
-class R01Runtime:
-    """Explicit injection seam; the production loader never supplies a liveness evaluator."""
-
-    vision: R01Vision | None = None
-    liveness_evaluator: Callable[[Mapping[str, str], tuple[Any, ...]], Mapping[str, bool]] | None = None
-
-    @property
-    def ready(self) -> bool:
-        return self.vision is not None
-
-
-def _load_cpu_runtime(config: FaceAuthConfig) -> R01Runtime:
+def _load_cpu_runtime(config: FaceAuthConfig) -> R02FacePipeline | None:
     if config.manifest_path is None:
         _LOG.warning("FACE_ASSET_MANIFEST_NOT_CONFIGURED")
-        return R01Runtime()
-    if config.preprocess_version != PREPROCESS_VERSION:
+        return None
+    if config.preprocess_version != PREPROCESS_VERSION or config.preprocess_version != PAD_PREPROCESS_VERSION:
         _LOG.warning("FACE_PREPROCESS_NOT_SUPPORTED")
-        return R01Runtime()
+        return None
+    if config.policy_version != LIVENESS_POLICY_VERSION or config.policy_version != PAD_POLICY_VERSION:
+        _LOG.warning("FACE_POLICY_NOT_SUPPORTED")
+        return None
     try:
         import cv2
 
         cv2.setNumThreads(config.ort_intra_op_threads)
-        cv2.setLogLevel(0)  # Native diagnostics can contain local file paths.
-        paths = AssetVerifier(config).verify()
-        return R01Runtime(R01Vision(YuNetDetector(paths["yunet"]), SFaceRecognizer(paths["sface"])))
+        set_log_level = getattr(cv2, "setLogLevel", None)
+        if set_log_level is not None:
+            set_log_level(0)
+        paths, sessions = AssetVerifier(config).verify_with_sessions()
+        passive = MiniFasNetPassiveEvaluator.from_sessions(
+            sessions["minifasnet_v1se"], sessions["minifasnet_v2"],
+        )
+        return R02FacePipeline(
+            YuNetDetector(paths["yunet"]), SFaceRecognizer(paths["sface"]), passive,
+        )
     except AssetVerificationError as error:
         _LOG.warning("FACE_ASSET_VERIFICATION_FAILED reason=%s", error.code)
-        return R01Runtime()
+        return None
     except Exception:
         _LOG.warning("FACE_CPU_RUNTIME_INITIALIZATION_FAILED")
-        return R01Runtime()
+        return None
 
 
 def _reject(code: str, request_id: str | None = None) -> JSONResponse:
@@ -78,26 +77,17 @@ def _matches_token(request: Request, expected: str) -> bool:
 
 
 def _run_analysis(
-    runtime: R01Runtime, config: FaceAuthConfig, metadata: dict[str, str],
-    frames: tuple[bytes, ...], started: int, *, test_runtime_injected: bool,
+    pipeline: R02FacePipeline, config: FaceAuthConfig, metadata: dict[str, str],
+    frames: tuple[bytes, ...], started: int,
 ) -> dict[str, Any]:
     parsed = tuple(decode_jpeg(frame, config) for frame in frames)
-    if runtime.vision is None:
-        raise FaceAnalyzeError("SERVICE_NOT_READY")
-    vision_result = runtime.vision.analyze(parsed)
+    vision_result = pipeline.analyze(parsed, metadata["expectedAction"])
     index = vision_result.selected_frame_index
     if type(index) is not int or not 0 <= index < len(parsed):
         raise FaceAnalyzeError("INTERNAL_ERROR")
     embedding = list(validate_embedding(vision_result.embedding))
 
-    if not test_runtime_injected or runtime.liveness_evaluator is None:
-        _LOG.info("PAD_NOT_IMPLEMENTED_IN_R01")
-        raise FaceAnalyzeError("SERVICE_NOT_READY")
-    liveness = runtime.liveness_evaluator(MappingProxyType(metadata), parsed)
-    if not isinstance(liveness, Mapping) or set(liveness) != _LIVENESS_KEYS:
-        raise FaceAnalyzeError("INTERNAL_ERROR")
-    if any(liveness[key] is not True for key in _LIVENESS_KEYS):
-        raise FaceAnalyzeError("LIVENESS_FAILED")
+    # The pipeline returns only after all five gates pass. Other paths raise.
     return {
         "status": "PASS",
         "requestId": metadata["requestId"],
@@ -112,16 +102,31 @@ def _run_analysis(
     }
 
 
-def create_app(config: FaceAuthConfig, runtime: R01Runtime | None = None) -> FastAPI:
+def _observe_result(future: asyncio.Future) -> None:
+    # A timed-out/disconnected request can leave a worker finishing in the
+    # background. Observe any late exception without rendering its content.
+    if not future.cancelled():
+        future.exception()
+
+
+def create_app(config: FaceAuthConfig, pipeline: R02FacePipeline | None = None) -> FastAPI:
     slots = BoundedSemaphore(config.max_inflight)
 
     @asynccontextmanager
     async def lifespan(api: FastAPI):
-        api.state.runtime = runtime if runtime is not None else await run_in_threadpool(_load_cpu_runtime, config)
-        yield
+        api.state.pipeline = pipeline if pipeline is not None else await run_in_threadpool(_load_cpu_runtime, config)
+        executor = ThreadPoolExecutor(max_workers=config.max_inflight, thread_name_prefix="face-cpu")
+        api.state.executor = executor
+        try:
+            yield
+        finally:
+            api.state.executor = None
+            api.state.pipeline = None
+            executor.shutdown(wait=False, cancel_futures=False)
 
     api = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
-    api.state.runtime = runtime if runtime is not None else R01Runtime()
+    api.state.pipeline = None
+    api.state.executor = None
 
     @api.get("/internal/v1/health")
     async def health(request: Request):
@@ -133,7 +138,7 @@ def create_app(config: FaceAuthConfig, runtime: R01Runtime | None = None) -> Fas
     async def ready(request: Request):
         if not _matches_token(request, config.internal_token):
             return Response(status_code=401)
-        is_ready = api.state.runtime.ready
+        is_ready = api.state.pipeline is not None and api.state.executor is not None
         return JSONResponse({"status": "READY" if is_ready else "NOT_READY"}, status_code=200 if is_ready else 503)
 
     @api.post("/internal/v1/face/analyze")
@@ -143,9 +148,10 @@ def create_app(config: FaceAuthConfig, runtime: R01Runtime | None = None) -> Fas
         if not slots.acquire(blocking=False):
             return _reject("SERVICE_NOT_READY")
         request_id = None
+        worker_owns_slot = False
         try:
-            current = api.state.runtime
-            if not current.ready:
+            current, executor = api.state.pipeline, api.state.executor
+            if current is None or executor is None:
                 return _reject("SERVICE_NOT_READY")
             started = monotonic_ns()
             parsed = await parse_multipart(request.headers.get("content-type", ""), request.stream(), config)
@@ -157,11 +163,18 @@ def create_app(config: FaceAuthConfig, runtime: R01Runtime | None = None) -> Fas
                 or data["preprocessVersion"] != config.preprocess_version
             ):
                 raise FaceAnalyzeError("VERSION_MISMATCH")
-            body = await run_in_threadpool(
-                _run_analysis, current, config, data, parsed.frames, started,
-                test_runtime_injected=runtime is not None,
-            )
-            return JSONResponse(body)
+            # Transfer ownership to the concurrent future. Completion means
+            # CPU work has actually exited, even if the await already timed out.
+            job = executor.submit(_run_analysis, current, config, data, parsed.frames, started)
+            worker_owns_slot = True
+            job.add_done_callback(lambda _: slots.release())
+            result = asyncio.wrap_future(job)
+            result.add_done_callback(_observe_result)
+            done, _ = await asyncio.wait({result}, timeout=config.analyze_timeout_ms / 1000)
+            if not done:
+                _LOG.info("FACE_ANALYSIS_TIMEOUT")
+                return _reject("SERVICE_NOT_READY", request_id)
+            return JSONResponse(result.result())
         except FaceAnalyzeError as error:
             recovered_id = request_id or (error.request_id if valid_identifier(error.request_id) else None)
             return _reject(error.code, recovered_id)
@@ -169,7 +182,8 @@ def create_app(config: FaceAuthConfig, runtime: R01Runtime | None = None) -> Fas
             _LOG.error("FACE_ANALYZE_UNEXPECTED")
             return _reject("INTERNAL_ERROR", request_id)
         finally:
-            slots.release()
+            if not worker_owns_slot:
+                slots.release()
 
     return api
 

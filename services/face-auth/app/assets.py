@@ -1,4 +1,4 @@
-"""Read-only verification of the two standalone ONNX assets needed by R01."""
+"""Read-only verification of the four standalone ONNX assets needed by R02."""
 
 from __future__ import annotations
 
@@ -21,9 +21,14 @@ _VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}")
 _ONNX_FILENAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,122}\.onnx")
 _HASH = re.compile(r"[0-9a-f]{64}")
 _VERSION_FIELDS = ("modelBundleVersion", "policyVersion", "preprocessVersion")
-_REQUIRED_ROLES = ("yunet", "sface")
 _CPU_PROVIDER = "CPUExecutionProvider"
-_INPUT_SHAPES = {"yunet": [None, None, 3], "sface": [112, 112, 3]}
+_INPUT_SPECS = {
+    "yunet": ("HWC", "uint8", [None, None, 3]),
+    "sface": ("HWC", "uint8", [112, 112, 3]),
+    "minifasnet_v1se": ("NCHW", "float32", [1, 3, 80, 80]),
+    "minifasnet_v2": ("NCHW", "float32", [1, 3, 80, 80]),
+}
+_REQUIRED_ROLES = tuple(_INPUT_SPECS)
 
 
 class AssetVerificationError(RuntimeError):
@@ -163,13 +168,14 @@ def _valid_input_spec(spec: object, role: str) -> bool:
     if type(spec) is not dict or spec.keys() != {"layout", "dtype", "colorOrder", "shape"}:
         return False
     shape = spec["shape"]
+    layout, dtype, expected_shape = _INPUT_SPECS[role]
     return (
-        spec["layout"] == "HWC"
-        and spec["dtype"] == "uint8"
+        spec["layout"] == layout
+        and spec["dtype"] == dtype
         and spec["colorOrder"] == "BGR"
         and type(shape) is list
         and all(value is None or type(value) is int for value in shape)
-        and shape == _INPUT_SHAPES[role]
+        and shape == expected_shape
     )
 
 
@@ -205,6 +211,12 @@ class AssetVerifier:
         self._session_factory = _cpu_session if session_factory is None else session_factory
 
     def verify(self) -> dict[str, Path]:
+        """Return the verified paths when the caller does not need ORT sessions."""
+        resolved, _ = self.verify_with_sessions()
+        return resolved
+
+    def verify_with_sessions(self) -> tuple[dict[str, Path], dict[str, _Session]]:
+        """Initialize and return sessions from the same verified bundle."""
         cfg = self._config
         root = _root_path(cfg)
         manifest = _regular_inside(
@@ -232,7 +244,7 @@ class AssetVerifier:
             }:
                 raise AssetVerificationError("MANIFEST_INVALID")
             role = item["role"]
-            if role not in _REQUIRED_ROLES or role in resolved:
+            if type(role) is not str or role not in _INPUT_SPECS or role in resolved:
                 raise AssetVerificationError("MANIFEST_INVALID")
             filename, sha256, size = item["filename"], item["sha256"], item["sizeBytes"]
             if (
@@ -262,6 +274,7 @@ class AssetVerifier:
 
         # Load only after every asset has passed integrity checks. Native
         # exceptions may include local file paths, so expose only the category.
+        sessions: dict[str, _Session] = {}
         for role in _REQUIRED_ROLES:
             try:
                 session = self._session_factory(
@@ -271,6 +284,7 @@ class AssetVerifier:
                 )
                 if list(session.get_providers()) != [_CPU_PROVIDER]:
                     raise AssetVerificationError("CPU_RUNTIME_FAILED")
+                sessions[role] = session
             except Exception:
                 raise AssetVerificationError("CPU_RUNTIME_FAILED") from None
-        return resolved
+        return resolved, sessions
