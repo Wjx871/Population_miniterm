@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.wjx871.population.faceauth.ratelimit.FaceRateLimitMapper">
+    <resultMap id="window" type="com.wjx871.population.faceauth.ratelimit.FaceRateLimitMapper$Window">
+        <constructor>
+            <arg column="window_start" javaType="java.time.LocalDateTime"/>
+            <arg column="window_ends_at" javaType="java.time.LocalDateTime"/>
+            <arg column="attempt_count" javaType="_int"/>
+            <arg column="locked_until" javaType="java.time.LocalDateTime"/>
+            <arg column="expires_at" javaType="java.time.LocalDateTime"/>
+        </constructor>
+    </resultMap>
+
+    <sql id="clock" databaseId="mysql">UTC_TIMESTAMP(3)</sql>
+    <sql id="clock">NOW(3)</sql>
+
+    <insert id="ensureRow">
+        INSERT INTO face_rate_limit (scope_key, window_start, window_ends_at, attempt_count, locked_until, expires_at)
+        VALUES (#{digest}, <include refid="clock"/>, TIMESTAMPADD(SECOND, #{windowSeconds}, <include refid="clock"/>),
+                0, NULL, TIMESTAMPADD(SECOND, #{windowSeconds}, <include refid="clock"/>))
+        ON DUPLICATE KEY UPDATE scope_key = scope_key
+    </insert>
+
+    <select id="lockRow" resultMap="window" flushCache="true" useCache="false">
+        SELECT window_start, window_ends_at, attempt_count, locked_until, expires_at
+          FROM face_rate_limit WHERE scope_key = #{digest} FOR UPDATE
+    </select>
+
+    <select id="databaseNow" resultType="java.time.LocalDateTime" flushCache="true" useCache="false">
+        SELECT <include refid="clock"/>
+    </select>
+
+    <update id="updateWindow">
+        UPDATE face_rate_limit SET window_start = #{window.windowStart}, window_ends_at = #{window.windowEndsAt},
+            attempt_count = #{window.attemptCount}, locked_until = #{window.lockedUntil,jdbcType=TIMESTAMP},
+            expires_at = #{window.expiresAt} WHERE scope_key = #{digest}
+    </update>
+
+    <delete id="deleteUnused">
+        DELETE FROM face_rate_limit WHERE scope_key = #{digest} AND attempt_count = 0 AND locked_until IS NULL
+    </delete>
+
+    <sql id="expired">
+        expires_at &lt;= #{now} AND window_ends_at &lt;= #{now}
+        AND (locked_until IS NULL OR locked_until &lt;= #{now})
+    </sql>
+
+    <select id="findExpiredDigests" resultType="_byte[]" useCache="false">
+        SELECT scope_key FROM face_rate_limit WHERE <include refid="expired"/>
+        ORDER BY expires_at, scope_key LIMIT #{limit}
+    </select>
+
+    <delete id="deleteIfExpired">
+        DELETE FROM face_rate_limit WHERE scope_key = #{digest} AND <include refid="expired"/>
+    </delete>
+</mapper>
