@@ -1,0 +1,1916 @@
+{
+  "description": "Synthetic R00 contract examples; no image bytes, resident data, token or real embedding. Passing examples use the mathematical basis vector e0 = (1.0, 0.0, ..., 0.0). These are protocol examples, not vision inference results.",
+  "schemaFile": "internal-face-analyze.schema.json",
+  "protocol": {
+    "endpoints": {
+      "analyze": {
+        "method": "POST",
+        "path": "/internal/v1/face/analyze",
+        "contentType": "multipart/form-data"
+      },
+      "health": {
+        "method": "GET",
+        "path": "/internal/v1/health"
+      },
+      "ready": {
+        "method": "GET",
+        "path": "/internal/v1/ready"
+      }
+    },
+    "internalAuthHeader": "X-Face-Internal-Token",
+    "timeoutsMsCandidate": {
+      "connect": 1500,
+      "read": 5000,
+      "automaticRetries": 0
+    },
+    "limits": {
+      "minFrames": 3,
+      "maxFrames": 8,
+      "maxWidth": 640,
+      "maxHeight": 480,
+      "maxFrameBytes": 204800,
+      "maxRequestBytes": 3145728,
+      "maxRequestIdChars": 64,
+      "maxVersionChars": 64,
+      "embeddingDimensions": 128,
+      "minEmbeddingL2Norm": 0.999,
+      "maxEmbeddingL2Norm": 1.001
+    },
+    "fields": {
+      "text": [
+        "requestId",
+        "purpose",
+        "expectedAction",
+        "policyVersion",
+        "modelBundleVersion",
+        "preprocessVersion"
+      ],
+      "file": "frames",
+      "preserveFramePartOrder": true,
+      "selectedFrameIndexBase": 0
+    },
+    "forbiddenFields": [
+      "username",
+      "userId",
+      "jwt",
+      "authorization",
+      "template",
+      "referenceEmbedding",
+      "role",
+      "roleCode",
+      "clientLiveness",
+      "clientScore",
+      "landmarks",
+      "imageUrl",
+      "filePath"
+    ],
+    "responseRule": "Strict JSON; reject duplicate keys and non-standard numbers. Validate HTTP status/body pairing and echo requestId plus all versions: modelVersion equals requestMetadata.modelBundleVersion. Verify selectedFrameIndex is less than the actual number of submitted frames, and every coordinate is finite and of L2 norm within the inclusive bounds. Non-PASS never contains embedding (not even null).",
+    "requestRule": "Reject any unknown or forbidden part name, duplicate singleton, wrong part kind, invalid MIME/magic/decode/pixel bounds, out-of-range frame count, or overall size beyond configured limits; preserve frames in multipart arrival order. Fixture descriptors test structural bounds; adapters need separate tests with file streams and malformed wire input.",
+    "readyRule": "READY requires present and verified model files, initialized CPU runtime, and matching model/policy/preprocess versions; startup failures leave the process NOT_READY. No artifact paths, hashes, versions, stack traces or secrets in probe responses.",
+    "pythonToJavaErrorMap": {
+      "NO_FACE": {
+        "pythonHttpStatus": 422,
+        "javaHttpStatus": 422,
+        "javaFaceError": "NO_FACE"
+      },
+      "MULTI_FACE": {
+        "pythonHttpStatus": 422,
+        "javaHttpStatus": 422,
+        "javaFaceError": "MULTI_FACE"
+      },
+      "LOW_QUALITY": {
+        "pythonHttpStatus": 422,
+        "javaHttpStatus": 422,
+        "javaFaceError": "LOW_QUALITY"
+      },
+      "LIVENESS_FAILED": {
+        "pythonHttpStatus": 422,
+        "javaHttpStatus": 422,
+        "javaFaceError": "LIVENESS_FAILED"
+      },
+      "INVALID_REQUEST": {
+        "pythonHttpStatus": 400,
+        "javaHttpStatus": 400,
+        "javaFaceError": "INVALID_REQUEST"
+      },
+      "PAYLOAD_TOO_LARGE": {
+        "pythonHttpStatus": 413,
+        "javaHttpStatus": 413,
+        "javaFaceError": "PAYLOAD_TOO_LARGE"
+      },
+      "VERSION_MISMATCH": {
+        "pythonHttpStatus": 409,
+        "javaHttpStatus": 503,
+        "javaFaceError": "FACE_SERVICE_UNAVAILABLE"
+      },
+      "SERVICE_NOT_READY": {
+        "pythonHttpStatus": 503,
+        "javaHttpStatus": 503,
+        "javaFaceError": "FACE_SERVICE_UNAVAILABLE"
+      },
+      "INTERNAL_ERROR": {
+        "pythonHttpStatus": 500,
+        "javaHttpStatus": 503,
+        "javaFaceError": "FACE_SERVICE_UNAVAILABLE"
+      }
+    },
+    "publicLoginIdentityFailure": {
+      "javaHttpStatus": 401,
+      "javaFaceError": "FACE_AUTH_FAILED",
+      "onlyAfterVisionPass": true,
+      "note": "Visual and inference failures use the same mapping irrespective of account state. This separate Java-only identity outcome is not a Python error."
+    }
+  },
+  "health": [
+    {
+      "id": "health-up",
+      "httpStatus": 200,
+      "body": {
+        "status": "UP"
+      }
+    }
+  ],
+  "ready": [
+    {
+      "id": "ready",
+      "httpStatus": 200,
+      "body": {
+        "status": "READY"
+      }
+    }
+  ],
+  "notReady": [
+    {
+      "id": "model-absent",
+      "setup": "A required model file is absent.",
+      "httpStatus": 503,
+      "body": {
+        "status": "NOT_READY"
+      }
+    },
+    {
+      "id": "model-digest-mismatch",
+      "setup": "A required file fails SHA-256 verification.",
+      "httpStatus": 503,
+      "body": {
+        "status": "NOT_READY"
+      }
+    },
+    {
+      "id": "cpu-init-failure",
+      "setup": "CPU runtime initialization failed.",
+      "httpStatus": 503,
+      "body": {
+        "status": "NOT_READY"
+      }
+    },
+    {
+      "id": "ready-version-mismatch",
+      "setup": "Configured versions and loaded versions do not match.",
+      "httpStatus": 503,
+      "body": {
+        "status": "NOT_READY"
+      }
+    }
+  ],
+  "analyzePass": [
+    {
+      "id": "pass-enroll",
+      "request": {
+        "metadata": {
+          "requestId": "r00-synthetic-enroll-1",
+          "purpose": "ENROLL",
+          "expectedAction": "TURN_LEFT",
+          "policyVersion": "fixture-policy-1",
+          "modelBundleVersion": "fixture-bundle-1",
+          "preprocessVersion": "fixture-preprocess-1"
+        },
+        "frames": [
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          }
+        ],
+        "bodyBytes": 12000
+      },
+      "httpStatus": 200,
+      "body": {
+        "status": "PASS",
+        "requestId": "r00-synthetic-enroll-1",
+        "modelVersion": "fixture-bundle-1",
+        "preprocessVersion": "fixture-preprocess-1",
+        "policyVersion": "fixture-policy-1",
+        "selectedFrameIndex": 1,
+        "embedding": [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        "qualitySummary": {
+          "singleFace": true,
+          "qualityGatePassed": true
+        },
+        "livenessSummary": {
+          "activePassed": true,
+          "passivePassed": true,
+          "continuityPassed": true
+        },
+        "elapsedMs": 42
+      }
+    },
+    {
+      "id": "pass-update",
+      "request": {
+        "metadata": {
+          "requestId": "r00-synthetic-update-2",
+          "purpose": "UPDATE",
+          "expectedAction": "TURN_RIGHT",
+          "policyVersion": "fixture-policy-1",
+          "modelBundleVersion": "fixture-bundle-1",
+          "preprocessVersion": "fixture-preprocess-1"
+        },
+        "frames": [
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          }
+        ],
+        "bodyBytes": 12000
+      },
+      "httpStatus": 200,
+      "body": {
+        "status": "PASS",
+        "requestId": "r00-synthetic-update-2",
+        "modelVersion": "fixture-bundle-1",
+        "preprocessVersion": "fixture-preprocess-1",
+        "policyVersion": "fixture-policy-1",
+        "selectedFrameIndex": 1,
+        "embedding": [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        "qualitySummary": {
+          "singleFace": true,
+          "qualityGatePassed": true
+        },
+        "livenessSummary": {
+          "activePassed": true,
+          "passivePassed": true,
+          "continuityPassed": true
+        },
+        "elapsedMs": 42
+      }
+    },
+    {
+      "id": "pass-login",
+      "request": {
+        "metadata": {
+          "requestId": "r00-synthetic-login-3",
+          "purpose": "LOGIN",
+          "expectedAction": "TURN_LEFT",
+          "policyVersion": "fixture-policy-1",
+          "modelBundleVersion": "fixture-bundle-1",
+          "preprocessVersion": "fixture-preprocess-1"
+        },
+        "frames": [
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          }
+        ],
+        "bodyBytes": 12000
+      },
+      "httpStatus": 200,
+      "body": {
+        "status": "PASS",
+        "requestId": "r00-synthetic-login-3",
+        "modelVersion": "fixture-bundle-1",
+        "preprocessVersion": "fixture-preprocess-1",
+        "policyVersion": "fixture-policy-1",
+        "selectedFrameIndex": 1,
+        "embedding": [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        "qualitySummary": {
+          "singleFace": true,
+          "qualityGatePassed": true
+        },
+        "livenessSummary": {
+          "activePassed": true,
+          "passivePassed": true,
+          "continuityPassed": true
+        },
+        "elapsedMs": 42
+      }
+    }
+  ],
+  "analyzeReject": [
+    {
+      "id": "reject-no-face",
+      "httpStatus": 422,
+      "body": {
+        "status": "REJECT",
+        "requestId": "r00-synthetic-login-1",
+        "errorCode": "NO_FACE"
+      }
+    },
+    {
+      "id": "reject-multi-face",
+      "httpStatus": 422,
+      "body": {
+        "status": "REJECT",
+        "requestId": "r00-synthetic-login-1",
+        "errorCode": "MULTI_FACE"
+      }
+    },
+    {
+      "id": "reject-low-quality",
+      "httpStatus": 422,
+      "body": {
+        "status": "REJECT",
+        "requestId": "r00-synthetic-login-1",
+        "errorCode": "LOW_QUALITY"
+      }
+    },
+    {
+      "id": "reject-liveness-failed",
+      "httpStatus": 422,
+      "body": {
+        "status": "REJECT",
+        "requestId": "r00-synthetic-login-1",
+        "errorCode": "LIVENESS_FAILED"
+      }
+    },
+    {
+      "id": "reject-invalid-request",
+      "httpStatus": 400,
+      "body": {
+        "status": "REJECT",
+        "requestId": "r00-synthetic-login-1",
+        "errorCode": "INVALID_REQUEST"
+      },
+      "alsoValidBeforeRequestId": {
+        "status": "REJECT",
+        "errorCode": "INVALID_REQUEST"
+      }
+    },
+    {
+      "id": "reject-payload-too-large",
+      "httpStatus": 413,
+      "body": {
+        "status": "REJECT",
+        "requestId": "r00-synthetic-login-1",
+        "errorCode": "PAYLOAD_TOO_LARGE"
+      },
+      "alsoValidBeforeRequestId": {
+        "status": "REJECT",
+        "errorCode": "PAYLOAD_TOO_LARGE"
+      }
+    },
+    {
+      "id": "reject-version-mismatch",
+      "httpStatus": 409,
+      "body": {
+        "status": "REJECT",
+        "requestId": "r00-synthetic-login-1",
+        "errorCode": "VERSION_MISMATCH"
+      }
+    },
+    {
+      "id": "reject-service-not-ready",
+      "httpStatus": 503,
+      "body": {
+        "status": "REJECT",
+        "requestId": "r00-synthetic-login-1",
+        "errorCode": "SERVICE_NOT_READY"
+      }
+    },
+    {
+      "id": "reject-internal-error",
+      "httpStatus": 500,
+      "body": {
+        "status": "REJECT",
+        "requestId": "r00-synthetic-login-1",
+        "errorCode": "INTERNAL_ERROR"
+      }
+    }
+  ],
+  "negativeControl": {
+    "request": {
+      "metadata": {
+        "requestId": "r00-synthetic-login-1",
+        "purpose": "LOGIN",
+        "expectedAction": "TURN_LEFT",
+        "policyVersion": "fixture-policy-1",
+        "modelBundleVersion": "fixture-bundle-1",
+        "preprocessVersion": "fixture-preprocess-1"
+      },
+      "frames": [
+        {
+          "mediaType": "image/jpeg",
+          "jpegMagic": "FFD8FF",
+          "width": 320,
+          "height": 240,
+          "bytes": 1024
+        },
+        {
+          "mediaType": "image/jpeg",
+          "jpegMagic": "FFD8FF",
+          "width": 320,
+          "height": 240,
+          "bytes": 1024
+        },
+        {
+          "mediaType": "image/jpeg",
+          "jpegMagic": "FFD8FF",
+          "width": 320,
+          "height": 240,
+          "bytes": 1024
+        }
+      ],
+      "bodyBytes": 12000
+    },
+    "note": "All negative analyze response cases must be checked against this request, plus each test's HTTP status. Request cases are full replacement fixture envelopes, not patches."
+  },
+  "invalidRequest": [
+    {
+      "id": "forbidden-username",
+      "rejectedBy": "SCHEMA",
+      "request": {
+        "metadata": {
+          "requestId": "r00-synthetic-login-1",
+          "purpose": "LOGIN",
+          "expectedAction": "TURN_LEFT",
+          "policyVersion": "fixture-policy-1",
+          "modelBundleVersion": "fixture-bundle-1",
+          "preprocessVersion": "fixture-preprocess-1",
+          "username": "synthetic-placeholder"
+        },
+        "frames": [
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          }
+        ],
+        "bodyBytes": 12000
+      }
+    },
+    {
+      "id": "forbidden-userId",
+      "rejectedBy": "SCHEMA",
+      "request": {
+        "metadata": {
+          "requestId": "r00-synthetic-login-1",
+          "purpose": "LOGIN",
+          "expectedAction": "TURN_LEFT",
+          "policyVersion": "fixture-policy-1",
+          "modelBundleVersion": "fixture-bundle-1",
+          "preprocessVersion": "fixture-preprocess-1",
+          "userId": "synthetic-placeholder"
+        },
+        "frames": [
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          }
+        ],
+        "bodyBytes": 12000
+      }
+    },
+    {
+      "id": "forbidden-jwt",
+      "rejectedBy": "SCHEMA",
+      "request": {
+        "metadata": {
+          "requestId": "r00-synthetic-login-1",
+          "purpose": "LOGIN",
+          "expectedAction": "TURN_LEFT",
+          "policyVersion": "fixture-policy-1",
+          "modelBundleVersion": "fixture-bundle-1",
+          "preprocessVersion": "fixture-preprocess-1",
+          "jwt": "synthetic-placeholder"
+        },
+        "frames": [
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          }
+        ],
+        "bodyBytes": 12000
+      }
+    },
+    {
+      "id": "forbidden-authorization",
+      "rejectedBy": "SCHEMA",
+      "request": {
+        "metadata": {
+          "requestId": "r00-synthetic-login-1",
+          "purpose": "LOGIN",
+          "expectedAction": "TURN_LEFT",
+          "policyVersion": "fixture-policy-1",
+          "modelBundleVersion": "fixture-bundle-1",
+          "preprocessVersion": "fixture-preprocess-1",
+          "authorization": "synthetic-placeholder"
+        },
+        "frames": [
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          }
+        ],
+        "bodyBytes": 12000
+      }
+    },
+    {
+      "id": "forbidden-template",
+      "rejectedBy": "SCHEMA",
+      "request": {
+        "metadata": {
+          "requestId": "r00-synthetic-login-1",
+          "purpose": "LOGIN",
+          "expectedAction": "TURN_LEFT",
+          "policyVersion": "fixture-policy-1",
+          "modelBundleVersion": "fixture-bundle-1",
+          "preprocessVersion": "fixture-preprocess-1",
+          "template": "synthetic-placeholder"
+        },
+        "frames": [
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          }
+        ],
+        "bodyBytes": 12000
+      }
+    },
+    {
+      "id": "forbidden-referenceEmbedding",
+      "rejectedBy": "SCHEMA",
+      "request": {
+        "metadata": {
+          "requestId": "r00-synthetic-login-1",
+          "purpose": "LOGIN",
+          "expectedAction": "TURN_LEFT",
+          "policyVersion": "fixture-policy-1",
+          "modelBundleVersion": "fixture-bundle-1",
+          "preprocessVersion": "fixture-preprocess-1",
+          "referenceEmbedding": "synthetic-placeholder"
+        },
+        "frames": [
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          }
+        ],
+        "bodyBytes": 12000
+      }
+    },
+    {
+      "id": "forbidden-role",
+      "rejectedBy": "SCHEMA",
+      "request": {
+        "metadata": {
+          "requestId": "r00-synthetic-login-1",
+          "purpose": "LOGIN",
+          "expectedAction": "TURN_LEFT",
+          "policyVersion": "fixture-policy-1",
+          "modelBundleVersion": "fixture-bundle-1",
+          "preprocessVersion": "fixture-preprocess-1",
+          "role": "synthetic-placeholder"
+        },
+        "frames": [
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          }
+        ],
+        "bodyBytes": 12000
+      }
+    },
+    {
+      "id": "forbidden-roleCode",
+      "rejectedBy": "SCHEMA",
+      "request": {
+        "metadata": {
+          "requestId": "r00-synthetic-login-1",
+          "purpose": "LOGIN",
+          "expectedAction": "TURN_LEFT",
+          "policyVersion": "fixture-policy-1",
+          "modelBundleVersion": "fixture-bundle-1",
+          "preprocessVersion": "fixture-preprocess-1",
+          "roleCode": "synthetic-placeholder"
+        },
+        "frames": [
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          }
+        ],
+        "bodyBytes": 12000
+      }
+    },
+    {
+      "id": "forbidden-clientLiveness",
+      "rejectedBy": "SCHEMA",
+      "request": {
+        "metadata": {
+          "requestId": "r00-synthetic-login-1",
+          "purpose": "LOGIN",
+          "expectedAction": "TURN_LEFT",
+          "policyVersion": "fixture-policy-1",
+          "modelBundleVersion": "fixture-bundle-1",
+          "preprocessVersion": "fixture-preprocess-1",
+          "clientLiveness": "synthetic-placeholder"
+        },
+        "frames": [
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          }
+        ],
+        "bodyBytes": 12000
+      }
+    },
+    {
+      "id": "forbidden-clientScore",
+      "rejectedBy": "SCHEMA",
+      "request": {
+        "metadata": {
+          "requestId": "r00-synthetic-login-1",
+          "purpose": "LOGIN",
+          "expectedAction": "TURN_LEFT",
+          "policyVersion": "fixture-policy-1",
+          "modelBundleVersion": "fixture-bundle-1",
+          "preprocessVersion": "fixture-preprocess-1",
+          "clientScore": "synthetic-placeholder"
+        },
+        "frames": [
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          }
+        ],
+        "bodyBytes": 12000
+      }
+    },
+    {
+      "id": "forbidden-landmarks",
+      "rejectedBy": "SCHEMA",
+      "request": {
+        "metadata": {
+          "requestId": "r00-synthetic-login-1",
+          "purpose": "LOGIN",
+          "expectedAction": "TURN_LEFT",
+          "policyVersion": "fixture-policy-1",
+          "modelBundleVersion": "fixture-bundle-1",
+          "preprocessVersion": "fixture-preprocess-1",
+          "landmarks": "synthetic-placeholder"
+        },
+        "frames": [
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          }
+        ],
+        "bodyBytes": 12000
+      }
+    },
+    {
+      "id": "forbidden-imageUrl",
+      "rejectedBy": "SCHEMA",
+      "request": {
+        "metadata": {
+          "requestId": "r00-synthetic-login-1",
+          "purpose": "LOGIN",
+          "expectedAction": "TURN_LEFT",
+          "policyVersion": "fixture-policy-1",
+          "modelBundleVersion": "fixture-bundle-1",
+          "preprocessVersion": "fixture-preprocess-1",
+          "imageUrl": "synthetic-placeholder"
+        },
+        "frames": [
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          }
+        ],
+        "bodyBytes": 12000
+      }
+    },
+    {
+      "id": "forbidden-filePath",
+      "rejectedBy": "SCHEMA",
+      "request": {
+        "metadata": {
+          "requestId": "r00-synthetic-login-1",
+          "purpose": "LOGIN",
+          "expectedAction": "TURN_LEFT",
+          "policyVersion": "fixture-policy-1",
+          "modelBundleVersion": "fixture-bundle-1",
+          "preprocessVersion": "fixture-preprocess-1",
+          "filePath": "synthetic-placeholder"
+        },
+        "frames": [
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          }
+        ],
+        "bodyBytes": 12000
+      }
+    },
+    {
+      "id": "unknown-metadata-field",
+      "rejectedBy": "SCHEMA",
+      "request": {
+        "metadata": {
+          "requestId": "r00-synthetic-login-1",
+          "purpose": "LOGIN",
+          "expectedAction": "TURN_LEFT",
+          "policyVersion": "fixture-policy-1",
+          "modelBundleVersion": "fixture-bundle-1",
+          "preprocessVersion": "fixture-preprocess-1",
+          "otherField": "synthetic-placeholder"
+        },
+        "frames": [
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          }
+        ],
+        "bodyBytes": 12000
+      }
+    },
+    {
+      "id": "too-few-frames",
+      "rejectedBy": "SCHEMA",
+      "request": {
+        "metadata": {
+          "requestId": "r00-synthetic-login-1",
+          "purpose": "LOGIN",
+          "expectedAction": "TURN_LEFT",
+          "policyVersion": "fixture-policy-1",
+          "modelBundleVersion": "fixture-bundle-1",
+          "preprocessVersion": "fixture-preprocess-1"
+        },
+        "frames": [
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          }
+        ],
+        "bodyBytes": 12000
+      }
+    },
+    {
+      "id": "too-many-frames",
+      "rejectedBy": "SCHEMA",
+      "request": {
+        "metadata": {
+          "requestId": "r00-synthetic-login-1",
+          "purpose": "LOGIN",
+          "expectedAction": "TURN_LEFT",
+          "policyVersion": "fixture-policy-1",
+          "modelBundleVersion": "fixture-bundle-1",
+          "preprocessVersion": "fixture-preprocess-1"
+        },
+        "frames": [
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          }
+        ],
+        "bodyBytes": 12000
+      }
+    },
+    {
+      "id": "invalid-purpose",
+      "rejectedBy": "SCHEMA",
+      "request": {
+        "metadata": {
+          "requestId": "r00-synthetic-login-1",
+          "purpose": "OTHER",
+          "expectedAction": "TURN_LEFT",
+          "policyVersion": "fixture-policy-1",
+          "modelBundleVersion": "fixture-bundle-1",
+          "preprocessVersion": "fixture-preprocess-1"
+        },
+        "frames": [
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          }
+        ],
+        "bodyBytes": 12000
+      }
+    },
+    {
+      "id": "invalid-action",
+      "rejectedBy": "SCHEMA",
+      "request": {
+        "metadata": {
+          "requestId": "r00-synthetic-login-1",
+          "purpose": "LOGIN",
+          "expectedAction": "BLINK",
+          "policyVersion": "fixture-policy-1",
+          "modelBundleVersion": "fixture-bundle-1",
+          "preprocessVersion": "fixture-preprocess-1"
+        },
+        "frames": [
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          }
+        ],
+        "bodyBytes": 12000
+      }
+    },
+    {
+      "id": "overlong-request-id",
+      "rejectedBy": "SCHEMA",
+      "request": {
+        "metadata": {
+          "requestId": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "purpose": "LOGIN",
+          "expectedAction": "TURN_LEFT",
+          "policyVersion": "fixture-policy-1",
+          "modelBundleVersion": "fixture-bundle-1",
+          "preprocessVersion": "fixture-preprocess-1"
+        },
+        "frames": [
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          }
+        ],
+        "bodyBytes": 12000
+      }
+    },
+    {
+      "id": "wrong-frame-media-type",
+      "rejectedBy": "SCHEMA",
+      "request": {
+        "metadata": {
+          "requestId": "r00-synthetic-login-1",
+          "purpose": "LOGIN",
+          "expectedAction": "TURN_LEFT",
+          "policyVersion": "fixture-policy-1",
+          "modelBundleVersion": "fixture-bundle-1",
+          "preprocessVersion": "fixture-preprocess-1"
+        },
+        "frames": [
+          {
+            "mediaType": "image/png",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          }
+        ],
+        "bodyBytes": 12000
+      }
+    },
+    {
+      "id": "wrong-frame-magic",
+      "rejectedBy": "SCHEMA",
+      "request": {
+        "metadata": {
+          "requestId": "r00-synthetic-login-1",
+          "purpose": "LOGIN",
+          "expectedAction": "TURN_LEFT",
+          "policyVersion": "fixture-policy-1",
+          "modelBundleVersion": "fixture-bundle-1",
+          "preprocessVersion": "fixture-preprocess-1"
+        },
+        "frames": [
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "DEAD00",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          }
+        ],
+        "bodyBytes": 12000
+      }
+    },
+    {
+      "id": "oversize-frame-width",
+      "rejectedBy": "SCHEMA",
+      "request": {
+        "metadata": {
+          "requestId": "r00-synthetic-login-1",
+          "purpose": "LOGIN",
+          "expectedAction": "TURN_LEFT",
+          "policyVersion": "fixture-policy-1",
+          "modelBundleVersion": "fixture-bundle-1",
+          "preprocessVersion": "fixture-preprocess-1"
+        },
+        "frames": [
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 641,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          }
+        ],
+        "bodyBytes": 12000
+      }
+    },
+    {
+      "id": "oversize-frame-height",
+      "rejectedBy": "SCHEMA",
+      "request": {
+        "metadata": {
+          "requestId": "r00-synthetic-login-1",
+          "purpose": "LOGIN",
+          "expectedAction": "TURN_LEFT",
+          "policyVersion": "fixture-policy-1",
+          "modelBundleVersion": "fixture-bundle-1",
+          "preprocessVersion": "fixture-preprocess-1"
+        },
+        "frames": [
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 481,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          }
+        ],
+        "bodyBytes": 12000
+      }
+    },
+    {
+      "id": "oversize-frame-bytes",
+      "rejectedBy": "SCHEMA",
+      "request": {
+        "metadata": {
+          "requestId": "r00-synthetic-login-1",
+          "purpose": "LOGIN",
+          "expectedAction": "TURN_LEFT",
+          "policyVersion": "fixture-policy-1",
+          "modelBundleVersion": "fixture-bundle-1",
+          "preprocessVersion": "fixture-preprocess-1"
+        },
+        "frames": [
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 204801
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          }
+        ],
+        "bodyBytes": 12000
+      }
+    },
+    {
+      "id": "oversize-request-bytes",
+      "rejectedBy": "SCHEMA",
+      "request": {
+        "metadata": {
+          "requestId": "r00-synthetic-login-1",
+          "purpose": "LOGIN",
+          "expectedAction": "TURN_LEFT",
+          "policyVersion": "fixture-policy-1",
+          "modelBundleVersion": "fixture-bundle-1",
+          "preprocessVersion": "fixture-preprocess-1"
+        },
+        "frames": [
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          },
+          {
+            "mediaType": "image/jpeg",
+            "jpegMagic": "FFD8FF",
+            "width": 320,
+            "height": 240,
+            "bytes": 1024
+          }
+        ],
+        "bodyBytes": 3145729
+      }
+    }
+  ],
+  "invalidResponse": [
+    {
+      "id": "pass-missing-embedding",
+      "rejectedBy": "SCHEMA",
+      "httpStatus": 200,
+      "body": {
+        "status": "PASS",
+        "requestId": "r00-synthetic-login-1",
+        "modelVersion": "fixture-bundle-1",
+        "preprocessVersion": "fixture-preprocess-1",
+        "policyVersion": "fixture-policy-1",
+        "selectedFrameIndex": 1,
+        "qualitySummary": {
+          "singleFace": true,
+          "qualityGatePassed": true
+        },
+        "livenessSummary": {
+          "activePassed": true,
+          "passivePassed": true,
+          "continuityPassed": true
+        },
+        "elapsedMs": 42
+      }
+    },
+    {
+      "id": "pass-127-elements",
+      "rejectedBy": "SCHEMA",
+      "httpStatus": 200,
+      "body": {
+        "status": "PASS",
+        "requestId": "r00-synthetic-login-1",
+        "modelVersion": "fixture-bundle-1",
+        "preprocessVersion": "fixture-preprocess-1",
+        "policyVersion": "fixture-policy-1",
+        "selectedFrameIndex": 1,
+        "embedding": [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        "qualitySummary": {
+          "singleFace": true,
+          "qualityGatePassed": true
+        },
+        "livenessSummary": {
+          "activePassed": true,
+          "passivePassed": true,
+          "continuityPassed": true
+        },
+        "elapsedMs": 42
+      }
+    },
+    {
+      "id": "pass-129-elements",
+      "rejectedBy": "SCHEMA",
+      "httpStatus": 200,
+      "body": {
+        "status": "PASS",
+        "requestId": "r00-synthetic-login-1",
+        "modelVersion": "fixture-bundle-1",
+        "preprocessVersion": "fixture-preprocess-1",
+        "policyVersion": "fixture-policy-1",
+        "selectedFrameIndex": 1,
+        "embedding": [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        "qualitySummary": {
+          "singleFace": true,
+          "qualityGatePassed": true
+        },
+        "livenessSummary": {
+          "activePassed": true,
+          "passivePassed": true,
+          "continuityPassed": true
+        },
+        "elapsedMs": 42
+      }
+    },
+    {
+      "id": "pass-zero-vector",
+      "rejectedBy": "SEMANTICS",
+      "httpStatus": 200,
+      "body": {
+        "status": "PASS",
+        "requestId": "r00-synthetic-login-1",
+        "modelVersion": "fixture-bundle-1",
+        "preprocessVersion": "fixture-preprocess-1",
+        "policyVersion": "fixture-policy-1",
+        "selectedFrameIndex": 1,
+        "embedding": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        "qualitySummary": {
+          "singleFace": true,
+          "qualityGatePassed": true
+        },
+        "livenessSummary": {
+          "activePassed": true,
+          "passivePassed": true,
+          "continuityPassed": true
+        },
+        "elapsedMs": 42
+      }
+    },
+    {
+      "id": "pass-norm-drift",
+      "rejectedBy": "SEMANTICS",
+      "httpStatus": 200,
+      "body": {
+        "status": "PASS",
+        "requestId": "r00-synthetic-login-1",
+        "modelVersion": "fixture-bundle-1",
+        "preprocessVersion": "fixture-preprocess-1",
+        "policyVersion": "fixture-policy-1",
+        "selectedFrameIndex": 1,
+        "embedding": [2.5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        "qualitySummary": {
+          "singleFace": true,
+          "qualityGatePassed": true
+        },
+        "livenessSummary": {
+          "activePassed": true,
+          "passivePassed": true,
+          "continuityPassed": true
+        },
+        "elapsedMs": 42
+      }
+    },
+    {
+      "id": "pass-literal-NaN",
+      "rejectedBy": "SCHEMA",
+      "httpStatus": 200,
+      "body": {
+        "status": "PASS",
+        "requestId": "r00-synthetic-login-1",
+        "modelVersion": "fixture-bundle-1",
+        "preprocessVersion": "fixture-preprocess-1",
+        "policyVersion": "fixture-policy-1",
+        "selectedFrameIndex": 1,
+        "embedding": ["NaN", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        "qualitySummary": {
+          "singleFace": true,
+          "qualityGatePassed": true
+        },
+        "livenessSummary": {
+          "activePassed": true,
+          "passivePassed": true,
+          "continuityPassed": true
+        },
+        "elapsedMs": 42
+      },
+      "rawJsonParserCase": {
+        "jsonPointer": "/embedding/0",
+        "unquotedToken": "NaN",
+        "expected": "REJECT",
+        "instruction": "Replace the serialized quoted marker at jsonPointer with the unquoted token; parse the result in strict JSON mode and require failure before schema validation. The quoted marker itself also fails schema validation."
+      }
+    },
+    {
+      "id": "pass-literal-Infinity",
+      "rejectedBy": "SCHEMA",
+      "httpStatus": 200,
+      "body": {
+        "status": "PASS",
+        "requestId": "r00-synthetic-login-1",
+        "modelVersion": "fixture-bundle-1",
+        "preprocessVersion": "fixture-preprocess-1",
+        "policyVersion": "fixture-policy-1",
+        "selectedFrameIndex": 1,
+        "embedding": ["Infinity", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        "qualitySummary": {
+          "singleFace": true,
+          "qualityGatePassed": true
+        },
+        "livenessSummary": {
+          "activePassed": true,
+          "passivePassed": true,
+          "continuityPassed": true
+        },
+        "elapsedMs": 42
+      },
+      "rawJsonParserCase": {
+        "jsonPointer": "/embedding/0",
+        "unquotedToken": "Infinity",
+        "expected": "REJECT",
+        "instruction": "Replace the serialized quoted marker at jsonPointer with the unquoted token; parse the result in strict JSON mode and require failure before schema validation. The quoted marker itself also fails schema validation."
+      }
+    },
+    {
+      "id": "pass-literal--Infinity",
+      "rejectedBy": "SCHEMA",
+      "httpStatus": 200,
+      "body": {
+        "status": "PASS",
+        "requestId": "r00-synthetic-login-1",
+        "modelVersion": "fixture-bundle-1",
+        "preprocessVersion": "fixture-preprocess-1",
+        "policyVersion": "fixture-policy-1",
+        "selectedFrameIndex": 1,
+        "embedding": ["-Infinity", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        "qualitySummary": {
+          "singleFace": true,
+          "qualityGatePassed": true
+        },
+        "livenessSummary": {
+          "activePassed": true,
+          "passivePassed": true,
+          "continuityPassed": true
+        },
+        "elapsedMs": 42
+      },
+      "rawJsonParserCase": {
+        "jsonPointer": "/embedding/0",
+        "unquotedToken": "-Infinity",
+        "expected": "REJECT",
+        "instruction": "Replace the serialized quoted marker at jsonPointer with the unquoted token; parse the result in strict JSON mode and require failure before schema validation. The quoted marker itself also fails schema validation."
+      }
+    },
+    {
+      "id": "reject-carries-embedding",
+      "rejectedBy": "SCHEMA",
+      "httpStatus": 422,
+      "body": {
+        "status": "REJECT",
+        "requestId": "r00-synthetic-login-1",
+        "errorCode": "NO_FACE",
+        "embedding": [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+      }
+    },
+    {
+      "id": "reject-carries-null-embedding",
+      "rejectedBy": "SCHEMA",
+      "httpStatus": 422,
+      "body": {
+        "status": "REJECT",
+        "requestId": "r00-synthetic-login-1",
+        "errorCode": "NO_FACE",
+        "embedding": null
+      }
+    },
+    {
+      "id": "reject-missing-request-id",
+      "rejectedBy": "SCHEMA",
+      "httpStatus": 422,
+      "body": {
+        "status": "REJECT",
+        "errorCode": "NO_FACE"
+      }
+    },
+    {
+      "id": "pass-echo-mismatch-modelVersion",
+      "rejectedBy": "SEMANTICS",
+      "httpStatus": 200,
+      "body": {
+        "status": "PASS",
+        "requestId": "r00-synthetic-login-1",
+        "modelVersion": "fixture-mismatch",
+        "preprocessVersion": "fixture-preprocess-1",
+        "policyVersion": "fixture-policy-1",
+        "selectedFrameIndex": 1,
+        "embedding": [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        "qualitySummary": {
+          "singleFace": true,
+          "qualityGatePassed": true
+        },
+        "livenessSummary": {
+          "activePassed": true,
+          "passivePassed": true,
+          "continuityPassed": true
+        },
+        "elapsedMs": 42
+      }
+    },
+    {
+      "id": "pass-echo-mismatch-preprocessVersion",
+      "rejectedBy": "SEMANTICS",
+      "httpStatus": 200,
+      "body": {
+        "status": "PASS",
+        "requestId": "r00-synthetic-login-1",
+        "modelVersion": "fixture-bundle-1",
+        "preprocessVersion": "fixture-mismatch",
+        "policyVersion": "fixture-policy-1",
+        "selectedFrameIndex": 1,
+        "embedding": [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        "qualitySummary": {
+          "singleFace": true,
+          "qualityGatePassed": true
+        },
+        "livenessSummary": {
+          "activePassed": true,
+          "passivePassed": true,
+          "continuityPassed": true
+        },
+        "elapsedMs": 42
+      }
+    },
+    {
+      "id": "pass-echo-mismatch-policyVersion",
+      "rejectedBy": "SEMANTICS",
+      "httpStatus": 200,
+      "body": {
+        "status": "PASS",
+        "requestId": "r00-synthetic-login-1",
+        "modelVersion": "fixture-bundle-1",
+        "preprocessVersion": "fixture-preprocess-1",
+        "policyVersion": "fixture-mismatch",
+        "selectedFrameIndex": 1,
+        "embedding": [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        "qualitySummary": {
+          "singleFace": true,
+          "qualityGatePassed": true
+        },
+        "livenessSummary": {
+          "activePassed": true,
+          "passivePassed": true,
+          "continuityPassed": true
+        },
+        "elapsedMs": 42
+      }
+    },
+    {
+      "id": "pass-echo-mismatch-requestId",
+      "rejectedBy": "SEMANTICS",
+      "httpStatus": 200,
+      "body": {
+        "status": "PASS",
+        "requestId": "fixture-mismatch",
+        "modelVersion": "fixture-bundle-1",
+        "preprocessVersion": "fixture-preprocess-1",
+        "policyVersion": "fixture-policy-1",
+        "selectedFrameIndex": 1,
+        "embedding": [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        "qualitySummary": {
+          "singleFace": true,
+          "qualityGatePassed": true
+        },
+        "livenessSummary": {
+          "activePassed": true,
+          "passivePassed": true,
+          "continuityPassed": true
+        },
+        "elapsedMs": 42
+      }
+    },
+    {
+      "id": "pass-index-beyond-upload",
+      "rejectedBy": "SEMANTICS",
+      "httpStatus": 200,
+      "body": {
+        "status": "PASS",
+        "requestId": "r00-synthetic-login-1",
+        "modelVersion": "fixture-bundle-1",
+        "preprocessVersion": "fixture-preprocess-1",
+        "policyVersion": "fixture-policy-1",
+        "selectedFrameIndex": 3,
+        "embedding": [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        "qualitySummary": {
+          "singleFace": true,
+          "qualityGatePassed": true
+        },
+        "livenessSummary": {
+          "activePassed": true,
+          "passivePassed": true,
+          "continuityPassed": true
+        },
+        "elapsedMs": 42
+      }
+    },
+    {
+      "id": "pass-http-status-mismatch",
+      "rejectedBy": "SEMANTICS",
+      "httpStatus": 422,
+      "body": {
+        "status": "PASS",
+        "requestId": "r00-synthetic-login-1",
+        "modelVersion": "fixture-bundle-1",
+        "preprocessVersion": "fixture-preprocess-1",
+        "policyVersion": "fixture-policy-1",
+        "selectedFrameIndex": 1,
+        "embedding": [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        "qualitySummary": {
+          "singleFace": true,
+          "qualityGatePassed": true
+        },
+        "livenessSummary": {
+          "activePassed": true,
+          "passivePassed": true,
+          "continuityPassed": true
+        },
+        "elapsedMs": 42
+      }
+    },
+    {
+      "id": "reject-http-status-mismatch",
+      "rejectedBy": "SEMANTICS",
+      "httpStatus": 503,
+      "body": {
+        "status": "REJECT",
+        "requestId": "r00-synthetic-login-1",
+        "errorCode": "NO_FACE"
+      }
+    }
+  ]
+}
