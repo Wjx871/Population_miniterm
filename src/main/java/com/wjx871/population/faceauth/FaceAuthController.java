@@ -21,6 +21,8 @@ class FaceAuthController {
     private final FaceStatusService statuses;
     private final FaceReauthService reauth;
     private final FaceLifecycleService lifecycle;
+    private final FaceLoginChallengeService loginChallenges;
+    private final FaceLoginService faceLogin;
     private final FaceMultipartValidator multipart;
     private final FaceAuthProperties properties;
     private final ObjectProvider<FaceMockShell> mockShell;
@@ -60,17 +62,18 @@ class FaceAuthController {
     }
 
     @PostMapping(path = "/api/auth/face/challenge", consumes = MediaType.APPLICATION_JSON_VALUE)
-    ApiResponse<FaceChallenge> loginChallenge(@RequestBody JsonNode body) {
-        String username = FaceInputs.loginChallenge(body);
-        return ApiResponse.ok(requireShell().loginChallenge(username));
+    ApiResponse<FaceChallenge> loginChallenge(HttpServletRequest request) {
+        String username = FaceInputs.loginChallenge(request);
+        FaceMockShell mock = mockShell.getIfAvailable();
+        return ApiResponse.ok(mock == null ? loginChallenges.issue(username, request) : mock.loginChallenge(username));
     }
 
     @PostMapping("/api/auth/face/login")
     ApiResponse<LoginVO> login(HttpServletRequest request) {
         FaceMockShell mock = mockShell.getIfAvailable();
+        if (mock == null) return ApiResponse.ok(faceLogin.login(request));
         var upload = multipart.read(request, true, capturePolicy(mock));
         String username = FaceInputs.normalizedUsername(upload.username());
-        if (mock == null) throw unavailable();
         return ApiResponse.ok(mock.login(username, upload.challengeId()));
     }
 
@@ -84,15 +87,5 @@ class FaceAuthController {
 
     private FaceCapturePolicy capturePolicy(FaceMockShell mock) {
         return mock == null ? properties.capturePolicy() : mock.capturePolicy();
-    }
-
-    private FaceMockShell requireShell() {
-        FaceMockShell shell = mockShell.getIfAvailable();
-        if (shell == null) throw unavailable();
-        return shell;
-    }
-
-    private static FaceAuthException unavailable() {
-        return new FaceAuthException(FaceErrorCode.FACE_SERVICE_UNAVAILABLE);
     }
 }

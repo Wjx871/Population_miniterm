@@ -33,6 +33,7 @@ public class FaceTemplateCryptoService {
     private final SecureRandom random = new SecureRandom();
     private final String activeVersion;
     private final Map<String, SecretKey> keys;
+    private final DummyTemplate dummy;
 
     public FaceTemplateCryptoService(
             @Value("${face.auth.template-key.version:${FACE_TEMPLATE_KEY_VERSION:}}") String activeVersion,
@@ -40,26 +41,63 @@ public class FaceTemplateCryptoService {
             @Value("${face.auth.template-key.previous:${FACE_TEMPLATE_PREVIOUS_KEYS:}}") String previous) {
         this.activeVersion = activeVersion;
         this.keys = loadKeys(activeVersion, activeMaterial, previous);
+        this.dummy = createDummy();
     }
 
     public boolean hasActiveKey() {
-        return !keys.isEmpty() && keys.containsKey(activeVersion);
+        return dummy != null && !keys.isEmpty() && keys.containsKey(activeVersion);
     }
 
     public EncryptedTemplate encrypt(Binding binding, float[] embedding) {
+        if (!hasActiveKey()) throw unavailable();
+        return seal(binding, embedding, activeVersion, keys.get(activeVersion));
+    }
+
+    public float[] decrypt(Binding binding, EncryptedTemplate encrypted) {
+        SecretKey key = hasActiveKey() && encrypted != null && isVersion(encrypted.keyVersion)
+                ? keys.get(encrypted.keyVersion) : null;
+        return open(binding, encrypted, key);
+    }
+
+    /** Uses the same AES-GCM and vector codec as a real template with a separate in-memory key. */
+    public float[] decryptDummy() {
+        if (dummy == null) throw unavailable();
+        return open(dummy.binding(), dummy.encrypted(), dummy.key());
+    }
+
+    private DummyTemplate createDummy() {
+        byte[] material = new byte[32];
+        float[] vector = new float[DIMENSIONS];
+        try {
+            random.nextBytes(material);
+            SecretKey key = new SecretKeySpec(material, "AES");
+            vector[0] = 1.0f;
+            var binding = new Binding(1, "00000000-0000-0000-0000-000000000000",
+                    "dummy-model-v1", "dummy-preprocess-v1", "dummy-policy-v1");
+            return new DummyTemplate(binding, seal(binding, vector, "dummy-v1", key), key);
+        } catch (RuntimeException failure) {
+            // An unavailable dummy disables only face authentication, never application startup.
+            return null;
+        } finally {
+            Arrays.fill(material, (byte) 0);
+            Arrays.fill(vector, 0.0f);
+        }
+    }
+
+    private EncryptedTemplate seal(Binding binding, float[] embedding, String keyVersion, SecretKey key) {
         byte[] plaintext = null;
         try {
-            require(hasActiveKey());
+            require(key != null);
             plaintext = serialize(embedding);
             byte[] nonce = new byte[NONCE_BYTES];
             random.nextBytes(nonce);
             Cipher cipher = Cipher.getInstance(CIPHER);
-            cipher.init(Cipher.ENCRYPT_MODE, keys.get(activeVersion), new GCMParameterSpec(TAG_BYTES * Byte.SIZE, nonce));
-            cipher.updateAAD(associatedData(binding, activeVersion, AAD_VERSION));
+            cipher.init(Cipher.ENCRYPT_MODE, key, new GCMParameterSpec(TAG_BYTES * Byte.SIZE, nonce));
+            cipher.updateAAD(associatedData(binding, keyVersion, AAD_VERSION));
             byte[] combined = cipher.doFinal(plaintext);
             require(combined.length == PAYLOAD_BYTES + TAG_BYTES);
             return new EncryptedTemplate(Arrays.copyOf(combined, PAYLOAD_BYTES), nonce,
-                    Arrays.copyOfRange(combined, PAYLOAD_BYTES, PAYLOAD_BYTES + TAG_BYTES), activeVersion, AAD_VERSION);
+                    Arrays.copyOfRange(combined, PAYLOAD_BYTES, PAYLOAD_BYTES + TAG_BYTES), keyVersion, AAD_VERSION);
         } catch (GeneralSecurityException | RuntimeException failure) {
             throw unavailable();
         } finally {
@@ -69,14 +107,12 @@ public class FaceTemplateCryptoService {
         }
     }
 
-    public float[] decrypt(Binding binding, EncryptedTemplate encrypted) {
+    private static float[] open(Binding binding, EncryptedTemplate encrypted, SecretKey key) {
         byte[] plaintext = null;
         try {
-            require(hasActiveKey() && encrypted != null && AAD_VERSION.equals(encrypted.aadVersion)
+            require(key != null && encrypted != null && AAD_VERSION.equals(encrypted.aadVersion)
                     && isVersion(encrypted.keyVersion) && hasLength(encrypted.ciphertext, PAYLOAD_BYTES)
                     && hasLength(encrypted.nonce, NONCE_BYTES) && hasLength(encrypted.tag, TAG_BYTES));
-            SecretKey key = keys.get(encrypted.keyVersion);
-            require(key != null);
             byte[] combined = Arrays.copyOf(encrypted.ciphertext, PAYLOAD_BYTES + TAG_BYTES);
             System.arraycopy(encrypted.tag, 0, combined, PAYLOAD_BYTES, TAG_BYTES);
             Cipher cipher = Cipher.getInstance(CIPHER);
@@ -204,6 +240,8 @@ public class FaceTemplateCryptoService {
 
     public record Binding(long userId, String templateVersion, String modelVersion,
                           String preprocessVersion, String policyVersion) {}
+
+    private record DummyTemplate(Binding binding, EncryptedTemplate encrypted, SecretKey key) {}
 
     public record EncryptedTemplate(byte[] ciphertext, byte[] nonce, byte[] tag,
                                     String keyVersion, String aadVersion) {

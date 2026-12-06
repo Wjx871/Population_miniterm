@@ -12,7 +12,13 @@ public interface FaceAuthUserLockMapper {
 
     record RoleRow(String roleCode, String status) {}
 
+    record LoginUserRow(Long userId, String username, Long roleId, String status) {
+        @Override public String toString() { return "LoginUserRow[redacted]"; }
+    }
+
     UserRow lockUser(@Param("userId") long userId);
+
+    LoginUserRow lockUserByUsername(@Param("username") String username);
 
     RoleRow lockRole(@Param("roleId") long roleId);
 }

@@ -1,9 +1,20 @@
 package com.wjx871.population.faceauth;
 
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.ObjectReader;
+import jakarta.servlet.http.HttpServletRequest;
+import java.io.IOException;
 import java.util.Set;
+import org.springframework.http.HttpHeaders;
 
 final class FaceInputs {
+    private static final int LOGIN_CHALLENGE_BODY_LIMIT = 4096;
+    private static final ObjectReader LOGIN_CHALLENGE_JSON = new ObjectMapper()
+            .readerFor(JsonNode.class)
+            .with(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY, DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
+
     private FaceInputs() {}
 
     record Reauth(String purpose, String currentPassword, boolean consentAccepted, String consentVersion) {
@@ -24,15 +35,26 @@ final class FaceInputs {
         return password(body);
     }
 
-    static String loginChallenge(JsonNode body) {
-        requireObject(body, Set.of("username"));
-        return normalizedUsername(text(body, "username"));
+    static String loginChallenge(HttpServletRequest request) {
+        if (request.getContentLengthLong() > LOGIN_CHALLENGE_BODY_LIMIT
+                || request.getHeader(HttpHeaders.CONTENT_ENCODING) != null) {
+            throw invalid();
+        }
+        try {
+            byte[] bytes = request.getInputStream().readNBytes(LOGIN_CHALLENGE_BODY_LIMIT + 1);
+            if (bytes.length > LOGIN_CHALLENGE_BODY_LIMIT) throw invalid();
+            JsonNode body = LOGIN_CHALLENGE_JSON.readValue(bytes);
+            requireObject(body, Set.of("username"));
+            return normalizedUsername(text(body, "username"));
+        } catch (IOException ex) {
+            throw invalid();
+        }
     }
 
     static String normalizedUsername(String value) {
         String normalized = value == null ? "" : value.trim();
         if (normalized.isBlank() || normalized.codePointCount(0, normalized.length()) > 50
-                || normalized.codePoints().anyMatch(Character::isISOControl)) {
+                || value.codePoints().anyMatch(cp -> Character.isISOControl(cp) || (cp >= 0xd800 && cp <= 0xdfff))) {
             throw invalid();
         }
         return normalized;

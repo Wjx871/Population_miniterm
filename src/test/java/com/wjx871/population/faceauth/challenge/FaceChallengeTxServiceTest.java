@@ -102,6 +102,9 @@ class FaceChallengeTxServiceTest {
         assertThat(unknown.action()).isIn("TURN_LEFT", "TURN_RIGHT");
         assertCode(() -> service.consumeLoginChallenge(unknown.challengeId(), "viewer"),
                 FaceErrorCode.CHALLENGE_INVALID);
+        assertCode(() -> service.consumeLoginChallenge(known.challengeId(), "Viewer"),
+                FaceErrorCode.CHALLENGE_INVALID);
+        assertThat(status(known)).isEqualTo("ISSUED");
         var unknownSnapshot = service.consumeLoginChallenge(unknown.challengeId(), " fixture-no-account ");
         var knownSnapshot = service.consumeLoginChallenge(known.challengeId(), "viewer");
         assertThat(unknownSnapshot.userId()).isNull();

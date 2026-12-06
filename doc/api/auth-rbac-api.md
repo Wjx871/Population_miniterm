@@ -45,7 +45,7 @@ Authorization: Bearer <token>
 
 ## 退出
 
-`POST /api/auth/logout`：记录退出日志并返回成功，前端随后删除本地 token。当前版本为无状态 JWT，没有 token 黑名单或刷新令牌；已签发 token 在到期前仍可用于请求。需要强制失效时，后续可增加黑名单或短令牌加刷新令牌机制。
+`POST /api/auth/logout`：通过 `TokenRevocationService` 撤销当前 JWT 的 `jti`，记录退出审计。退出成功后，旧 token 在对应撤销模式覆盖的实例上立即失效，再请求受保护接口会返回 401；前端应清除本地 token。当前支持单实例本地撤销、共享持久化数据库及共享 Redis 模式，实例间的一致性取决于实际配置。默认关闭的[人脸登录](face-auth-api.md)复用同一 `LoginVO`、权限与数据范围解析，以及此登出撤销机制。
 
 ## 错误示例
 

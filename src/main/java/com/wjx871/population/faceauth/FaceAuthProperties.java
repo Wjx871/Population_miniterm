@@ -23,13 +23,16 @@ public class FaceAuthProperties {
     private int maxHeight = 480;
     private int maxFrameBytes = 204800;
     private int maxRequestBytes = 3145728;
+    // Candidate only; calibrate and freeze before a real matching rollout.
+    private double matchThreshold = 0.40;
 
     @PostConstruct
     void validate() {
         capturePolicy();
         if (challengeTtlSeconds < 1 || challengeTtlSeconds > 600
                 || consentVersion == null || !consentVersion.matches("[A-Za-z0-9][A-Za-z0-9._:-]{0,63}")
-                || consentText == null || consentText.isBlank()) {
+                || consentText == null || consentText.isBlank()
+                || !(matchThreshold > 0.0 && matchThreshold < 1.0)) {
             throw new IllegalStateException("Invalid face authentication configuration");
         }
     }

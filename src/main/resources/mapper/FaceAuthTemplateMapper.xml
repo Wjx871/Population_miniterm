@@ -19,6 +19,21 @@
         </constructor>
     </resultMap>
 
+    <resultMap id="loginTemplateRow" type="com.wjx871.population.faceauth.FaceAuthTemplateMapper$LoginTemplateRow">
+        <constructor>
+            <arg column="template_version" javaType="java.lang.String"/>
+            <arg column="row_version" javaType="java.lang.Long"/>
+            <arg column="model_version" javaType="java.lang.String"/>
+            <arg column="preprocess_version" javaType="java.lang.String"/>
+            <arg column="policy_version" javaType="java.lang.String"/>
+            <arg column="embedding_ciphertext" javaType="_byte[]"/>
+            <arg column="aes_nonce" javaType="_byte[]"/>
+            <arg column="aes_tag" javaType="_byte[]"/>
+            <arg column="key_version" javaType="java.lang.String"/>
+            <arg column="aad_version" javaType="java.lang.String"/>
+        </constructor>
+    </resultMap>
+
     <!-- One current snapshot: ACTIVE wins over every historical REVOKED row. -->
     <select id="selectStatus" resultMap="statusRow">
         SELECT status, enrolled_at, updated_at, revoked_at, template_version
@@ -34,6 +49,14 @@
 
     <select id="lockActive" resultMap="activeRow" flushCache="true" useCache="false">
         SELECT template_id, template_version, row_version
+        FROM face_template
+        WHERE active_user_id = #{userId}
+        FOR UPDATE
+    </select>
+
+    <select id="lockActiveForLogin" resultMap="loginTemplateRow" flushCache="true" useCache="false">
+        SELECT template_version, row_version, model_version, preprocess_version, policy_version,
+               embedding_ciphertext, aes_nonce, aes_tag, key_version, aad_version
         FROM face_template
         WHERE active_user_id = #{userId}
         FOR UPDATE

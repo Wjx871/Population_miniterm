@@ -12,6 +12,16 @@ public interface FaceAuthTemplateMapper {
 
     record ActiveRow(Long templateId, String templateVersion, Long rowVersion) {}
 
+    record LoginTemplateRow(String templateVersion, Long rowVersion, String modelVersion,
+            String preprocessVersion, String policyVersion, byte[] ciphertext, byte[] nonce, byte[] tag,
+            String keyVersion, String aadVersion) {
+        EncryptedTemplate payload() {
+            return new EncryptedTemplate(ciphertext, nonce, tag, keyVersion, aadVersion);
+        }
+
+        @Override public String toString() { return "LoginTemplateRow[redacted]"; }
+    }
+
     record TemplateWrite(long userId, String templateVersion, String modelVersion, String preprocessVersion,
             String policyVersion, String consentVersion, EncryptedTemplate payload, LocalDateTime writtenAt) {}
 
@@ -20,6 +30,7 @@ public interface FaceAuthTemplateMapper {
     String selectActiveVersion(@Param("userId") long userId);
 
     ActiveRow lockActive(@Param("userId") long userId);
+    LoginTemplateRow lockActiveForLogin(@Param("userId") long userId);
 
     int insertActive(@Param("write") TemplateWrite write);
 

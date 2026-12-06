@@ -48,16 +48,29 @@ public class AuthService implements UserDetailsService {
             throw new BusinessException(HttpStatus.FORBIDDEN, "角色已停用");
         }
 
+        LoginVO login = issueVerifiedLogin(systemUser, httpRequest.getHeader(S2TraceContext.TRACE_HEADER),
+                operationLogService.clientIp(httpRequest));
+        operationLogService.record(systemUser.getUserId(), "LOGIN_SUCCESS", "SUCCESS", null, httpRequest);
+        return login;
+    }
+
+    /** Internal success path; the caller must verify the credential and supply current account data. */
+    public LoginVO issueVerifiedLogin(SystemUser systemUser, String traceHeader, String lastLoginIp) {
+        if (!"ENABLED".equals(systemUser.getStatus())) {
+            throw new BusinessException(HttpStatus.FORBIDDEN, "账号已停用");
+        }
+        if (!"ENABLED".equals(systemUser.getRoleStatus())) {
+            throw new BusinessException(HttpStatus.FORBIDDEN, "角色已停用");
+        }
         AuthenticatedUser user;
         JwtService.IssuedJwt issued;
-        try (S2TraceContext.Scope ignored = S2TraceContext.open(httpRequest.getHeader(S2TraceContext.TRACE_HEADER))) {
+        try (S2TraceContext.Scope ignored = S2TraceContext.open(traceHeader)) {
             revocations.requireLoginStore();
             user = toAuthenticatedUser(systemUser);
             issued = jwtService.createIssuedToken(user);
             revocations.verifyIssuedTokenNotSuperseded(issued.issuedAt());
         }
-        authMapper.updateLastLogin(user.userId(), operationLogService.clientIp(httpRequest));
-        operationLogService.record(user.userId(), "LOGIN_SUCCESS", "SUCCESS", null, httpRequest);
+        authMapper.updateLastLogin(user.userId(), lastLoginIp);
         return new LoginVO(issued.token(), "Bearer", jwtService.getExpireSeconds(), UserVO.from(user));
     }
 

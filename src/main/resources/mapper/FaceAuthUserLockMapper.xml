@@ -16,8 +16,21 @@
         </constructor>
     </resultMap>
 
+    <resultMap id="loginUserRow" type="com.wjx871.population.faceauth.FaceAuthUserLockMapper$LoginUserRow">
+        <constructor>
+            <idArg column="user_id" javaType="java.lang.Long"/>
+            <arg column="username" javaType="java.lang.String"/>
+            <arg column="role_id" javaType="java.lang.Long"/>
+            <arg column="status" javaType="java.lang.String"/>
+        </constructor>
+    </resultMap>
+
     <select id="lockUser" resultMap="userRow" flushCache="true" useCache="false">
         SELECT role_id, status, password_hash FROM sys_user WHERE user_id = #{userId} FOR UPDATE
+    </select>
+
+    <select id="lockUserByUsername" resultMap="loginUserRow" flushCache="true" useCache="false">
+        SELECT user_id, username, role_id, status FROM sys_user WHERE username = #{username} FOR UPDATE
     </select>
 
     <select id="lockRole" databaseId="mysql" resultMap="roleRow" flushCache="true" useCache="false">

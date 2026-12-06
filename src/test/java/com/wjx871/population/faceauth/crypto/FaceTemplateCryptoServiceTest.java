@@ -127,6 +127,18 @@ class FaceTemplateCryptoServiceTest {
         assertThat(service.decrypt(BINDING, copy)).containsExactly(unitVector());
     }
 
+    @Test
+    void dummyRoundTripUsesAnIndependentKeyAndFreshPlaintextBuffers() {
+        var disabled = service("k", "");
+        assertThat(disabled.hasActiveKey()).isFalse();
+
+        float[] first = disabled.decryptDummy();
+        assertThat(first).containsExactly(unitVector());
+        Arrays.fill(first, 0.0f);
+        assertThat(disabled.decryptDummy()).containsExactly(unitVector());
+        unavailable(() -> disabled.encrypt(BINDING, unitVector()));
+    }
+
     private static FaceTemplateCryptoService service(String version, String key) {
         return new FaceTemplateCryptoService(version, key, "");
     }

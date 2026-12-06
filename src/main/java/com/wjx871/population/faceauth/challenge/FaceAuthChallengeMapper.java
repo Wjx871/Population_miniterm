@@ -3,6 +3,7 @@ package com.wjx871.population.faceauth.challenge;
 import java.time.LocalDateTime;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
+import org.apache.ibatis.annotations.Select;
 
 /** Authoritative challenge writes and reads belong on the primary data source. */
 @Mapper
@@ -17,6 +18,9 @@ interface FaceAuthChallengeMapper {
 
     int consumeSelf(@Param("hash") byte[] hash, @Param("purpose") String purpose,
             @Param("userId") Long userId, @Param("sessionHash") byte[] sessionHash);
+
+    @Select("SELECT normalized_username FROM face_challenge WHERE challenge_id_hash = #{hash} AND purpose = 'LOGIN'")
+    String selectLoginUsername(@Param("hash") byte[] hash);
 
     int consumeLogin(@Param("hash") byte[] hash, @Param("username") String username);
 

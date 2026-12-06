@@ -90,7 +90,9 @@ public class FaceChallengeTxService {
     public ConsumedFaceChallenge consumeLoginChallenge(String challengeId, String username) {
         byte[] hash = challengeHash(challengeId);
         String normalized = normalizeUsername(username);
-        if (normalized == null) {
+        // MySQL's username collation can compare distinct strings as equal. Match the exact
+        // trim-normalized binding before allowing the guarded UPDATE or disclosing expiry.
+        if (normalized == null || !normalized.equals(mapper.selectLoginUsername(hash))) {
             throw invalid();
         }
         int updated = mapper.consumeLogin(hash, normalized);

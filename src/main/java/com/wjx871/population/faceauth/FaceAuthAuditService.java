@@ -14,7 +14,7 @@ public class FaceAuthAuditService {
     static final String ENROLL_PATH = "/api/me/face/enroll";
     static final String UPDATE_PATH = "/api/me/face/template/update";
     static final String REVOKE_PATH = "/api/me/face/revoke";
-    private static final String LOGIN_PATH = "/api/auth/face/login";
+    static final String LOGIN_PATH = "/api/auth/face/login";
     private final OperationLogMapper mapper;
 
     public enum Event {
