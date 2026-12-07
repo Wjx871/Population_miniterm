@@ -1,0 +1,86 @@
+{
+  "spec_id": "p2-b.2-minifasnet-equivalence-v2",
+  "approval": "Approved uniform densification retest after the v1 coverage shortfall; not an independent blind test. Freeze the spec, verifier, and production evaluator before v2 inference.",
+  "roles": ["minifasnet_v1se", "minifasnet_v2"],
+  "tensor": {"shape": [1, 3, 80, 80], "dtype": "float32", "channel_order": "BGR", "range": [0, 255]},
+  "rng": {
+    "algorithm": "numpy.random.PCG64",
+    "seed": 20261207,
+    "role_stride": 1099511627776,
+    "draw_order": "Advance by role index times role_stride. Generate base families in table order, then endpoint pairs in table order (A before B; coarse noise before fine noise). Use Generator.random float64 in C order; U is uniform [0,1). Clip before the final float32 cast. No draws depend on model outputs."
+  },
+  "base_samples_per_role": 256,
+  "base_families": [
+    {"id": "base-constant", "count": 16, "formula": "All channels/pixels = constant_values[j]."},
+    {"id": "base-low-contrast", "count": 48, "formula": "16 + (13*j mod 224) + (0.125 + 0.25*(j mod 8))*(2*U-1), one U per channel/pixel."},
+    {"id": "base-uniform-noise", "count": 48, "formula": "255*U, one U per channel/pixel."},
+    {"id": "base-gradient", "count": 48, "formula": "u=x/79, v=y/79. Pick [u,v,(u+v)/2,(1-u+v)/2][j mod 4], reverse when floor(j/4) is odd. Broadcast across BGR. L=11*j mod 70; H=255-(7*j mod 70); L+(H-L)*ramp."},
+    {"id": "base-spatial-frequency", "count": 48, "formula": "k=[1,2,3,4,5,8,10,16][j mod 8], z=[x,y,x+y][floor(j/8) mod 3], b in [0,1,2], s=+1 if floor((z+b+floor(j/24))/k) is even else -1. Pixel=127.5+(24+8*(j mod 12))*s."},
+    {"id": "base-channel-extreme", "count": 48, "formula": "For j<6, use the B,G,R bits (least significant first) of j+1 times 255, broadcast spatially. Otherwise q=j-6, b=q mod 3 is the variable channel; other channels are 255*(floor(q/3) mod 2) and its complement in BGR order. Variable channel=255 if floor((x+2*y+q)/(1+floor(q/6))) is odd else 0."}
+  ],
+  "base_ids": "<family>-<j:03d>, zero-based j within each family; role qualifies an ID when recorded per role.",
+  "constant_values": [0, 1, 2, 4, 8, 16, 32, 64, 96, 127, 128, 160, 192, 224, 254, 255],
+  "interpolation": {
+    "probe_count": 2080,
+    "steps_per_pair": 52,
+    "ids": "probe-<pair:02d>-<step:02d>, pair=1..40 and step=1..52. Each case links corresponding V1SE and V2 tensors with the same ID.",
+    "formula": "a=step/53; round to float32 after clipping the float64 expression (1-a)*A+a*B. Endpoint pairs and steps are fixed before reference or target inference; only probe IDs count toward coverage.",
+    "endpoint_formula": "L + C[b] + GX*(2*x/79-1) + GY*(2*y/79-1) + P*s + T*(2*Uc-1) + N*(2*Uf-1). Periodic sign s is +1 if floor((x+dx[b])/kx)+floor((y+dy[b])/ky) is even, otherwise -1. dx=[0,1,3], dy=[0,2,1]; kx=0 or ky=0 contributes 0. Uc is sampled as independent 3x10x10 values and expanded in 8x8 tiles; Uf is independent 3x80x80. Zero-amplitude T or N consumes no draws. Clip endpoints to [0,255] as float64 before mixing.",
+    "parameter_order": ["L", "C_BGR", "GX", "GY", "P", "kx", "ky", "T", "N"],
+    "endpoints": {
+      "black": [0, [0, 0, 0], 0, 0, 0, 0, 0, 0, 0],
+      "dim-flat": [22, [0, 0, 0], 0, 0, 0, 0, 0, 0, 0],
+      "mid-flat": [127.5, [0, 0, 0], 0, 0, 0, 0, 0, 0, 0],
+      "white": [255, [0, 0, 0], 0, 0, 0, 0, 0, 0, 0],
+      "dim-smooth": [48, [-8, 0, 11], 12, 7, 0, 0, 0, 2, 0],
+      "bright-smooth": [208, [11, 0, -8], -27, 9, 0, 0, 0, 2, 0],
+      "warm-ramp": [118, [-64, 3, 70], 38, -15, 0, 0, 0, 0, 0],
+      "cool-ramp": [133, [67, -12, -55], -19, 51, 0, 0, 0, 0, 0],
+      "green-smooth": [119, [-38, 70, -38], 11, -17, 0, 0, 0, 0, 0],
+      "magenta-smooth": [125, [39, -78, 39], -23, 13, 0, 0, 0, 0, 0],
+      "wide-checker": [122, [-17, 0, 21], 9, 0, 89, 13, 17, 0, 0],
+      "fine-checker": [127.5, [6, 1, -9], 0, 0, 101, 1, 1, 0, 0],
+      "x-stripes": [146, [9, 5, -26], 5, 11, 64, 3, 0, 0, 0],
+      "y-stripes": [97, [-14, 25, 4], 17, -4, 66, 0, 7, 0, 0],
+      "coarse-noise": [135, [3, -1, 15], 15, -8, 0, 0, 0, 94, 0],
+      "fine-noise": [127.5, [0, 0, 0], 0, 0, 0, 0, 0, 0, 127.5],
+      "mixed-texture": [96, [29, 0, -22], 16, 16, 24, 5, 9, 47, 17],
+      "bright-texture": [190, [-24, 17, 5], -14, 18, 17, 6, 11, 22, 35],
+      "dim-blue-grain": [49, [31, -13, -24], 9, 6, 0, 0, 0, 8, 25],
+      "bright-red-grain": [184, [-40, 0, 37], 2, -12, 0, 0, 0, 17, 31]
+    },
+    "endpoint_pairs": [
+      ["black", "white"], ["black", "dim-smooth"], ["black", "wide-checker"], ["black", "fine-noise"],
+      ["white", "bright-smooth"], ["white", "fine-checker"], ["white", "coarse-noise"], ["white", "bright-texture"],
+      ["dim-flat", "bright-smooth"], ["dim-flat", "x-stripes"], ["dim-flat", "warm-ramp"], ["dim-flat", "dim-blue-grain"],
+      ["mid-flat", "cool-ramp"], ["mid-flat", "y-stripes"], ["mid-flat", "fine-noise"], ["mid-flat", "mixed-texture"],
+      ["dim-smooth", "bright-smooth"], ["dim-smooth", "fine-checker"], ["dim-smooth", "coarse-noise"], ["dim-smooth", "bright-red-grain"],
+      ["bright-smooth", "wide-checker"], ["bright-smooth", "x-stripes"], ["bright-smooth", "dim-blue-grain"], ["bright-smooth", "mixed-texture"],
+      ["warm-ramp", "cool-ramp"], ["warm-ramp", "fine-noise"], ["warm-ramp", "bright-texture"], ["cool-ramp", "y-stripes"],
+      ["cool-ramp", "bright-red-grain"], ["green-smooth", "magenta-smooth"], ["green-smooth", "wide-checker"], ["green-smooth", "coarse-noise"],
+      ["magenta-smooth", "fine-checker"], ["magenta-smooth", "mixed-texture"], ["wide-checker", "fine-checker"], ["wide-checker", "bright-texture"],
+      ["x-stripes", "y-stripes"], ["fine-checker", "fine-noise"], ["coarse-noise", "fine-noise"], ["dim-blue-grain", "bright-red-grain"]
+    ]
+  },
+  "runtime": {"provider": "CPUExecutionProvider", "intra_threads": 2, "inter_threads": 1, "input_name": "images", "output_name": "logits", "output_shape": [1, 3]},
+  "acceptance": {
+    "logit_absolute_term": 0.0002,
+    "logit_relative_term": 0.0001,
+    "logit_global_max_abs": 0.002,
+    "probability_max_abs": 0.0002,
+    "argmax_flips_max": 0,
+    "evaluator_flips_max": 0,
+    "non_finite_max": 0,
+    "policy_version": "r02-policy-v1",
+    "real_class": 1,
+    "role_weights": [1.0, 1.0],
+    "per_model_floor": null,
+    "threshold": 0.65,
+    "decision": "Mean of production float64 stable softmax probabilities, with class 1 the unique highest and its probability at least 0.65. Both sides use the production PAD evaluator.",
+    "coverage": "Fused Torch-reference class-1 probability from production float64 postprocessing, distinct probe IDs only. Require at least min_distinct IDs in each interval; a shortfall fails the run without adaptive probes.",
+    "coverage_bins": [
+      {"id": "below", "lo": 0.64, "hi": 0.65, "hi_inclusive": false, "min_distinct": 5},
+      {"id": "at-or-above", "lo": 0.65, "hi": 0.66, "hi_inclusive": true, "min_distinct": 5}
+    ]
+  }
+}
