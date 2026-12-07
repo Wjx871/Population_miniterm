@@ -131,3 +131,48 @@ Compose `config --quiet`、`up -d --no-build`（固定镜像 ID）与授权就�
 - **本地复核（退出 0）**：核验分支 `personal/walker/face-auth/p2-c-runtime` 基线 `e840ecf3ad5c9387effac0aa8285a326994d481a`；确认 18 项白名单新增/修改文件零隐藏忽略项、零业务/模板/依赖改动、零令牌或模型二进制；复跑仓外 venv `pytest` 268 passed / 0 failed；`p2-b2-conversion-evidence.md` 仅新增首部最终状态摘要，§1–§9 历史原文逐字保留。
 - **云端 SSH 实时独立复测（退出 0）**：核验 `docker ps -a` 仅运行 `yixun-face-auth-p2-c`（`sha256:54d47d0d6ff95f1a9277114ab3f4545b1e69a55761eba903079fa3c3f31e594d`），非回环仅监听 TCP/22，回环仅 `127.0.0.1:8870`；`docker inspect` 确认全部隔离限额（`10001:10001`、`ReadonlyRootfs=true`、`CapDrop=["ALL"]`、`no-new-privileges:true`、`2 CPU`、`1536 MiB` 无额外 Swap、`PidsLimit=128`、`/tmp` 32m tmpfs、`/models` 只读挂载）；`/opt/yixun/face-auth/models/` 5 文件均为 `0644 root:root` 且 SHA-256 与版本绑定精确匹配；独立发起活体探针与实时合成请求确认未鉴权 401、`/docs` 与 `/openapi.json` 404、鉴权 `/health` 200 `UP`、`/ready` 200 `READY`、3 帧合成 JPEG `422 NO_FACE` 回显 `requestId`、错误 `policyVersion` `409 VERSION_MISMATCH` 回显 `requestId`；探针后复核 `docker diff` 0 行、`/tmp` 0 文件、容器日志仅 6 行无令牌/access log/请求体；核验 `/opt/yixun/face-auth/evidence/p2-c/` 42 份 `0440` 文件与 `sha256-index.json` 41/41 `BAD=0` 且零令牌泄露，`/opt/yixun/face-auth/evidence/p2-b2/` 未受影响。
 - **检查点口径建议（待小 g 远端终审确认）**：建议 `CP-10` 经小 g 终审确认后按非商业封闭课程轨道一口径转 `PASS`（E2）；`CP-13` 本轮已补齐单服务隔离 E2 证据，但尚缺 Java 真实 HTTP 联调与正式进程强制崩溃恢复实测，暂维持 `BLOCKED`；`CP-11`/`CP-12`、真人完整成功路径与 `G1` 维持 `BLOCKED`。在获小 g 终审前正式进度账本仍保守记为 `10/28 PASS`。
+
+---
+
+## P2-C.1 进程强制崩溃失败关闭与人工恢复实测
+
+2026-12-07（北京时间）执行。本节单独追加，保留前述 P2-C 实测和历史复核原文。专项基线为 `personal/walker/face-auth/p2-c-runtime` @ `c911e7880837f14083588de1745be2273e47c5e2`。开工时小 g 已确认 CP-10 为 `PASS`（E2），正式台账为 11/28；本专项提交 CP-13 的崩溃和恢复补充证据，待独立复核签收。
+
+### 试验环境与判断方式
+
+严格复核 Azure 主机 Ed25519 指纹后，使用[专项脚本](../../../services/face-auth/tools/p2_c_runtime/crash_recovery_checks.py)创建两枚并依次销毁独立容器。镜像固定为 `sha256:54d47d0d6ff95f1a9277114ab3f4545b1e69a55761eba903079fa3c3f31e594d`，挂载原模型目录只读，映射到独立的 127.0.0.1 临时端口。两枚容器均核实 UID/GID 10001、单 worker、无 access log、2 vCPU、1536 MiB 内存且无额外 Swap、PID 上限 128、只读根、32 MiB 受限 tmpfs、能力全部移除、禁止新增权限、原版本绑定与线程参数、2 个分析槽、4500 ms 预算、`RestartPolicy=no`。仅用纯合成无脸 JPEG；令牌只由云端 0600 文件提供，不复制出主机。
+
+仅对本次 `docker create` 返回的临时容器 ID 执行 `docker kill --signal=SIGKILL` 和人工 `docker start`。恢复时长从调用 `docker start` 起至第一次认证探针取得目标 HTTP 200，包含探测开销。重启后重新查询动态端口。新 PID、不同 `StartedAt`、第二次 Uvicorn 等待及完成启动标记和认证 `READY` 一并确认重新启动；冻结源码在设置就绪前会调用资产校验和运行时初始化，因此以就绪证据确认模型重新核验，不把日志标记表述为模型逐件校验日志。**这是人工重启恢复，不是自动自愈。**
+
+### 两场景结果
+
+| 场景 | SIGKILL 与停机探针 | 人工启动至 UP / READY（ms） | 重启后合成请求 |
+| --- | --- | ---: | --- |
+| 空闲，PID 20417 → 20625，回环 32793 → 32794 | 命令退出 0；容器退出 137，`Running=false`、`OOMKilled=false`、`RestartCount=0`；health、ready 均 `ConnectionRefusedError` | 1385.793 / 1387.369 | 单请求及双槽均 `422 NO_FACE`，3/3 回显；无向量 |
+| 分析中，PID 20836 → 21053，回环 32795 → 32796 | 命令退出 0；容器退出 137，`Running=false`、`OOMKilled=false`、`RestartCount=0`；health、ready 均 `ConnectionRefusedError` | 1367.178 / 1368.650 | 单请求与双槽均 `422 NO_FACE`；超额第 3 路 `503 SERVICE_NOT_READY`（`srv-*`），随后再次 `422 NO_FACE`；4/4 对应请求回显，无向量 |
+
+分析中场景使用两路各 8 帧、640×480：两份请求体在本轮局部计时 0.035 / 0.063 ms 发完，2.763 ms 时观察到比空闲基线多两条线程；冻结程序在合法请求体解析完成后才提交分析任务，且此时两路套接字均无响应可读。2.944 ms 发出 SIGKILL 命令；两个请求最终都为 `RemoteDisconnected`，无 HTTP 状态、无 200、无 embedding。命令于 337.116 ms 返回；这是 Docker 命令完成时间，不能当作实际发送信号的时间。重测时第 3 路的 503 在两路均确认持槽后判定，两个已占用请求随后正常完成。
+
+两枚临时容器恢复后均 `docker diff` 空、`/tmp` 0 项，每枚累计日志 12 行、两次正常启动标记；无令牌、access log、图像、向量或 traceback。资源为前后点采样而非峰值：空闲场景容器 RSS 从 214904 到 271908 KiB；分析中场景启动后 / 终止前 / 恢复后为 215036 / 218172 / 271900 KiB；全部采样最低宿主 `MemAvailable` 2556996 KiB，最低磁盘余量 18642878464 B，无 OOM。
+
+### 原状保护、证据与回归
+
+正式容器 `f8377a1e5a9c432ad5bf7b2d89ba1c9eb38be9b4fa5aa23004dd149e4cf30230` 的 `StartedAt` 一直为 `2026-12-07T13:11:43.804076949Z`，PID 13370，日志 6 行，`docker diff` 和 `/tmp` 均为 0，认证 UP / READY 正常。收尾仅余正式容器；通过轮次使用的 4 个临时回环端口均复核关闭，非回环仅 TCP/22。四 ONNX 与运行时清单的字节数、SHA-256、0644 root:root 和普通文件类型未变。既有 P2-B.2（40 文件）和 P2-C（42 文件）归档均对内容与权限前后取树摘要，逐项一致，P2-C 索引仍为原散列。未变更网络或正式容器，未停止 VM。
+
+云端命令为 `PYTHONPATH=/opt/yixun/face-auth/build/p2-c/tools python3 -B <本次独立运行目录>/crash_recovery_checks.py`，脚本上传后先核验本地与云端 SHA-256。首轮 Python 退出 1（SSH 包装器最后一行 Windows CR 导致外层退出 2）：在途强杀与双断开已观察到，但恢复后第 3 路探针早于两路完成服务端接纳，未通过 `CRASH_OVERLOAD_RECOVERY`。保留该轮失败回执；仅将探针改为有界等待两槽确实被占用，未改镜像、应用、预算或判定门槛。复测 Python 与 SSH 均退出 0，归档校验命令退出 0。
+
+| `/opt/yixun/face-auth/evidence/p2-c1/`（0750） | SHA-256（文件均 0440） |
+| --- | --- |
+| `crash-recovery-initial-fail.json` | `660f4714689862d9ae25fca082de206cc0281509473aebb548225b2e1f6e1896` |
+| `crash-recovery.json` | `9c31697c673531ce68cae382de1ac1ad7240d31a4aaf1235da73e6fdee5bd2cb` |
+| `sha256-index.json` | `ded7a0749c097f17f0cdc9b6cb7207f801bfa312877ea33987381c378a093343` |
+
+仓库外 venv 在 `services/face-auth` 执行 `python -B -m pytest -q -p no:cacheprovider tests tools/p2_b2_convert/test_legacy_audit.py tools/p2_c_runtime`，退出 0，292 通过（此前 268 + [专项单测](../../../services/face-auth/tools/p2_c_runtime/test_crash_recovery.py) 24），既有弃用提示 1 条。
+
+**证据结论（E2）**：建议 CP-13 复核采信本节单服务进程强制崩溃失败关闭与人工恢复证据。未验证 Java/Nginx 端到端行为、真人完整成功路径或真人 PoC-01/02；G1 仍未放行。
+
+### gem P2-C.1 独立复核结论（2026-12-07）
+
+- **本地复核（退出 0）**：核验分支 `personal/walker/face-auth/p2-c-runtime` 基线 `c911e7880837f14083588de1745be2273e47c5e2`；仅新增 `crash_recovery_checks.py`、`test_crash_recovery.py` 并向本文件末尾追加 P2-C.1 章节（原 P2-C 正文零改动），零受保护文件/业务代码/Compose 改动；逐行审查脚本确认严格采用正式镜像与隔离参数、`--restart=no`、仅强杀临时容器 ID 且 `finally` 销毁；仓外 venv `pytest` 292 passed / 0 failed。
+- **云端 SSH 独立复核（退出 0）**：核验 `docker ps -a` 仅存正式容器 `yixun-face-auth-p2-c`（`f8377a1e5a9c432ad5bf7b2d89ba1c9eb38be9b4fa5aa23004dd149e4cf30230`、`StartedAt=2026-12-07T13:11:43.804076949Z`、`PID 13370`、`RestartCount=0`、`RestartPolicy=no`、`diff=0`、`/tmp=0`、`6` 行日志、实时 `UP`/`READY`），非回环仅 TCP/22；模型目录 5 文件权限与 SHA-256 未变；`/opt/yixun/face-auth/evidence/p2-c1/` 3 份 `0440` 文件与 `sha256-index.json` 2/2 `BAD=0` 且零令牌泄露，`crash-recovery.json` 完整覆盖空闲与双并发在途两场景全部断言，`crash-recovery-initial-fail.json` 如实留存；`p2-b2` 与 `p2-c` 历史归档均逐位未变。
+- **CP-13 验收建议**：结合此前 R02 合同单测（E1）、P2-C 单服务协议/并发许可/不落盘/合成负载证据（E2）及本次 P2-C.1 空闲与在途进程强制崩溃失败关闭和人工重启恢复证据（E2），建议小 g 远端终审裁定 `CP-13` 按封闭课程轨道一口径转 `PASS`（E2）；正式账本在终审裁定前仅同步小 g 已签收的 `CP-10 PASS`（`11/28 PASS`），`CP-13` 留待终审正式落账，`CP-11`/`CP-12`/真人 PoC-01&02/`G1` 维持 `BLOCKED`。
