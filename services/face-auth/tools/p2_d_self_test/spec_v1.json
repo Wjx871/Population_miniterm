@@ -1,0 +1,184 @@
+{
+  "schemaVersion": 1,
+  "specId": "p2-d-self-test-spec-v1",
+  "phaseScope": {
+    "P2-D": "PoC-01 recognition and physical direction calibration, one developer only after separate approval",
+    "P2-E": "PoC-02 independent PAD evaluation, excluded",
+    "P2-F": "Java/MySQL/Python real integration, excluded"
+  },
+  "preCaptureGateStatus": "PENDING_PRE_CAPTURE_CONFIRMATION",
+  "preCaptureRequirements": [
+    "Separate written determination and authorization for this specific self-test and data path before any real capture or transmission",
+    "Non-placeholder confirmation ID and affirmative interaction before camera use",
+    "Second participants, public datasets and resident data are prohibited"
+  ],
+  "protocol": {
+    "modelBundleVersion": "r02-bundle-v1",
+    "preprocessVersion": "r02-bgr112-sface-minifas80-v1",
+    "policyVersion": "r02-policy-v1",
+    "defaultHost": "127.0.0.1",
+    "allowedHosts": [
+      "127.0.0.1",
+      "localhost"
+    ],
+    "defaultPort": 18870
+  },
+  "capture": {
+    "targetFrames": 6,
+    "phaseFrameCounts": [
+      2,
+      2,
+      2
+    ],
+    "captureIntervalMs": 500,
+    "minFrames": 3,
+    "maxFrames": 8,
+    "maxWidth": 640,
+    "maxHeight": 480,
+    "maxFrameBytes": 204800,
+    "maxRequestBytes": 3145728,
+    "uploadMirrored": false,
+    "stages": [
+      "frontal",
+      "direction peak",
+      "return to frontal"
+    ]
+  },
+  "groupOrder": [
+    "S0",
+    "S1",
+    "S2",
+    "S3",
+    "S4",
+    "S5",
+    "S6"
+  ],
+  "groups": {
+    "S0": {
+      "require": [
+        "authenticated health 200 UP",
+        "authenticated ready 200 READY",
+        "unauthenticated health 401"
+      ]
+    },
+    "S1": {
+      "actionOrder": [
+        "TURN_LEFT",
+        "TURN_RIGHT"
+      ],
+      "attemptsPerDirection": 5,
+      "yaw_sign_for_turn_left": 1,
+      "minimumPassesPerDirection": 3,
+      "maximumConsecutiveNonPasses": 2,
+      "stopStatus": "STOPPED_DIRECTION_CALIBRATION_FAILURE",
+      "mustPassBefore": [
+        "S2",
+        "S3",
+        "S4",
+        "S5"
+      ],
+      "noAutomaticSignOrPolicyChange": true
+    },
+    "S2": {
+      "enrollAttempts": 1,
+      "javaCandidateThreshold": 0.4,
+      "loginScenarios": [
+        {
+          "id": "normal_light",
+          "attempts": 2
+        },
+        {
+          "id": "dim_light",
+          "attempts": 2
+        },
+        {
+          "id": "side_light",
+          "attempts": 2
+        },
+        {
+          "id": "eyewear_change",
+          "attempts": 2,
+          "allowNotApplicableBeforeCapture": true
+        }
+      ],
+      "comparison": "Same-subject candidate comparison only; no impostor comparisons or FMR/FAR claims"
+    },
+    "S3": {
+      "cases": [
+        {
+          "id": "no_face",
+          "httpStatus": 422,
+          "errorCode": "NO_FACE"
+        },
+        {
+          "id": "low_quality",
+          "httpStatus": 422,
+          "errorCode": "LOW_QUALITY"
+        },
+        {
+          "id": "multiple_faces",
+          "httpStatus": 422,
+          "errorCode": "MULTI_FACE",
+          "registeredMediumRequired": true
+        },
+        {
+          "id": "version_mismatch",
+          "httpStatus": 409,
+          "errorCode": "VERSION_MISMATCH"
+        }
+      ]
+    },
+    "S4": {
+      "cases": [
+        "static",
+        "opposite_direction",
+        "no_return"
+      ],
+      "httpStatus": 422,
+      "errorCode": "LIVENESS_FAILED"
+    },
+    "S5": {
+      "cases": [
+        "print",
+        "screen"
+      ],
+      "allowedMedia": [
+        "print",
+        "screen"
+      ],
+      "registeredMediumRequired": true,
+      "observation": "blackbox_combined_gate_only",
+      "attribution": "BLACKBOX_COMBINED_GATE_UNATTRIBUTED",
+      "independentPadMetric": false,
+      "retention": "separate approval and register before use; destroy/erase immediately after use; no copies or reuse"
+    },
+    "S6": {
+      "passLatency": [
+        "elapsedMs",
+        "HTTP RTT"
+      ],
+      "summary": [
+        "n",
+        "p50",
+        "p95",
+        "max"
+      ],
+      "quantiles": "nearest-rank",
+      "manualAudit": [
+        "no browser/camera export",
+        "no local temporary images or raw response",
+        "no cloud upload spool",
+        "no image, vector or credential in runtime logs",
+        "no writable layer residue",
+        "no crash dump"
+      ]
+    }
+  },
+  "limitations": {
+    "subjects_count": 1,
+    "impostor_tested": false,
+    "independent_pad_evaluated": false,
+    "formal_cp_unchanged": "12/28 PASS"
+  },
+  "memoryCleanupBoundary": "Release frame lists, vector variables, and capture/preview handles on completion or abort. Python, OpenCV, and native or OS copies are not guaranteed to be overwritten."
+}
