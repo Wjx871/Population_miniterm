@@ -740,7 +740,8 @@ CREATE TABLE face_challenge (
       (purpose = 'LOGIN' AND normalized_username IS NOT NULL AND session_jti_sha256 IS NULL
                          AND accepted_consent_version IS NULL)
        OR
-      (purpose IN ('ENROLL','UPDATE') AND normalized_username IS NULL AND session_jti_sha256 IS NOT NULL
+      (purpose IN ('ENROLL','UPDATE') AND user_id IS NOT NULL
+                         AND normalized_username IS NULL AND session_jti_sha256 IS NOT NULL
                          AND accepted_consent_version IS NOT NULL AND
         ((purpose = 'ENROLL' AND expected_template_version IS NULL) OR
          (purpose = 'UPDATE' AND expected_template_version IS NOT NULL)))

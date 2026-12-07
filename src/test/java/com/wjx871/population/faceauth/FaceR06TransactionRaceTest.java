@@ -69,7 +69,22 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 })
 @AutoConfigureMockMvc(print = MockMvcPrint.NONE)
 @Import(FaceR06ConnectionProbe.Config.class)
-class FaceR06TransactionRaceTest {
+class FaceR06TransactionRaceTest extends FaceTransactionRaceContract {
+    @Override
+    Actors prepareFixture() {
+        db.update("UPDATE jwt_revocation_checkpoint SET min_valid_iat_epoch_ms=0");
+        db.update("UPDATE sys_user SET role_id=1, status='ENABLED' WHERE user_id=1");
+        db.update("UPDATE sys_role SET status='ENABLED' WHERE role_id=1");
+        for (String table : List.of("jwt_revocation", "face_challenge", "face_template", "face_rate_limit", "face_consent_record")) {
+            db.update("DELETE FROM " + table);
+        }
+        db.update("DELETE FROM operation_log WHERE module_name='FACE_AUTH'");
+        return new Actors("viewer", "approver", "123456", 1, 1, 3);
+    }
+}
+
+/** Identical synchronization and outcome assertions for the two database lanes. */
+abstract class FaceTransactionRaceContract {
     private static final String CHALLENGE = "/api/auth/face/challenge";
     private static final String LOGIN = "/api/auth/face/login";
     private static final String ENROLL = "/api/me/face/enroll";
@@ -78,9 +93,9 @@ class FaceR06TransactionRaceTest {
     private static final String REVOKE = "/api/me/face/revoke";
     private static final String ME = "/api/auth/me";
     private static final String LOGOUT = "/api/auth/logout";
-    private static final String PASSWORD = "123456"; // synthetic fixture from the existing H2 schema
-    private static final String VIEWER = "viewer";
     static final int WAIT = 15;
+
+    record Actors(String viewer, String approver, String password, long viewerId, long viewerRoleId, long adminRoleId) {}
 
     @Autowired MockMvc mvc;
     @Autowired ObjectMapper json;
@@ -91,18 +106,21 @@ class FaceR06TransactionRaceTest {
     @MockitoBean FaceInferenceClient inference;
     private ExecutorService workers;
     private String baseConsent;
+    private Actors actors;
+
+    abstract Actors prepareFixture();
+
+    void restoreFixture() {}
+
+    JdbcTemplate challengeObserver() { return db; }
+
+    long auditStart() { return 0; }
 
     @BeforeEach
     void reset() throws Exception {
         workers = Executors.newFixedThreadPool(3);
         baseConsent = properties.getConsentVersion();
-        db.update("UPDATE jwt_revocation_checkpoint SET min_valid_iat_epoch_ms=0");
-        db.update("UPDATE sys_user SET role_id=1, status='ENABLED' WHERE user_id=1");
-        db.update("UPDATE sys_role SET status='ENABLED' WHERE role_id=1");
-        for (String table : List.of("jwt_revocation", "face_challenge", "face_template", "face_rate_limit", "face_consent_record")) {
-            db.update("DELETE FROM " + table);
-        }
-        db.update("DELETE FROM operation_log WHERE module_name='FACE_AUTH'");
+        actors = prepareFixture();
         when(inference.isConfigured()).thenReturn(true);
         doAnswer(call -> pass()).when(inference).analyze(anyString(), anyString(), anyList());
     }
@@ -112,19 +130,23 @@ class FaceR06TransactionRaceTest {
         workers.shutdownNow();
         assertThat(workers.awaitTermination(WAIT, SECONDS)).as("race workers terminated").isTrue();
         properties.setConsentVersion(baseConsent);
-        assertThat(activeConnections()).isZero();
+        try {
+            assertThat(activeConnections()).isZero();
+        } finally {
+            restoreFixture();
+        }
     }
 
     @Test
     void concurrentChallengeHasExactlyOneInferenceAndOneLogin() throws Exception {
-        enroll(VIEWER);
-        String id = loginChallenge(VIEWER);
+        enroll(actors.viewer());
+        String id = loginChallenge(actors.viewer());
         var start = new CyclicBarrier(3);
         var completions = new ExecutorCompletionService<ResultActions>(workers);
         try (Gate gate = pauseNext("LOGIN")) {
             for (int i = 0; i < 2; i++) completions.submit(() -> {
                 start.await(WAIT, SECONDS);
-                return faceLogin(VIEWER, id);
+                return faceLogin(actors.viewer(), id);
             });
             start.await(WAIT, SECONDS);
             gate.awaitReached();
@@ -143,23 +165,24 @@ class FaceR06TransactionRaceTest {
     @ParameterizedTest
     @ValueSource(strings = {"REVOKE", "UPDATE", "ADMIN", "DISABLE_USER", "DISABLE_ROLE", "WATERMARK"})
     void committedChangeDuringLoginInferenceWins(String change) throws Exception {
-        String actor = enroll(VIEWER);
-        String id = loginChallenge(VIEWER);
+        String actor = enroll(actors.viewer());
+        String id = loginChallenge(actors.viewer());
         try (Gate gate = pauseNext("LOGIN")) {
-            var pending = workers.submit(() -> faceLogin(VIEWER, id));
+            var pending = workers.submit(() -> faceLogin(actors.viewer(), id));
             gate.awaitReached();
             assertThat(activeConnections()).as("T1 connection returned while LOGIN waits for inference").isZero();
             assertThat(challengeState(id)).isEqualTo("CONSUMED");
             switch (change) {
                 case "REVOKE" -> revoke(actor).andExpect(status().isOk());
                 case "UPDATE" -> self(UPDATE, actor, reauth(actor, "UPDATE")).andExpect(status().isOk());
-                case "ADMIN" -> assertThat(db.update("UPDATE sys_user SET role_id=3 WHERE user_id=1")).isEqualTo(1);
-                case "DISABLE_USER" -> assertThat(db.update("UPDATE sys_user SET status='DISABLED' WHERE user_id=1"))
+                case "ADMIN" -> assertThat(db.update("UPDATE sys_user SET role_id=? WHERE user_id=?", actors.adminRoleId(), actors.viewerId())).isEqualTo(1);
+                case "DISABLE_USER" -> assertThat(db.update("UPDATE sys_user SET status='DISABLED' WHERE user_id=?", actors.viewerId()))
                         .isEqualTo(1);
-                case "DISABLE_ROLE" -> assertThat(db.update("UPDATE sys_role SET status='DISABLED' WHERE role_id=1"))
+                case "DISABLE_ROLE" -> assertThat(db.update("UPDATE sys_role SET status='DISABLED' WHERE role_id=?", actors.viewerRoleId()))
                         .isEqualTo(1);
                 // Advance into the future so the current signing attempt cannot meet the durable preflight.
-                case "WATERMARK" -> assertThat(db.update("UPDATE jwt_revocation_checkpoint SET min_valid_iat_epoch_ms=?",
+                case "WATERMARK" -> assertThat(db.update("UPDATE jwt_revocation_checkpoint SET min_valid_iat_epoch_ms=? "
+                        + "WHERE checkpoint_key='GLOBAL_JWT_CUTOFF'",
                         Instant.now().plusSeconds(60).toEpochMilli())).isEqualTo(1);
                 default -> throw new AssertionError(change);
             }
@@ -168,31 +191,31 @@ class FaceR06TransactionRaceTest {
             if ("WATERMARK".equals(change)) error(response, 503, "FACE_SERVICE_UNAVAILABLE");
             else error(response, 401, "FACE_AUTH_FAILED");
             response.andExpect(jsonPath("$.data.token").doesNotExist());
-            error(faceLogin(VIEWER, id), 409, "CHALLENGE_INVALID");
+            error(faceLogin(actors.viewer(), id), 409, "CHALLENGE_INVALID");
         }
         assertThat(successAudit()).doesNotContain("FACE_LOGIN_SUCCESS");
     }
 
     @Test
     void faceLoginCommittedFirstSurvivesRevokeButLogoutAndUserDisableStillApply() throws Exception {
-        String actor = enroll(VIEWER);
-        String first = loginToken(VIEWER);
-        String second = loginToken(VIEWER);
+        String actor = enroll(actors.viewer());
+        String first = loginToken(actors.viewer());
+        String second = loginToken(actors.viewer());
         revoke(actor).andExpect(status().isOk());
         mvc.perform(get(ME).header("Authorization", first)).andExpect(status().isOk());
         mvc.perform(get(ME).header("Authorization", second)).andExpect(status().isOk());
         mvc.perform(post(LOGOUT).header("Authorization", first)).andExpect(status().isOk());
         mvc.perform(get(ME).header("Authorization", first)).andExpect(status().isUnauthorized());
         mvc.perform(get(ME).header("Authorization", second)).andExpect(status().isOk());
-        db.update("UPDATE sys_user SET status='DISABLED' WHERE user_id=1");
+        db.update("UPDATE sys_user SET status='DISABLED' WHERE user_id=?", actors.viewerId());
         assertThat(mvc.perform(get(ME).header("Authorization", second)).andReturn().getResponse().getStatus())
                 .isIn(401, 403);
     }
 
     @Test
     void physicalInferenceHttpWaitHoldsNoPrimaryConnection() throws Exception {
-        enroll(VIEWER);
-        String id = loginChallenge(VIEWER);
+        enroll(actors.viewer());
+        String id = loginChallenge(actors.viewer());
         var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         try (var gate = new Gate()) {
             server.createContext("/internal/v1/face/analyze", exchange -> {
@@ -212,14 +235,14 @@ class FaceR06TransactionRaceTest {
                 assertThat(TransactionSynchronizationManager.getResourceMap()).isEmpty();
                 return client.analyze(call.getArgument(0), call.getArgument(1), call.getArgument(2));
             }).when(inference).analyze(anyString(), anyString(), anyList());
-            var pending = workers.submit(() -> faceLogin(VIEWER, id));
+            var pending = workers.submit(() -> faceLogin(actors.viewer(), id));
             gate.awaitReached();
             assertThat(pending.isDone()).isFalse();
             assertThat(activeConnections()).isZero();
             assertThat(challengeState(id)).isEqualTo("CONSUMED");
             gate.release();
             error(pending.get(WAIT, SECONDS), 503, "FACE_SERVICE_UNAVAILABLE");
-            error(faceLogin(VIEWER, id), 409, "CHALLENGE_INVALID");
+            error(faceLogin(actors.viewer(), id), 409, "CHALLENGE_INVALID");
             System.out.println("R06_HTTP_POOL loopback provider blocked, primary-active=0, T1=CONSUMED");
         } finally {
             server.stop(0);
@@ -235,7 +258,7 @@ class FaceR06TransactionRaceTest {
         String change = parts[1];
         boolean enrollment = "ENROLL".equals(purpose);
         String path = enrollment ? ENROLL : UPDATE;
-        String actor = enrollment ? passwordLogin(VIEWER) : enroll(VIEWER);
+        String actor = enrollment ? passwordLogin(actors.viewer()) : enroll(actors.viewer());
         String id = reauth(actor, purpose);
         try (Gate gate = pauseNext(purpose)) {
             var pending = workers.submit(() -> self(path, actor, id));
@@ -246,7 +269,7 @@ class FaceR06TransactionRaceTest {
                 case "REVOKE" -> revoke(actor).andExpect(status().isOk());
                 case "OTHER_UPDATE", "OTHER_ENROLL" -> self(path, actor, reauth(actor, purpose)).andExpect(status().isOk());
                 case "LOGOUT" -> mvc.perform(post(LOGOUT).header("Authorization", actor)).andExpect(status().isOk());
-                case "ADMIN" -> assertThat(db.update("UPDATE sys_user SET role_id=3 WHERE user_id=1")).isEqualTo(1);
+                case "ADMIN" -> assertThat(db.update("UPDATE sys_user SET role_id=? WHERE user_id=?", actors.adminRoleId(), actors.viewerId())).isEqualTo(1);
                 case "CONSENT" -> properties.setConsentVersion("r06-new-consent-fixture");
                 default -> throw new AssertionError(change);
             }
@@ -264,7 +287,7 @@ class FaceR06TransactionRaceTest {
             if ("LOGOUT".equals(change)) {
                 self(path, actor, id).andExpect(status().isUnauthorized());
             } else {
-                if ("ADMIN".equals(change)) db.update("UPDATE sys_user SET role_id=1 WHERE user_id=1");
+                if ("ADMIN".equals(change)) db.update("UPDATE sys_user SET role_id=? WHERE user_id=?", actors.viewerRoleId(), actors.viewerId());
                 error(self(path, actor, id), 409, "CHALLENGE_INVALID");
             }
         }
@@ -272,8 +295,8 @@ class FaceR06TransactionRaceTest {
 
     @Test
     void simultaneousUpdateRevokeAndLoginHaveAnExplainableCommitOrder() throws Exception {
-        String actor = enroll(VIEWER);
-        String loginId = loginChallenge(VIEWER);
+        String actor = enroll(actors.viewer());
+        String loginId = loginChallenge(actors.viewer());
         String updateId = reauth(actor, "UPDATE");
         var release = new CyclicBarrier(3);
         var arrived = new CountDownLatch(2);
@@ -283,7 +306,7 @@ class FaceR06TransactionRaceTest {
             release.await(WAIT, SECONDS);
             return result;
         }).when(inference).analyze(anyString(), anyString(), anyList());
-        var login = workers.submit(() -> faceLogin(VIEWER, loginId));
+        var login = workers.submit(() -> faceLogin(actors.viewer(), loginId));
         var update = workers.submit(() -> self(UPDATE, actor, updateId));
         assertThat(arrived.await(WAIT, SECONDS)).isTrue();
         assertThat(activeConnections()).isZero();
@@ -312,12 +335,12 @@ class FaceR06TransactionRaceTest {
 
     @Test
     void fourPoolSlotsCoverTwoConcurrentT2AndTheirSuspendedRevocationReads() throws Exception {
-        enroll(VIEWER);
-        enroll("approver"); // Different role rows: H2 FOR UPDATE must not serialize the two T2s.
-        String first = loginChallenge(VIEWER);
-        String second = loginChallenge("approver");
-        var a = workers.submit(() -> checkpoint.observe(() -> faceLogin(VIEWER, first)));
-        var b = workers.submit(() -> checkpoint.observe(() -> faceLogin("approver", second)));
+        enroll(actors.viewer());
+        enroll(actors.approver()); // Different accounts and roles let both T2s reach the read barrier.
+        String first = loginChallenge(actors.viewer());
+        String second = loginChallenge(actors.approver());
+        var a = workers.submit(() -> checkpoint.observe(() -> faceLogin(actors.viewer(), first)));
+        var b = workers.submit(() -> checkpoint.observe(() -> faceLogin(actors.approver(), second)));
         a.get(WAIT, SECONDS).andExpect(status().isOk());
         b.get(WAIT, SECONDS).andExpect(status().isOk());
         assertThat(checkpoint.maximum.get()).isEqualTo(4);
@@ -361,18 +384,18 @@ class FaceR06TransactionRaceTest {
 
     private String challengeState(String id) throws Exception {
         var hash = MessageDigest.getInstance("SHA-256").digest(id.getBytes(StandardCharsets.UTF_8));
-        return db.queryForObject("SELECT status FROM face_challenge WHERE challenge_id_hash=?", String.class, hash);
+        return challengeObserver().queryForObject("SELECT status FROM face_challenge WHERE challenge_id_hash=?", String.class, hash);
     }
 
     private String activeVersion() {
-        return db.queryForList("SELECT template_version FROM face_template WHERE active_user_id=1", String.class)
+        return db.queryForList("SELECT template_version FROM face_template WHERE active_user_id=?", String.class, actors.viewerId())
                 .stream().findFirst().orElse(null);
     }
 
     private List<String> successAudit() {
         return db.queryForList("SELECT operation_type FROM operation_log WHERE module_name='FACE_AUTH' AND "
                 + "operation_type IN ('FACE_ENROLL_SUCCESS','FACE_LOGIN_SUCCESS','FACE_UPDATE_SUCCESS',"
-                + "'FACE_REVOKE_SUCCESS') ORDER BY log_id", String.class);
+                + "'FACE_REVOKE_SUCCESS') AND log_id>? ORDER BY log_id", String.class, auditStart());
     }
 
     private String enroll(String username) throws Exception {
@@ -383,7 +406,7 @@ class FaceR06TransactionRaceTest {
 
     private String passwordLogin(String username) throws Exception {
         return bearer(data(mvc.perform(post("/api/auth/login").contentType(MediaType.APPLICATION_JSON)
-                .content(json.writeValueAsBytes(Map.of("username", username, "password", PASSWORD))))
+                .content(json.writeValueAsBytes(Map.of("username", username, "password", actors.password()))))
                 .andExpect(status().isOk())));
     }
 
@@ -403,7 +426,7 @@ class FaceR06TransactionRaceTest {
 
     private String reauth(String token, String purpose) throws Exception {
         return data(mvc.perform(post(REAUTH).header("Authorization", token).contentType(MediaType.APPLICATION_JSON)
-                .content(json.writeValueAsBytes(Map.of("purpose", purpose, "currentPassword", PASSWORD,
+                .content(json.writeValueAsBytes(Map.of("purpose", purpose, "currentPassword", actors.password(),
                         "consentAccepted", true, "consentVersion", properties.getConsentVersion()))))
                 .andExpect(status().isOk())).path("challengeId").asText();
     }
@@ -414,7 +437,7 @@ class FaceR06TransactionRaceTest {
 
     private ResultActions revoke(String token) throws Exception {
         return mvc.perform(post(REVOKE).header("Authorization", token).contentType(MediaType.APPLICATION_JSON)
-                .content(json.writeValueAsBytes(Map.of("currentPassword", PASSWORD))));
+                .content(json.writeValueAsBytes(Map.of("currentPassword", actors.password()))));
     }
 
     private JsonNode data(ResultActions response) throws Exception {

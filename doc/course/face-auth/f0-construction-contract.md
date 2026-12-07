@@ -163,10 +163,10 @@ REJECT 为 `{status:"REJECT",requestId?,errorCode}`。正常已解析 ID 回显�
 
 迁移编号 **V4_022_face_auth_core.sql**（基准最高 021）；本模块迁移与独立隔离 MySQL 8.4 验证由张锦源自主规划与实施（赵书亚不作为本模块开发与独立验证的前置依赖；仅在最终合入团队共享库或团队总集成时与相关成员核对并行占号与共享库执行授权，王家兴另行确认团队合并）。R00 阶段记录完整候选 SQL（R03 已落盘为 `doc/database/migrations/V4_022_face_auth_core.sql`），沿用 020 的预检方式，由运行者选择目标 schema，无 USE。默认拒绝错库、非目标版本及不匹配的既有同名表。
 
-迁移执行器须在执行任何语句前核验目标实例指纹、权限、V4_021 完成的迁移记录或实际结构以及目标备份。若四表中有已存在的表，先逐表比对 `SHOW CREATE TABLE` 与已审核 DDL（列/类型、生成表达式、键、CHECK、FK、排序规则）；仅完全匹配的重跑或中断续跑才在同一连接显式设 `@r00_verified_existing = 1`。执行器遇错即停，不用 `--force`；完成后再核对四表结构，确认唯一约束、撤销清空与挑战并发（E2）。
+迁移执行器须在执行任何语句前核验目标实例指纹、权限、V4_021 完成的迁移记录或实际结构以及目标备份，再在执行迁移的同一连接将 `@r00_expected_schema` 设置为获准的 schema 名。若四表中有已存在的表，先逐表比对 `SHOW CREATE TABLE` 与已审核 DDL（列/类型、生成表达式、键、CHECK、FK、排序规则）；仅完全匹配的重跑或中断续跑才在同一连接显式设 `@r00_verified_existing = 1`。执行器遇错即停，不用 `--force`；完成后再核对四表结构，确认唯一约束、撤销清空与挑战并发（E2）。
 
 ```sql
--- R03 candidate only. Set @r00_expected_schema to the authorized schema in this session.
+-- Set @r00_expected_schema to the authorized schema in this session; self challenges require user_id (P1).
 DROP PROCEDURE IF EXISTS v4_022_face_auth_preflight;
 DELIMITER $$
 CREATE PROCEDURE v4_022_face_auth_preflight()
@@ -284,7 +284,8 @@ CREATE TABLE IF NOT EXISTS face_challenge (
       (purpose = 'LOGIN' AND normalized_username IS NOT NULL AND session_jti_sha256 IS NULL
                          AND accepted_consent_version IS NULL)
        OR
-      (purpose IN ('ENROLL','UPDATE') AND normalized_username IS NULL AND session_jti_sha256 IS NOT NULL
+      (purpose IN ('ENROLL','UPDATE') AND user_id IS NOT NULL
+                         AND normalized_username IS NULL AND session_jti_sha256 IS NOT NULL
                          AND accepted_consent_version IS NOT NULL AND
         ((purpose = 'ENROLL' AND expected_template_version IS NULL) OR
          (purpose = 'UPDATE' AND expected_template_version IS NOT NULL)))

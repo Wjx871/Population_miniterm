@@ -236,6 +236,28 @@ class FaceChallengeTxServiceTest {
     }
 
     @Test
+    void h2SchemaRequiresUserForSelfChallengesButAcceptsKnownAndUnknownLogin() {
+        FaceChallenge enroll = service.issueSelfChallenge("ENROLL", 1L, SESSION, CONSENT, null);
+        FaceChallenge update = service.issueSelfChallenge("UPDATE", 1L, SESSION, CONSENT, TEMPLATE_VERSION);
+        for (FaceChallenge challenge : new FaceChallenge[] { enroll, update }) {
+            byte[] persistedHash = hash(challenge.challengeId());
+            assertThatThrownBy(() -> jdbc.update("UPDATE face_challenge SET user_id=NULL WHERE challenge_id_hash=?",
+                    persistedHash)).isInstanceOfSatisfying(DataIntegrityViolationException.class,
+                            failure -> assertThat(failure.getMostSpecificCause().getMessage())
+                                    .containsIgnoringCase("ck_face_challenge_bindings"));
+            assertThat(jdbc.queryForObject("SELECT user_id FROM face_challenge WHERE challenge_id_hash=?",
+                    Long.class, persistedHash)).isEqualTo(1L);
+        }
+
+        FaceChallenge unknown = service.issueLoginChallenge("fixture-no-account", null, null);
+        FaceChallenge known = service.issueLoginChallenge("viewer", 1L, TEMPLATE_VERSION);
+        assertThat(jdbc.queryForObject("SELECT user_id FROM face_challenge WHERE challenge_id_hash=?",
+                Long.class, hash(unknown.challengeId()))).isNull();
+        assertThat(jdbc.queryForObject("SELECT user_id FROM face_challenge WHERE challenge_id_hash=?",
+                Long.class, hash(known.challengeId()))).isEqualTo(1L);
+    }
+
+    @Test
     void h2SchemaAllowsOnlyOneActiveTemplateAndRequiresRevocationToClearItsPayload() {
         String nextVersion = "bf947cdf-67ff-4eda-8cb2-dc9758ce8e65";
         insertActiveTemplate(TEMPLATE_VERSION);

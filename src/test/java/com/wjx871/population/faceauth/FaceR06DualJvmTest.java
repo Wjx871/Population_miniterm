@@ -72,8 +72,7 @@ class FaceR06DualJvmTest {
     private static final String MODEL = "r06-fixture-model";
     private static final String PREPROCESS = "r06-fixture-preprocess";
     private static final String POLICY = "r06-fixture-policy";
-    private static final String USER = "viewer";
-    private static final String PASSWORD = "123456"; // Existing synthetic schema.sql fixture.
+    private static final String NODE_ID = "(?:r06|p1)-[0-9a-f]{32}-[AB]";
     private static final Pattern DB_URL = Pattern.compile(
             "jdbc:h2:tcp://127\\.0\\.0\\.1:([1-9][0-9]{0,4})/mem:r06_[0-9a-f]{32};IFEXISTS=TRUE");
     private static final Pattern HTTP_ORIGIN = Pattern.compile("http://127\\.0\\.0\\.1:[1-9][0-9]{0,4}");
@@ -83,57 +82,71 @@ class FaceR06DualJvmTest {
 
     @Test
     void independentJvmsShareChallengeTemplateRevocationAndRateLimits() throws Exception {
-        var keys = new FixtureKeys(secret(), secret(), secret(), secret(), secret());
         String run = UUID.randomUUID().toString().replace("-", "");
-        try (var h2 = new SharedH2(run);
-             var inference = new InferenceFixture(keys.inference());
-             var a = new Node("r06-" + run + "-A");
-             var b = new Node("r06-" + run + "-B")) {
-            h2.start(keys.db());
-            a.start(h2.url(), inference.port(), keys);
-            b.start(h2.url(), inference.port(), keys);
+        try (var h2 = new SharedH2(run)) {
+            String dbPassword = secret();
+            h2.start(dbPassword);
+            verifySharedState("r06-" + run, "R06 H2", h2.port,
+                    new NodeDatabase(h2.url(), "sa", dbPassword), h2.db(), FixtureKeys.create(),
+                    new ScenarioUser(1, "viewer", "123456", "r06-fixture-unenrolled"));
+        }
+    }
+
+    static void verifyMySqlSharedState(String run, FaceP1MySql84TestDb.Settings settings, JdbcTemplate db,
+                                       FixtureKeys keys, ScenarioUser user) throws Exception {
+        verifySharedState("p1-" + run, "P1 MySQL 8.4", 13308,
+                new NodeDatabase(settings.url(), settings.username(), settings.password()), db, keys, user);
+    }
+
+    private static void verifySharedState(String idPrefix, String evidence, int databasePort, NodeDatabase database,
+                                          JdbcTemplate db, FixtureKeys keys, ScenarioUser user) throws Exception {
+        try (var inference = new InferenceFixture(keys.inference());
+             var a = new Node(idPrefix + "-A");
+             var b = new Node(idPrefix + "-B")) {
+            a.start(database, inference.port(), keys);
+            b.start(database, inference.port(), keys);
             a.awaitReady();
             b.awaitReady();
             assertThat(List.of(a.pid(), b.pid(), ProcessHandle.current().pid())).doesNotHaveDuplicates();
-            assertThat(List.of(a.port, b.port, h2.port, inference.port())).doesNotHaveDuplicates();
+            assertThat(List.of(a.port, b.port, databasePort, inference.port())).doesNotHaveDuplicates();
             assertHealthy(a);
             assertHealthy(b);
-            System.out.printf("R06 nodes A=%s pid=%d port=%d B=%s pid=%d port=%d H2_TCP=%d synthetic_HTTP=%d"
+            System.out.printf("%s nodes A=%s pid=%d port=%d B=%s pid=%d port=%d DB_TCP=%d synthetic_HTTP=%d"
                             + " loopback=%s%n",
-                    a.id, a.pid(), a.port, b.id, b.pid(), b.port, h2.port, inference.port(), LOOPBACK);
+                    evidence, a.id, a.pid(), a.port, b.id, b.pid(), b.port, databasePort, inference.port(), LOOPBACK);
 
             String passwordToken = token(a.postJson("/api/auth/login", null,
-                    Map.of("username", USER, "password", PASSWORD)));
+                    Map.of("username", user.username(), "password", user.password())));
             var reauth = expect(a.postJson("/api/me/face/reauth", passwordToken,
-                    Map.of("purpose", "ENROLL", "currentPassword", PASSWORD, "consentAccepted", true,
+                    Map.of("purpose", "ENROLL", "currentPassword", user.password(), "consentAccepted", true,
                             "consentVersion", CONSENT)), 200);
             expect(a.upload("/api/me/face/enroll", passwordToken, null, challengeId(reauth)), 200);
             assertEquals("ACTIVE", expect(b.get("/api/me/face/status", passwordToken), 200).path("status").asText());
 
-            proveSingleConsumption(a, b, h2.db(), inference);
-            proveJwtAndLogout(a, b, h2.db());
-            proveRevokeDuringInference(a, b, h2.db(), inference, passwordToken);
-            proveSharedRateLimit(a, b, h2.db(), inference);
+            proveSingleConsumption(a, b, db, inference, user, evidence);
+            proveJwtAndLogout(a, b, db, user, evidence);
+            proveRevokeDuringInference(a, b, db, inference, passwordToken, user, evidence);
+            proveSharedRateLimit(a, b, db, inference, user, evidence);
             assertEquals(0, inference.errors.get(), "synthetic provider reported an invalid request");
         }
-        System.out.println("R06 cleanup both JVMs exited; all four loopback listeners closed");
+        System.out.println(evidence + " cleanup both JVMs exited; both app and synthetic HTTP listeners closed");
     }
 
-    private static void proveSingleConsumption(Node a, Node b, JdbcTemplate db, InferenceFixture inference)
-            throws Exception {
-        String id = issue(a, USER);
+    private static void proveSingleConsumption(Node a, Node b, JdbcTemplate db, InferenceFixture inference,
+                                               ScenarioUser user, String evidence) throws Exception {
+        String id = issue(a, user.username());
         int calls = inference.calls.get();
         ExecutorService requests = Executors.newFixedThreadPool(2);
         try (var gate = inference.pauseNext()) {
             var ready = new CountDownLatch(2);
             var start = new CountDownLatch(1);
-            var onA = submit(requests, a, USER, id, ready, start);
-            var onB = submit(requests, b, USER, id, ready, start);
+            var onA = submit(requests, a, user.username(), id, ready, start);
+            var onB = submit(requests, b, user.username(), id, ready, start);
             assertTrue(ready.await(5, TimeUnit.SECONDS), "both HTTP clients reached the start barrier");
             start.countDown();
             gate.awaitEntry();
             assertEquals("CONSUMED", challengeState(db, id));
-            assertEquals(0, successfulFaceAudits(db));
+            assertEquals(0, successfulFaceAudits(db, user));
             var loser = (Reply) CompletableFuture.anyOf(onA, onB).get(8, TimeUnit.SECONDS);
             expectError(loser, 409, "CHALLENGE_INVALID");
             assertEquals(calls + 1, inference.calls.get());
@@ -142,9 +155,9 @@ class FaceR06DualJvmTest {
             Reply resultB = onB.get(8, TimeUnit.SECONDS);
             assertThat(List.of(resultA.status, resultB.status)).containsExactlyInAnyOrder(200, 409);
             token(resultA.status == 200 ? resultA : resultB);
-            assertEquals(1, successfulFaceAudits(db));
-            System.out.printf("R06 duplicate A=%d B=%d inference-thread=%s T1-consumed-before-inference-reply"
-                    + " loser-returned-before-release T2-success-count=1%n", resultA.status, resultB.status,
+            assertEquals(1, successfulFaceAudits(db, user));
+            System.out.printf("%s duplicate A=%d B=%d inference-thread=%s T1-consumed-before-inference-reply"
+                    + " loser-returned-before-release T2-success-count=1%n", evidence, resultA.status, resultB.status,
                     gate.thread);
         } finally {
             requests.shutdownNow();
@@ -152,50 +165,52 @@ class FaceR06DualJvmTest {
         }
     }
 
-    private static void proveJwtAndLogout(Node a, Node b, JdbcTemplate db) throws Exception {
-        String jwt = token(a.upload(FACE_LOGIN, null, USER, issue(a, USER)));
-        var user = expect(b.get(ME, jwt), 200);
-        assertEquals(USER, user.path("username").asText());
+    private static void proveJwtAndLogout(Node a, Node b, JdbcTemplate db, ScenarioUser user,
+                                          String evidence) throws Exception {
+        String jwt = token(a.upload(FACE_LOGIN, null, user.username(), issue(a, user.username())));
+        var identity = expect(b.get(ME, jwt), 200);
+        assertEquals(user.username(), identity.path("username").asText());
         expect(b.postJson("/api/auth/logout", jwt, null), 200);
         assertEquals(b.id, db.queryForObject(
-                "SELECT instance_id FROM jwt_revocation WHERE revocation_reason='LOGOUT'", String.class));
+                "SELECT instance_id FROM jwt_revocation WHERE revocation_reason='LOGOUT' AND user_id=?",
+                String.class, user.id()));
         expect(a.get(ME, jwt), 401);
-        System.out.println("R06 JWT A issue=200 B me=200 B logout=200 shared DB commit then A me=401");
+        System.out.println(evidence + " JWT A issue=200 B me=200 B logout=200 shared DB commit then A me=401");
     }
 
     private static void proveRevokeDuringInference(Node a, Node b, JdbcTemplate db, InferenceFixture inference,
-                                                   String passwordToken) throws Exception {
-        String id = issue(a, USER);
-        int successes = successfulFaceAudits(db);
+                                                   String passwordToken, ScenarioUser user, String evidence) throws Exception {
+        String id = issue(a, user.username());
+        int successes = successfulFaceAudits(db, user);
         ExecutorService requests = Executors.newSingleThreadExecutor();
         try (var gate = inference.pauseNext()) {
-            var pending = submit(requests, a, USER, id, new CountDownLatch(0), new CountDownLatch(0));
+            var pending = submit(requests, a, user.username(), id, new CountDownLatch(0), new CountDownLatch(0));
             gate.awaitEntry();
             assertEquals("CONSUMED", challengeState(db, id));
             assertFalse(pending.isDone(), "A must remain in inference until B returns");
             var revoked = expect(b.postJson("/api/me/face/revoke", passwordToken,
-                    Map.of("currentPassword", PASSWORD)), 200);
+                    Map.of("currentPassword", user.password())), 200);
             assertEquals("REVOKED", revoked.path("status").asText());
             assertEquals(1, db.queryForObject("""
-                    SELECT COUNT(*) FROM face_template WHERE user_id=1 AND status='REVOKED'
+                    SELECT COUNT(*) FROM face_template WHERE user_id=? AND status='REVOKED'
                         AND embedding_ciphertext IS NULL AND aes_nonce IS NULL AND aes_tag IS NULL
-                    """, Integer.class));
+                    """, Integer.class, user.id()));
             assertFalse(pending.isDone(), "B's complete revocation must precede A's inference response");
             gate.release.countDown();
             expectError(pending.get(8, TimeUnit.SECONDS), 401, "FACE_AUTH_FAILED");
-            assertEquals(successes, successfulFaceAudits(db));
+            assertEquals(successes, successfulFaceAudits(db, user));
             assertEquals("CONSUMED", challengeState(db, id));
-            System.out.printf("R06 revoke A T1 commit -> %s paused -> B revoke=200 commit -> resume A=401 no JWT%n",
-                    gate.thread);
+            System.out.printf("%s revoke A T1 commit -> %s paused -> B revoke=200 commit -> resume A=401 no JWT%n",
+                    evidence, gate.thread);
         } finally {
             requests.shutdownNow();
             assertTrue(requests.awaitTermination(5, TimeUnit.SECONDS), "paused client stopped");
         }
     }
 
-    private static void proveSharedRateLimit(Node a, Node b, JdbcTemplate db, InferenceFixture inference)
-            throws Exception {
-        String username = "r06-fixture-unenrolled";
+    private static void proveSharedRateLimit(Node a, Node b, JdbcTemplate db, InferenceFixture inference,
+                                             ScenarioUser user, String evidence) throws Exception {
+        String username = user.unenrolled();
         for (int i = 0; i < 5; i++) {
             expectError(a.upload(FACE_LOGIN, null, username, issue(a, username)), 401, "FACE_AUTH_FAILED");
         }
@@ -208,7 +223,7 @@ class FaceR06DualJvmTest {
         assertEquals(Integer.toString(retry), limited.retryAfter);
         assertEquals("ISSUED", challengeState(db, id));
         assertEquals(calls, inference.calls.get());
-        System.out.printf("R06 rate A five attempts=401 B next=429 Retry-After=%ds challenge=ISSUED%n", retry);
+        System.out.printf("%s rate A five attempts=401 B next=429 Retry-After=%ds challenge=ISSUED%n", evidence, retry);
     }
 
     private static CompletableFuture<Reply> submit(ExecutorService pool, Node node, String user, String id,
@@ -232,9 +247,9 @@ class FaceR06DualJvmTest {
         return db.queryForObject("SELECT status FROM face_challenge WHERE challenge_id_hash=?", String.class, digest);
     }
 
-    private static int successfulFaceAudits(JdbcTemplate db) {
-        return db.queryForObject("SELECT COUNT(*) FROM operation_log WHERE operation_type = 'FACE_LOGIN_SUCCESS'",
-                Integer.class);
+    private static int successfulFaceAudits(JdbcTemplate db, ScenarioUser user) {
+        return db.queryForObject("SELECT COUNT(*) FROM operation_log WHERE operation_type = 'FACE_LOGIN_SUCCESS' AND user_id=?",
+                Integer.class, user.id());
     }
 
     private static void assertHealthy(Node node) throws Exception {
@@ -291,8 +306,17 @@ class FaceR06DualJvmTest {
         throw new AssertionError("test loopback listener still accepts connections on " + port);
     }
 
-    private record FixtureKeys(String db, String jwt, String template, String rateLimit, String inference) {
+    record FixtureKeys(String jwt, String template, String rateLimit, String inference) {
+        static FixtureKeys create() { return new FixtureKeys(secret(), secret(), secret(), secret()); }
         @Override public String toString() { return "FixtureKeys[redacted]"; }
+    }
+
+    record ScenarioUser(long id, String username, String password, String unenrolled) {
+        @Override public String toString() { return "ScenarioUser[redacted]"; }
+    }
+
+    private record NodeDatabase(String url, String username, String password) {
+        @Override public String toString() { return "NodeDatabase[redacted]"; }
     }
 
     private record Reply(String node, String path, int status, String retryAfter, JsonNode body) {
@@ -406,8 +430,8 @@ class FaceR06DualJvmTest {
     }
 
     private static final class Node implements AutoCloseable {
-        private static final Pattern READY = Pattern.compile("R06_READY (r06-[0-9a-f]{32}-[AB]) ([0-9]+) (\\d+)");
-        private static final Pattern FAILED = Pattern.compile("R06_STARTUP_FAILED [A-Za-z0-9. ]{1,220}");
+        private static final Pattern READY = Pattern.compile("DUAL_JVM_READY (" + NODE_ID + ") ([0-9]+) (\\d+)");
+        private static final Pattern FAILED = Pattern.compile("DUAL_JVM_STARTUP_FAILED [A-Za-z0-9. ]{1,220}");
         private final String id;
         private final CompletableFuture<Integer> bound = new CompletableFuture<>();
         private Process process;
@@ -416,23 +440,23 @@ class FaceR06DualJvmTest {
 
         Node(String id) { this.id = id; }
 
-        void start(String url, int inferencePort, FixtureKeys keys) throws IOException {
+        void start(NodeDatabase database, int inferencePort, FixtureKeys keys) throws IOException {
             String executable = System.getProperty("os.name").startsWith("Windows") ? "java.exe" : "java";
             var java = Path.of(System.getProperty("java.home"), "bin", executable);
             String classpath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
             var builder = new ProcessBuilder(java.toString(), "-Djdk.httpclient.disableRetryConnect=true",
-                    "-Xmx384m", "-cp", classpath, NodeMain.class.getName(), id, url, Integer.toString(inferencePort),
-                    Path.of("target").toAbsolutePath().toString()).redirectErrorStream(true);
+                    "-Xmx384m", "-cp", classpath, NodeMain.class.getName(), id, database.url(),
+                    Integer.toString(inferencePort), Path.of("target").toAbsolutePath().toString()).redirectErrorStream(true);
             // Untrusted inherited Spring config, DB/Redis settings and Java option injection have no place here.
             builder.environment().keySet().removeIf(name -> !List.of("SYSTEMROOT", "WINDIR", "TEMP", "TMP")
                     .contains(name.toUpperCase(Locale.ROOT)));
             // Durable revocation auditing resolves the instance identity through S2TraceContext.
             builder.environment().put("INSTANCE_ID", id);
             process = builder.start();
-            drain = new Thread(this::readMarkers, "r06-" + id.charAt(id.length() - 1) + "-stdout");
+            drain = new Thread(this::readMarkers, id + "-stdout");
             drain.setDaemon(true);
             drain.start();
-            process.getOutputStream().write(String.join("\n", keys.db(), keys.jwt(), keys.template(),
+            process.getOutputStream().write(String.join("\n", database.username(), database.password(), keys.jwt(), keys.template(),
                     keys.rateLimit(), keys.inference(), "").getBytes(StandardCharsets.UTF_8));
             process.getOutputStream().flush();
         }
@@ -527,30 +551,44 @@ class FaceR06DualJvmTest {
         public static void main(String[] args) {
             try (var input = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
                 String id = args[0];
-                String database = args[1];
                 String inferenceOrigin = "http://" + LOOPBACK + ":" + args[2];
-                if (!id.matches("r06-[0-9a-f]{32}-[AB]") || !isFixtureJdbcUrl(database)
+                if (!id.matches(NODE_ID)
                         || !HTTP_ORIGIN.matcher(inferenceOrigin).matches() || tcpPort(args[2]) == 0) {
                     throw new IllegalStateException("invalid isolated test fixture coordinates");
                 }
-                var keys = new FixtureKeys(readKey(input), readKey(input), readKey(input), readKey(input),
-                        readKey(input));
+                var database = new NodeDatabase(args[1], input.readLine(), input.readLine());
+                boolean mysql = id.startsWith("p1-");
+                String driver;
+                if (mysql) {
+                    FaceP1MySql84TestDb.verify(new FaceP1MySql84TestDb.Settings(
+                            database.url(), database.username(), database.password()));
+                    driver = "com.mysql.cj.jdbc.Driver";
+                } else {
+                    if (!"sa".equals(database.username()) || !isFixtureKey(database.password())) {
+                        throw new IllegalStateException("invalid H2 fixture credentials");
+                    }
+                    try (var ignored = checkedConnection(database.url(), database.password())) {
+                        // Verify the isolated H2 server before booting Spring.
+                    }
+                    driver = "org.h2.Driver";
+                }
+                var keys = new FixtureKeys(readKey(input), readKey(input), readKey(input), readKey(input));
                 var app = new SpringApplication(PopulationMinitermApplication.class);
                 app.addInitializers(context -> {
                     var env = context.getEnvironment();
                     env.getPropertySources().addFirst(new MapPropertySource("private-fixture-input", Map.of(
-                            "spring.datasource.password", keys.db(), "security.jwt.secret", keys.jwt(),
+                            "spring.datasource.password", database.password(), "security.jwt.secret", keys.jwt(),
                             "face.auth.template-key.material", keys.template(), "face.auth.rate-limit.key",
                             keys.rateLimit(), "face.auth.inference.token", keys.inference())));
-                    verifyEnvironment(env, database, keys.db(), inferenceOrigin);
+                    verifyEnvironment(env, database, driver, inferenceOrigin);
                 });
                 try (var ctx = (ServletWebServerApplicationContext) app.run(
                         "--spring.config.location=classpath:/application.properties", "--spring.main.banner-mode=off",
                         "--logging.config=classpath:org/springframework/boot/logging/log4j2/log4j2.xml",
                         "--logging.level.root=OFF",
                         "--server.address=" + LOOPBACK, "--server.port=0", "--population.instance-id=" + id,
-                        "--spring.datasource.url=" + database, "--spring.datasource.driver-class-name=org.h2.Driver",
-                        "--spring.datasource.username=sa", "--spring.sql.init.mode=never",
+                        "--spring.datasource.url=" + database.url(), "--spring.datasource.driver-class-name=" + driver,
+                        "--spring.datasource.username=" + database.username(), "--spring.sql.init.mode=never",
                         "--population.datasource.replica.enabled=false", "--population.redis.enabled=false",
                         "--population.rabbitmq.enabled=false", "--population.ai.precheck.enabled=false",
                         "--population.ai.precheck.rabbit-enabled=false", "--population.scheduling.enabled=false",
@@ -568,14 +606,14 @@ class FaceR06DualJvmTest {
                             || !id.equals(ctx.getEnvironment().getProperty("population.instance-id"))) {
                         throw new IllegalStateException("test app listener or instance identity mismatch");
                     }
-                    System.out.printf("R06_READY %s %d %d%n", id, ProcessHandle.current().pid(),
+                    System.out.printf("DUAL_JVM_READY %s %d %d%n", id, ProcessHandle.current().pid(),
                             ctx.getWebServer().getPort());
                     System.out.flush();
                     input.readLine(); // Parent closes its pipe to stop this process.
                 }
             } catch (Exception error) {
                 // Never echo Spring property values, JDBC diagnostics, request data or exception messages.
-                StringBuilder types = new StringBuilder("R06_STARTUP_FAILED");
+                StringBuilder types = new StringBuilder("DUAL_JVM_STARTUP_FAILED");
                 for (Throwable cause = error; cause != null && types.length() < 155; cause = cause.getCause()) {
                     types.append(' ').append(cause.getClass().getSimpleName());
                 }
@@ -586,18 +624,23 @@ class FaceR06DualJvmTest {
 
         private static String readKey(BufferedReader input) throws IOException {
             String value = input.readLine();
-            if (value == null || !value.matches("[A-Za-z0-9+/]{43}=")) {
+            if (!isFixtureKey(value)) {
                 throw new IllegalStateException("invalid private fixture input");
             }
             return value;
         }
 
-        private static void verifyEnvironment(ConfigurableEnvironment env, String database, String dbPassword,
+        private static boolean isFixtureKey(String value) {
+            return value != null && value.matches("[A-Za-z0-9+/]{43}=");
+        }
+
+        private static void verifyEnvironment(ConfigurableEnvironment env, NodeDatabase database, String driver,
                                               String inferenceOrigin) {
-            if (!database.equals(env.getProperty("spring.datasource.url"))
-                    || !"org.h2.Driver".equals(env.getProperty("spring.datasource.driver-class-name"))
-                    || !"sa".equals(env.getProperty("spring.datasource.username"))
-                    || !dbPassword.equals(env.getProperty("spring.datasource.password"))
+            if (!database.url().equals(env.getProperty("spring.datasource.url"))
+                    || !driver.equals(env.getProperty("spring.datasource.driver-class-name"))
+                    || !database.username().equals(env.getProperty("spring.datasource.username"))
+                    || !database.password().equals(env.getProperty("spring.datasource.password"))
+                    || !"never".equals(env.getProperty("spring.sql.init.mode"))
                     || !inferenceOrigin.equals(env.getProperty("face.auth.inference.base-url"))
                     || !LOOPBACK.equals(env.getProperty("server.address"))
                     || !"0".equals(env.getProperty("server.port"))
@@ -608,11 +651,6 @@ class FaceR06DualJvmTest {
                     || !DURABLE_MODE.equals(env.getProperty("security.jwt.revocation.mode"))
                     || env.getActiveProfiles().length != 0) {
                 throw new IllegalStateException("refusing unsafe resolved test application environment");
-            }
-            try (var ignored = checkedConnection(database, dbPassword)) {
-                // Fail before application context refresh/bean creation if this is not the isolated H2 DB.
-            } catch (SQLException error) {
-                throw new IllegalStateException("H2 fixture guard failed");
             }
         }
     }

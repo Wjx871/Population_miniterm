@@ -1,4 +1,4 @@
--- R03 candidate only. Set @r00_expected_schema to the authorized schema in this session.
+-- Set @r00_expected_schema to the authorized schema in this session; self challenges require user_id (P1).
 DROP PROCEDURE IF EXISTS v4_022_face_auth_preflight;
 DELIMITER $$
 CREATE PROCEDURE v4_022_face_auth_preflight()
@@ -116,7 +116,8 @@ CREATE TABLE IF NOT EXISTS face_challenge (
       (purpose = 'LOGIN' AND normalized_username IS NOT NULL AND session_jti_sha256 IS NULL
                          AND accepted_consent_version IS NULL)
        OR
-      (purpose IN ('ENROLL','UPDATE') AND normalized_username IS NULL AND session_jti_sha256 IS NOT NULL
+      (purpose IN ('ENROLL','UPDATE') AND user_id IS NOT NULL
+                         AND normalized_username IS NULL AND session_jti_sha256 IS NOT NULL
                          AND accepted_consent_version IS NOT NULL AND
         ((purpose = 'ENROLL' AND expected_template_version IS NULL) OR
          (purpose = 'UPDATE' AND expected_template_version IS NOT NULL)))
