@@ -5,7 +5,7 @@
 | 模块 | 正式入口 | 详细文档 |
 |---|---|---|
 | 认证 | `/api/auth/login`,`/me`,`/logout` | [auth-rbac-api.md](auth-rbac-api.md) |
-| 人脸认证（v0.2 候选，采集与推理默认关闭） | 本人 `/api/me/face/*`；公开 POST `/api/auth/face/challenge` 签发一次性挑战，`/api/auth/face/login` 执行 1:1 验证并复用原会话。功能关闭时公开两路均返回 503 | [face-auth-api.md](face-auth-api.md) |
+| 人脸认证（公共契约 v1.0，采集与推理默认关闭） | 本人 `/api/me/face/*`；公开 POST `/api/auth/face/challenge` 签发一次性挑战，`/api/auth/face/login` 执行 1:1 验证并复用原会话。功能关闭时公开两路均返回 503 | [face-auth-api.md](face-auth-api.md) |
 | 用户、角色、权限 | 当前用户信息及初始化 RBAC；V1 无在线管理 CRUD | [auth-rbac-api.md](auth-rbac-api.md) |
 | 人口 | `/api/persons` | [household-master-data-api.md](household-master-data-api.md) |
 | 家庭户、成员、户主 | `/api/households` | [household-master-data-api.md](household-master-data-api.md) |

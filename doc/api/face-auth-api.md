@@ -1,6 +1,6 @@
-# 人脸认证 API（R05，候选 v0.2）
+# 人脸认证 API（公共契约 v1.0，已冻结）
 
-接口以 [R00 施工契约](../course/face-auth/f0-construction-contract.md) §2 的公共 v0.2 候选为准，待张蕊与后端共同确认 v1.0。正常 Profile 已接入本人生命周期、公开登录挑战和 1:1 人脸登录。复验、登记、更新以及公开登录默认关闭。原密码登录、登出与鉴权契约照常使用。
+接口以 [R00 施工契约](../course/face-auth/f0-construction-contract.md) §2 的公共契约 **v1.0（2026-12-07 按原 v0.2 全部路径、字段、状态与错误语义正式冻结）** 为准。正常 Profile 已接入本人生命周期、公开登录挑战和 1:1 人脸登录；复验、登记、更新以及公开登录默认关闭。原密码登录、登出与鉴权契约照常使用。
 
 | 接口 | 身份与入参 | 正常 Profile | 隔离 `face-mock` |
 |---|---|---|---|
@@ -53,7 +53,7 @@ mvn -o test-compile spring-boot:run "-Dspring-boot.run.profiles=face-mock" "-Dsp
 
 启动守卫拒绝未双重启用、生产 Profile、非回环、非专用内存 H2、默认开发 JWT 密钥、真实人脸开关或外部业务依赖。请勿复用任何环境的业务签名密钥。Mock 提交、挑战及模板状态仅驻留进程内存，重启清空；Mock 登录成功的 JWT 只用于该隔离实例的合成账号，实际使用原 `/api/auth/me` 与 `/api/auth/logout` 验证联调。
 
-通过启动参数配置服务端场景，例如 `--face.auth.mock-shell.scenario=M07`、`--face.auth.mock-shell.errors.UPDATE=LIVENESS_FAILED`。错误覆盖键为 `STATUS`、`REAUTH`、`ENROLL`、`UPDATE`、`REVOKE`、`LOGIN_CHALLENGE`、`LOGIN`；值为候选 §12 的错误码。429 可配置 `face.auth.mock-shell.retry-after-seconds`。M14 可附加 `--face.auth.mock-shell.target-frames=8 --face.auth.mock-shell.capture-interval-ms=750 --face.auth.mock-shell.max-frames=8` 核对策略更新。
+通过启动参数配置服务端场景，例如 `--face.auth.mock-shell.scenario=M07`、`--face.auth.mock-shell.errors.UPDATE=LIVENESS_FAILED`。错误覆盖键为 `STATUS`、`REAUTH`、`ENROLL`、`UPDATE`、`REVOKE`、`LOGIN_CHALLENGE`、`LOGIN`；值为公共契约 v1.0（原 v0.2 §12）的错误码。429 可配置 `face.auth.mock-shell.retry-after-seconds`。M14 可附加 `--face.auth.mock-shell.target-frames=8 --face.auth.mock-shell.capture-interval-ms=750 --face.auth.mock-shell.max-frames=8` 核对策略更新。
 
 | 场景 | 联调观察点 |
 |---|---|
