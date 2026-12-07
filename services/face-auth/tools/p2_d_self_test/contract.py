@@ -264,12 +264,17 @@ class BlackBoxClient:
     @property
     def secret_tokens(self) -> tuple[str, ...]:
         """Used only by the report validator to reject accidental disclosure."""
-        return (self._token,)
+        return () if self._token is None else (self._token,)
+
+    def close(self) -> None:
+        """Drop the token reference; Python strings cannot be overwritten reliably."""
+        self._token = None
 
     def _request(
         self, path: str, *, authenticated: bool, allowed_statuses: set[int],
         body: bytes | None = None, content_type: str | None = None,
     ) -> tuple[int, bytes, float]:
+        _require(self._token is not None, "SELF_TEST_CLIENT_CLOSED")
         start = monotonic()
         client = _LoopbackConnection(self._port)
         watchdog = None

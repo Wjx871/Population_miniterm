@@ -7,8 +7,10 @@ from email import policy
 from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
+import os
 from pathlib import Path
 from threading import Thread
+import warnings
 
 import cv2
 import numpy as np
@@ -26,6 +28,7 @@ SPEC, _ = runner.load_spec()
 VERSIONS = {key: SPEC["protocol"][key] for key in runner.VERSION_KEYS}
 REQUEST = {"requestId": "fixture-request", "purpose": "LOGIN", "expectedAction": "TURN_LEFT", **VERSIONS}
 UNIT = [1.0] + [0.0] * 127
+ORTHOGONAL = [0.0, 1.0] + [0.0] * 126
 
 
 def pass_result(metadata=REQUEST):
@@ -305,7 +308,13 @@ def local_blackbox(*, health_up=True, replies=(), forced=None):
                 self.respond(*forced)
                 return
             status, code = next(results, (200, "PASS"))
-            self.respond(status, pass_result(pairs) if status == 200 else reject_result(code, pairs["requestId"]))
+            if status == 200:
+                result = pass_result(pairs)
+                if code == "ORTHOGONAL":
+                    result["embedding"] = list(ORTHOGONAL)
+            else:
+                result = reject_result(code, pairs["requestId"])
+            self.respond(status, result)
 
     with HTTPServer(("127.0.0.1", 0), Handler) as server:
         thread = Thread(target=lambda: server.serve_forever(poll_interval=0.03), daemon=True)
@@ -361,6 +370,8 @@ def test_direction_three_consecutive_stops_before_s2(tmp_path):
     with local_blackbox(replies=[(422, "LIVENESS_FAILED")] * 3) as (client, obs):
         report = runner.run_session(client, collect, confirmation_id=APPROVAL, confirm=lambda: True, report_path=dest)
     assert report["status"] == runner.DIRECTION_FAILURE and json.loads(dest.read_bytes()) == report
+    assert report["flow_completed"] is report["results_as_expected"] is False
+    assert report["groups"]["S1"]["failure_scope"] == "FULL_PIPELINE_NOT_PASSED_NON_ATTRIBUTED_TO_YAW_SIGN"
     assert set(report["groups"]) == {"S0", "S1"} and [case.action for case in calls] == ["TURN_LEFT"] * 3
     assert len(obs["post"]) == 3
 
@@ -384,8 +395,11 @@ def test_full_loopback_session_distinguishes_combined_gate_and_saves_only_saniti
     with local_blackbox(replies=replies) as (client, obs):
         report = runner.run_session(client, collect, confirmation_id=APPROVAL, confirm=lambda: True,
                                     report_path=out, eyewear_applicable=False, registered_media={"medium-fixture": "print"},
-                                    medium_cases={"print": "medium-fixture"})
+                                    medium_cases={"print": "medium-fixture"}, run_scope="poc01_with_optional",
+                                    include_optional_s4=True, include_optional_s5=True)
     assert report["status"] == "COMPLETED" and report["execution_mode"] == "synthetic_fixture"
+    assert report["flow_completed"] is report["results_as_expected"] is True
+    assert report["unexpected_count"] == 0 and report["scope_excluded_groups"] == []
     assert list(report["groups"]) == SPEC["groupOrder"]
     assert [call.action for call in calls[:10]] == ["TURN_LEFT"] * 5 + ["TURN_RIGHT"] * 5
     assert calls[10].purpose == "ENROLL"
@@ -395,6 +409,8 @@ def test_full_loopback_session_distinguishes_combined_gate_and_saves_only_saniti
     medium, = report["groups"]["S5"]["observations"]
     unrun, = report["groups"]["S5"]["not_run"]
     assert medium["attribution"] == "BLACKBOX_COMBINED_GATE_UNATTRIBUTED" and not medium["independent_pad_metric"]
+    assert report["groups"]["S5"]["observation_scope"] == "optional_blackbox_preliminary_only"
+    assert report["groups"]["S4"][0]["observation_scope"] == "optional_blackbox_preliminary_only"
     assert unrun["status"] == "NOT_RUN_NO_APPROVED_MEDIUM" and not report["independent_pad_evaluated"]
     assert all(request["authorized"] and request["frame_count"] == 6 and request["path"] == ANALYZE
                and request["fields"].keys() == REQUEST.keys() for request in obs["post"])
@@ -409,8 +425,9 @@ def test_s5_explicitly_refuses_unregistered_medium_id():
     collect, calls = _capture_recorder()
     with local_blackbox() as (client, obs):
         report = runner.run_session(client, collect, confirmation_id=APPROVAL, confirm=lambda: True,
-                                    medium_cases={"print": "medium-missing"}, registered_media={})
-    assert report["status"] == "MEDIUM_NOT_REGISTERED"
+                                    medium_cases={"print": "medium-missing"}, registered_media={},
+                                    run_scope="poc01_with_optional", include_optional_s5=True)
+    assert report["status"] == "STOPPED_MEDIUM_NOT_REGISTERED"
     assert not calls and obs == {"post": [], "get": []}
 
 
@@ -428,7 +445,7 @@ def test_oversized_replies_and_redirects_fail_closed(forced):
 
 def test_frozen_spec_has_checkout_line_ending_rule():
     attributes = runner.SPEC_PATH.with_name(".gitattributes")
-    assert b"spec_v1.json text eol=lf" in attributes.read_bytes().splitlines()
+    assert set(attributes.read_bytes().splitlines()) >= {b"spec_v1.json text eol=lf", b"spec_v2.json text eol=lf"}
 
 
 def test_spec_tampering_cannot_weaken_preregistered_controls(tmp_path):
@@ -438,3 +455,207 @@ def test_spec_tampering_cannot_weaken_preregistered_controls(tmp_path):
     alternate.write_text(json.dumps(changed), encoding="utf-8")
     with pytest.raises(runner.SessionStop, match="SPEC_INTEGRITY_MISMATCH"):
         runner.load_spec(alternate)
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_history_integrity_is_checked_even_with_valid_v2(tmp_path, monkeypatch, missing):
+    history = tmp_path / "spec_v1.json"
+    if not missing:
+        history.write_bytes(b"{}")
+    monkeypatch.setattr(runner, "SPEC_V1_PATH", history)
+    code = "SPEC_V1_UNAVAILABLE" if missing else "SPEC_V1_INTEGRITY_MISMATCH"
+    with pytest.raises(runner.SessionStop, match=code):
+        runner.load_spec()
+
+
+@pytest.mark.parametrize("below,rejected", [(6, 0), (0, 6), (3, 3)])
+def test_s2_misses_are_unexpected_after_completing_the_flow(below, rejected):
+    collect, calls = _capture_recorder()
+    replies = [(200, "PASS")] * 11 + [(200, "ORTHOGONAL")] * below + [(422, "LOW_QUALITY")] * rejected
+    with local_blackbox(replies=replies) as (client, obs):
+        report = runner.run_session(client, collect, confirmation_id=APPROVAL, confirm=lambda: True,
+                                    run_scope="s0_s1_s2", eyewear_applicable=False)
+    assert report["status"] == "COMPLETED_WITH_UNEXPECTED_RESULTS"
+    assert report["flow_completed"] is True and report["results_as_expected"] is False
+    counts = report["unexpected_summary"]
+    assert counts["s2_below_candidate_threshold"] == below and counts["s2_genuine_rejected"] == rejected
+    assert report["unexpected_count"] == sum(counts.values()) == 6
+    rows = report["groups"]["S2"]["login_trials"]
+    assert all(row["expected"] is False for row in rows)
+    assert [(row["outcome"], row["cosine"]) for row in rows] == (
+        [("BELOW_CANDIDATE_THRESHOLD", 0.0)] * below + [("GENUINE_REJECTED", None)] * rejected
+    )
+    assert len(calls) == len(obs["post"]) == 17
+
+
+@pytest.mark.parametrize("code", ["NO_FACE", "LIVENESS_FAILED"])
+def test_s3_different_422_is_recorded_but_does_not_stop(code):
+    collect, calls = _capture_recorder()
+    replies = [(200, "PASS")] * 17 + [(422, "NO_FACE"), (422, code), (409, "VERSION_MISMATCH")]
+    with local_blackbox(replies=replies) as (client, obs):
+        report = runner.run_session(client, collect, confirmation_id=APPROVAL, confirm=lambda: True,
+                                    run_scope="poc01_core", eyewear_applicable=False)
+    assert len(calls) == len(obs["post"]) == 20 and calls[-1].case == "version_mismatch"
+    assert report["status"] == "COMPLETED_WITH_UNEXPECTED_RESULTS"
+    assert report["flow_completed"] is True and report["security_gate_failed"] is report["results_as_expected"] is False
+    assert report["unexpected_summary"]["s3_visual_code_diff"] == report["unexpected_count"] == 1
+    row = report["groups"]["S3"][1]
+    assert row["still_rejected"] is True and row["security_gate_failed"] is row["expected"] is False
+    assert row["outcome"] == "VISUAL_REJECT_CODE_DIFF" and row["error_code"] == code
+
+
+def test_s3_version_case_with_a_different_rejection_counts_as_unexpected():
+    collect, calls = _capture_recorder()
+    replies = [(200, "PASS")] * 17 + [(422, "NO_FACE"), (422, "LOW_QUALITY"), (422, "NO_FACE")]
+    with local_blackbox(replies=replies) as (client, _):
+        report = runner.run_session(client, collect, confirmation_id=APPROVAL, confirm=lambda: True,
+                                    run_scope="poc01_core", eyewear_applicable=False)
+    assert report["status"] == "COMPLETED_WITH_UNEXPECTED_RESULTS"
+    assert report["unexpected_summary"]["s3_other_rejection_diff"] == 1
+    assert report["unexpected_summary"]["s3_visual_code_diff"] == 0
+    row = report["groups"]["S3"][-1]
+    assert row["still_rejected"] and not row["security_gate_failed"] and not row["expected"]
+    assert row["outcome"] == "OTHER_REJECTION_DIFF" and calls[-1].case == "version_mismatch"
+
+
+@pytest.mark.parametrize("target,extra,last_case,counter", [
+    ("S3", [], "no_face", "s3_unexpected_pass"),
+    ("S4", [(422, "NO_FACE"), (422, "LOW_QUALITY"), (409, "VERSION_MISMATCH")], "static", "s4_unexpected_result"),
+    ("S5", [(422, "NO_FACE"), (422, "LOW_QUALITY"), (409, "VERSION_MISMATCH")] + [(422, "LIVENESS_FAILED")] * 3,
+     "print", "s5_unexpected_pass"),
+])
+def test_unexpected_pass_in_each_reject_group_stops_all_following_trials(tmp_path, target, extra, last_case, counter):
+    collect, calls = _capture_recorder()
+    replies = [(200, "PASS")] * 17 + extra + [(200, "PASS")]
+    out = tmp_path / "rejected-flow.json"
+    with local_blackbox(replies=replies) as (client, obs):
+        report = runner.run_session(client, collect, confirmation_id=APPROVAL, confirm=lambda: True,
+                                    run_scope="poc01_with_optional", include_optional_s4=True,
+                                    include_optional_s5=True, eyewear_applicable=False, report_path=out,
+                                    registered_media={"medium-fixture": "print", "medium-another": "screen"},
+                                    medium_cases={"print": "medium-fixture", "screen": "medium-another"})
+    assert len(calls) == len(obs["post"]) == len(replies) and calls[-1].case == last_case
+    assert report["status"] == "STOPPED_UNEXPECTED_PASS_ON_REJECT_CASE" and report["security_gate_failed"] is True
+    assert report["flow_completed"] is report["results_as_expected"] is False
+    assert report["unexpected_summary"][counter] == report["unexpected_count"] == 1
+    assert list(report["groups"])[-1] == target
+    rows = report["groups"][target]
+    row = (rows["observations"] if target == "S5" else rows)[-1]
+    assert row["http_status"] == 200 and row["outcome"] == "UNEXPECTED_PASS"
+    assert row["still_rejected"] is row["expected"] is False and row["security_gate_failed"] is True
+    raw = out.read_bytes()
+    assert json.loads(raw) == report and b"embedding" not in raw and TOKEN.encode() not in raw
+
+
+@pytest.mark.parametrize("scope,s4,s5,included", [
+    ("s0_s1", False, False, ["S0", "S1", "S6"]),
+    ("s0_s1_s2", False, False, ["S0", "S1", "S2", "S6"]),
+    ("poc01_core", False, False, ["S0", "S1", "S2", "S3", "S6"]),
+    ("poc01_with_optional", False, False, ["S0", "S1", "S2", "S3", "S6"]),
+    ("poc01_with_optional", True, False, ["S0", "S1", "S2", "S3", "S4", "S6"]),
+    ("poc01_with_optional", False, True, ["S0", "S1", "S2", "S3", "S5", "S6"]),
+])
+def test_scope_matches_actual_groups_and_excluded_groups(scope, s4, s5, included):
+    collect, calls = _capture_recorder()
+    replies = [(200, "PASS")] * 17 + [(422, "NO_FACE"), (422, "LOW_QUALITY"), (409, "VERSION_MISMATCH")]
+    replies += [(422, "LIVENESS_FAILED")] * 3
+    with local_blackbox(replies=replies) as (client, _):
+        report = runner.run_session(client, collect, confirmation_id=APPROVAL, confirm=lambda: True,
+                                    run_scope=scope, include_optional_s4=s4, include_optional_s5=s5,
+                                    eyewear_applicable=False)
+    assert report["status"] == "COMPLETED" and list(report["groups"]) == included
+    assert report["scope_excluded_groups"] == [group for group in SPEC["groupOrder"] if group not in included]
+    assert [item.group for item in calls[:10]] == ["S1"] * 10
+
+
+def test_capture_geometry_report_uses_monotonic_timing_and_does_not_print_frames(monkeypatch):
+    values = iter([10, 10.25, 10.75, 11.25, 11.75, 12.25, 12.75, 13.0])
+    monkeypatch.setattr(capture.time, "monotonic", lambda: next(values))
+    controller = capture.InteractiveCaptureController(FakeFrames())
+    controller.start_preview()
+    controller.confirm_start_capture()
+    for _ in range(6):
+        controller.capture_next()
+    sequence = controller.take_capture()
+    assert sequence.capture_duration_ms == 3000 and sequence.frame_intervals_ms == (500,) * 5
+    assert len(sequence.frames) == 6 and "frames=" not in repr(sequence)
+    controller.close()
+
+
+def test_s6_keeps_capture_and_two_pass_latency_populations_separate():
+    collect, _ = _capture_recorder()
+    sequence_count = 0
+
+    def collect_with_two_formats(trial):
+        nonlocal sequence_count
+        frames = collect(trial)
+        sequence_count += 1
+        if sequence_count == 2:
+            return frames
+        return capture.CapturedSequence(frames, float(2000 + 100 * sequence_count), (10., 20., 30., 40., 50.))
+
+    with local_blackbox(replies=[(422, "NO_FACE")]) as (client, _):
+        report = runner.run_session(client, collect_with_two_formats, confirmation_id=APPROVAL, confirm=lambda: True)
+    rows = report["groups"]["S1"]["trials"]
+    assert rows[0]["frame_intervals_ms"] == [10., 20., 30., 40., 50.]
+    assert rows[1]["frame_intervals_ms"] is rows[1]["capture_duration_ms"] is None
+    s6 = report["groups"]["S6"]
+    assert s6["capture_duration_ms"] == {"n": 9, "min": 2100., "p50": 2600., "p95": 3000., "max": 3000.}
+    assert s6["frame_interval_ms"] == {"n": 45, "min": 10., "p50": 30., "p95": 50., "max": 50.}
+    assert s6["http_pass_latency"]["n"] == s6["service_pass_latency"]["n"] == 9
+    assert s6["service_pass_latency"]["max"] == 12 and "min" not in s6["http_pass_latency"]
+    contract.assert_sanitized_report(report, [TOKEN])
+
+
+@pytest.mark.parametrize("env_provided", [True, False])
+@pytest.mark.parametrize("session_fails", [True, False])
+def test_interactive_token_one_shot_default_scope_and_closes_client(tmp_path, monkeypatch, env_provided, session_fails):
+    clients = []
+    prompts = []
+    monkeypatch.setattr(runner, "_confirm_in_person", lambda: True)
+    if env_provided:
+        monkeypatch.setenv(runner.TOKEN_ENV, TOKEN)
+    else:
+        monkeypatch.delenv(runner.TOKEN_ENV, raising=False)
+
+    def getpass(prompt):
+        prompts.append(prompt)
+        return TOKEN
+
+    def local_session(client, capture_trial, **kwargs):
+        assert runner.TOKEN_ENV not in os.environ and client.secret_tokens == (TOKEN,)
+        assert kwargs["run_scope"] == "s0_s1" and not kwargs["include_optional_s4"] and not kwargs["include_optional_s5"]
+        clients.append(client)
+        if session_fails:
+            raise runner.SessionStop("STOPPED_TEST")
+        return {"status": "COMPLETED"}
+
+    monkeypatch.setattr(runner.getpass, "getpass", getpass)
+    monkeypatch.setattr(runner, "run_session", local_session)
+    kwargs = {"report_path": tmp_path / "report.json"}
+    if session_fails:
+        with pytest.raises(runner.SessionStop, match="STOPPED_TEST"):
+            runner.run_interactive_session(APPROVAL, **kwargs)
+    else:
+        assert runner.run_interactive_session(APPROVAL, **kwargs)["status"] == "COMPLETED"
+    assert len(prompts) == (0 if env_provided else 1) and runner.TOKEN_ENV not in os.environ
+    client, = clients
+    assert client.secret_tokens == ()
+    with pytest.raises(contract.ContractViolationError, match="SELF_TEST_CLIENT_CLOSED"):
+        client.health_check()
+
+
+def test_interactive_does_not_allow_getpass_echo_fallback(tmp_path, monkeypatch):
+    monkeypatch.delenv(runner.TOKEN_ENV, raising=False)
+    monkeypatch.setattr(runner, "_confirm_in_person", lambda: True)
+
+    def unsafe_fallback(_):
+        warnings.warn("echo fallback", runner.getpass.GetPassWarning)
+        pytest.fail("echo fallback was not intercepted")
+
+    monkeypatch.setattr(runner.getpass, "getpass", unsafe_fallback)
+    out = tmp_path / "stopped.json"
+    report = runner.run_interactive_session(APPROVAL, report_path=out)
+    assert report["status"] == "STOPPED_TOKEN_INPUT_UNAVAILABLE"
+    assert report["flow_completed"] is report["results_as_expected"] is False
+    assert json.loads(out.read_bytes()) == report

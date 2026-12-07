@@ -5,23 +5,34 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+import getpass
 import hashlib
 import math
+import os
 from pathlib import Path
 import re
+import warnings
 
-from .capture import CaptureError, capture_interactively
+from .capture import CapturedSequence, CaptureError, capture_interactively
 from .contract import (
     AnalyzeResult, BlackBoxClient, ContractViolationError, TransportError,
     assert_sanitized_report, cosine_similarity, strict_json_loads, write_sanitized_report,
 )
 
 
-SPEC_PATH = Path(__file__).with_name("spec_v1.json")
-SPEC_SHA256 = "4f31f644d44ebb14e8ce58a424f04a66cecd6cb732d106a8cbd2ea6e3d78c52c"
+SPEC_PATH = Path(__file__).with_name("spec_v2.json")
+SPEC_SHA256 = "670b8590e535835a5a1d1a2a2f376bac8bb38c03a722a917b6e284fa93a96bd6"
+SPEC_V1_PATH = Path(__file__).with_name("spec_v1.json")
+SPEC_V1_SHA256 = "4f31f644d44ebb14e8ce58a424f04a66cecd6cb732d106a8cbd2ea6e3d78c52c"
 VERSION_KEYS = ("modelBundleVersion", "preprocessVersion", "policyVersion")
 DIRECTION_FAILURE = "STOPPED_DIRECTION_CALIBRATION_FAILURE"
+UNEXPECTED_PASS_FAILURE = "STOPPED_UNEXPECTED_PASS_ON_REJECT_CASE"
 GATE_PENDING = "PENDING_PRE_CAPTURE_CONFIRMATION"
+TOKEN_ENV = "FACE_AUTH_SELF_TEST_TOKEN"
+UNEXPECTED_KEYS = (
+    "s2_genuine_rejected", "s2_below_candidate_threshold", "s3_visual_code_diff",
+    "s3_other_rejection_diff", "s3_unexpected_pass", "s4_unexpected_result", "s5_unexpected_pass",
+)
 
 
 class SessionStop(RuntimeError):
@@ -37,8 +48,17 @@ def load_spec(path: Path = SPEC_PATH) -> tuple[dict, str]:
     digest = hashlib.sha256(raw).hexdigest()
     if len(raw) > 16384 or b"\r" in raw or digest != SPEC_SHA256:
         raise SessionStop("SPEC_INTEGRITY_MISMATCH")
+    try:
+        with SPEC_V1_PATH.open("rb") as handle:
+            historical = handle.read(4709)
+    except OSError:
+        raise SessionStop("SPEC_V1_UNAVAILABLE") from None
+    if len(historical) != 4708 or hashlib.sha256(historical).hexdigest() != SPEC_V1_SHA256:
+        raise SessionStop("SPEC_V1_INTEGRITY_MISMATCH")
     doc = strict_json_loads(raw)
-    if doc["preCaptureGateStatus"] != GATE_PENDING:
+    if (doc["preCaptureGateStatus"] != GATE_PENDING or doc["schemaVersion"] != 2
+            or doc["specId"] != "p2-d-self-test-spec-v2"
+            or doc["supersedes"] != {"specId": "p2-d-self-test-spec-v1", "sha256": SPEC_V1_SHA256}):
         raise SessionStop("SPEC_GATE_MISMATCH")
     return doc, digest
 
@@ -95,9 +115,12 @@ class GenuineMatchSession:
         if self._reference is None:
             raise SessionStop("STOPPED_REFERENCE_NOT_ACCEPTED")
         if result.status != "PASS":
-            return {"cosine": None, "at_or_above_candidate": None}
+            return {"cosine": None, "at_or_above_candidate": None, "expected": False,
+                    "outcome": "GENUINE_REJECTED"}
         score = cosine_similarity(self._reference, result.embedding)
-        return {"cosine": score, "at_or_above_candidate": score >= self.threshold}
+        matched = score >= self.threshold
+        return {"cosine": score, "at_or_above_candidate": matched, "expected": matched,
+                "outcome": "MATCHED_CANDIDATE_THRESHOLD" if matched else "BELOW_CANDIDATE_THRESHOLD"}
 
     def close(self) -> None:
         self._reference = None
@@ -147,16 +170,47 @@ def blackbox_medium_observation(result: AnalyzeResult, medium_id: str, registere
             "independent_pad_metric": False, **_summary(result)}
 
 
-def _report_start(spec: dict, digest: str, mode: str) -> dict:
+def _scope_groups(spec: dict, run_scope: str, include_optional_s4: bool, include_optional_s5: bool) -> list[str]:
+    if (type(run_scope) is not str or run_scope not in spec["runScopes"]
+            or type(include_optional_s4) is not bool or type(include_optional_s5) is not bool):
+        raise SessionStop("STOPPED_INVALID_RUN_SCOPE")
+    enabled = {"S4": include_optional_s4, "S5": include_optional_s5}
+    if run_scope != "poc01_with_optional" and any(enabled.values()):
+        raise SessionStop("STOPPED_INVALID_RUN_SCOPE")
+    return [group for group in spec["runScopes"][run_scope] if enabled.get(group, True)]
+
+
+def _report_start(spec: dict, digest: str, mode: str, scope: str, included: list[str]) -> dict:
     return {"spec_id": spec["specId"], "spec_sha256": digest, "execution_mode": mode,
-            "pre_capture_gate_status": spec["preCaptureGateStatus"], **spec["limitations"], "groups": {}}
+            "pre_capture_gate_status": spec["preCaptureGateStatus"], **spec["limitations"],
+            "run_scope": scope, "scope_excluded_groups": [group for group in spec["groupOrder"] if group not in included],
+            "flow_completed": False, "results_as_expected": False, "security_gate_failed": False,
+            "unexpected_count": 0, "unexpected_summary": dict.fromkeys(UNEXPECTED_KEYS, 0), "groups": {}}
+
+
+def _reject_case_summary(
+    result: AnalyzeResult, expected: tuple[int, str] | None, *, distinguish_visual_code: bool = False,
+) -> dict:
+    passed = result.status == "PASS"
+    matched = not passed and (expected is None or (result.http_status, result.error_code) == expected)
+    if passed:
+        outcome = "UNEXPECTED_PASS"
+    elif matched:
+        outcome = "EXPECTED_REJECTION"
+    elif distinguish_visual_code and result.http_status == expected[0] == 422:
+        outcome = "VISUAL_REJECT_CODE_DIFF"
+    else:
+        outcome = "OTHER_REJECTION_DIFF"
+    return {"expected": matched, "still_rejected": not passed, "outcome": outcome,
+            "security_gate_failed": passed}
 
 
 def run_session(
-    client: BlackBoxClient, capture_trial: Callable[[Trial], list[bytes] | None], *,
+    client: BlackBoxClient, capture_trial: Callable[[Trial], CapturedSequence | list[bytes] | None], *,
     confirmation_id: str | None, confirm: Callable[[], bool], report_path: Path | None = None,
     registered_media: Mapping[str, str] | None = None, medium_cases: Mapping[str, str] | None = None,
     eyewear_applicable: bool = True, execution_mode: str = "synthetic_fixture",
+    run_scope: str = "s0_s1", include_optional_s4: bool = False, include_optional_s5: bool = False,
 ) -> dict:
     """Execute the same ordered checks for injected fixtures or a reviewed operator.
 
@@ -168,9 +222,14 @@ def run_session(
     if execution_mode not in {"synthetic_fixture", "operator_self_test"}:
         raise SessionStop("SESSION_MODE_INVALID")
     groups = spec["groups"]
-    report = _report_start(spec, digest, execution_mode)
+    included = _scope_groups(spec, run_scope, include_optional_s4, include_optional_s5)
+    report = _report_start(spec, digest, execution_mode, run_scope, included)
 
     def finish() -> dict:
+        report["unexpected_count"] = sum(report["unexpected_summary"].values())
+        report["results_as_expected"] = report["flow_completed"] and report["unexpected_count"] == 0
+        if report["flow_completed"]:
+            report["status"] = "COMPLETED" if report["results_as_expected"] else "COMPLETED_WITH_UNEXPECTED_RESULTS"
         assert_sanitized_report(report, client.secret_tokens)
         if report_path is not None:
             write_sanitized_report(report_path, report, client.secret_tokens)
@@ -186,54 +245,48 @@ def run_session(
     selected = dict(medium_cases or {})
     pass_elapsed_ms: list[int] = []
     pass_rtt_ms: list[float] = []
+    capture_durations: list[float] = []
+    frame_intervals: list[float] = []
     match = GenuineMatchSession(groups["S2"]["javaCandidateThreshold"])
-    unexpected = 0
+    unexpected = report["unexpected_summary"]
 
-    def analyze(trial: Trial) -> AnalyzeResult:
-        frames = capture_trial(trial)
-        if frames is None:
+    def stop_on_unexpected_pass(row: dict, counter: str) -> None:
+        if row["security_gate_failed"]:
+            unexpected[counter] += 1
+            report["security_gate_failed"] = True
+            raise SessionStop(UNEXPECTED_PASS_FAILURE)
+
+    def analyze(trial: Trial) -> tuple[AnalyzeResult, dict]:
+        captured = capture_trial(trial)
+        if captured is None:
             raise SessionStop("STOPPED_OPERATOR_ABORT")
-        try:
-            if len(frames) != spec["capture"]["targetFrames"]:
-                raise SessionStop("CAPTURE_FRAME_COUNT_MISMATCH")
-            result = client.analyze(frames, purpose=trial.purpose, expected_action=trial.action,
-                                    version_mismatch=trial.version_mismatch)
-            if result.status == "PASS":
-                pass_elapsed_ms.append(result.elapsed_ms)
-                pass_rtt_ms.append(result.rtt_ms)
-            return result
-        finally:
-            del frames
+        timed = isinstance(captured, CapturedSequence)
+        frames = captured.frames if timed else captured
+        if len(frames) != spec["capture"]["targetFrames"]:
+            raise SessionStop("STOPPED_CAPTURE_FRAME_COUNT_MISMATCH")
+        duration = captured.capture_duration_ms if timed else None
+        intervals = captured.frame_intervals_ms if timed else None
+        if timed and (len(intervals) != len(frames) - 1 or not all(
+            type(value) in (int, float) and math.isfinite(value) and value >= 0
+            for value in (duration, *intervals)
+        )):
+            raise SessionStop("STOPPED_CAPTURE_TIMING_INVALID")
+        result = client.analyze(frames, purpose=trial.purpose, expected_action=trial.action,
+                                version_mismatch=trial.version_mismatch)
+        if timed:
+            capture_durations.append(duration)
+            frame_intervals.extend(intervals)
+        if result.status == "PASS":
+            pass_elapsed_ms.append(result.elapsed_ms)
+            pass_rtt_ms.append(result.rtt_ms)
+        return result, {**_summary(result), "capture_duration_ms": duration,
+                        "frame_intervals_ms": list(intervals) if timed else None}
 
-    try:
-        if not selected.keys() <= {"multiple_faces", "print", "screen"}:
-            raise SessionStop("MEDIUM_CASE_UNKNOWN")
-        for case, identifier in selected.items():
-            _registered_medium(identifier, registered, None if case == "multiple_faces" else case)
-        try:
-            records["S0"] = {"status": "PASSED", **client.health_check()}
-        except (ContractViolationError, TransportError):
-            records["S0"] = {"status": "FAILED"}
-            raise SessionStop("STOPPED_S0_CHECK_FAILED") from None
-
-        calibration = DirectionCalibrationMonitor(groups["S1"])
-        direction = {"status": calibration.status, "counts": calibration.counts, "trials": []}
-        records["S1"] = direction
-        for action in calibration.actions:
-            for attempt in range(1, calibration.total + 1):
-                result = analyze(Trial("S1", "direction", action=action))
-                direction["trials"].append({"action": action, "attempt": attempt, **_summary(result)})
-                direction["status"] = calibration.observe(action, result.status == "PASS")
-                del result
-                if direction["status"] == DIRECTION_FAILURE:
-                    raise SessionStop(DIRECTION_FAILURE)
-        if calibration.status != "PASSED":
-            raise SessionStop(DIRECTION_FAILURE)
-
+    def run_genuine() -> None:
         genuine = {"candidate_threshold": match.threshold, "login_trials": [], "not_run": []}
         records["S2"] = genuine
-        result = analyze(Trial("S2", "reference", purpose="ENROLL"))
-        genuine["reference"] = _summary(result)
+        result, row = analyze(Trial("S2", "reference", purpose="ENROLL"))
+        genuine["reference"] = row
         match.enroll(result)
         del result
         try:
@@ -242,9 +295,13 @@ def run_session(
                     genuine["not_run"].append({"case": scenario["id"], "reason": "NOT_APPLICABLE_PREDECLARED"})
                     continue
                 for attempt in range(1, scenario["attempts"] + 1):
-                    result = analyze(Trial("S2", scenario["id"], action="TURN_LEFT" if attempt == 1 else "TURN_RIGHT"))
-                    genuine["login_trials"].append({"case": scenario["id"], "attempt": attempt,
-                                                    **_summary(result), **match.compare(result)})
+                    result, row = analyze(Trial("S2", scenario["id"], action="TURN_LEFT" if attempt == 1 else "TURN_RIGHT"))
+                    verdict = match.compare(result)
+                    genuine["login_trials"].append({"case": scenario["id"], "attempt": attempt, **row, **verdict})
+                    if verdict["outcome"] == "GENUINE_REJECTED":
+                        unexpected["s2_genuine_rejected"] += 1
+                    elif verdict["outcome"] == "BELOW_CANDIDATE_THRESHOLD":
+                        unexpected["s2_below_candidate_threshold"] += 1
                     del result
         finally:
             match.close()
@@ -256,6 +313,7 @@ def run_session(
         genuine["matches_per_attempt"] = {"x": matches, "n": len(login_rows)}
         genuine["matches_per_score"] = {"x": matches, "n": len(scores)}
 
+    def run_quality() -> None:
         quality = records["S3"] = []
         for case in groups["S3"]["cases"]:
             case_id = case["id"]
@@ -263,45 +321,99 @@ def run_session(
             if case.get("registeredMediumRequired") and medium_id is None:
                 quality.append({"case": case_id, "status": "NOT_RUN_NO_APPROVED_MEDIUM"})
                 continue
-            result = analyze(Trial("S3", case_id, version_mismatch=case_id == "version_mismatch",
-                                   medium_id=medium_id))
-            expected = (result.http_status, result.error_code) == (case["httpStatus"], case["errorCode"])
-            unexpected += not expected
-            row = {"case": case_id, "expected": expected, **_summary(result)}
+            result, summary = analyze(Trial("S3", case_id, version_mismatch=case_id == "version_mismatch",
+                                            medium_id=medium_id))
+            expected = (case["httpStatus"], case["errorCode"])
+            row = {"case": case_id, **summary, **_reject_case_summary(result, expected, distinguish_visual_code=True)}
             if medium_id is not None:
                 row["medium_id"] = medium_id
             quality.append(row)
             del result
+            stop_on_unexpected_pass(row, "s3_unexpected_pass")
+            if not row["expected"]:
+                counter = "s3_visual_code_diff" if row["outcome"] == "VISUAL_REJECT_CODE_DIFF" else "s3_other_rejection_diff"
+                unexpected[counter] += 1
 
+    def run_active() -> None:
         active = records["S4"] = []
         for case_id in groups["S4"]["cases"]:
-            result = analyze(Trial("S4", case_id))
-            expected = (result.http_status, result.error_code) == (
-                groups["S4"]["httpStatus"], groups["S4"]["errorCode"])
-            unexpected += not expected
-            active.append({"case": case_id, "expected": expected, **_summary(result)})
+            result, summary = analyze(Trial("S4", case_id))
+            expected = (groups["S4"]["httpStatus"], groups["S4"]["errorCode"])
+            row = {"case": case_id, "observation_scope": groups["S4"]["observation_scope"], **summary,
+                   **_reject_case_summary(result, expected)}
+            active.append(row)
             del result
+            stop_on_unexpected_pass(row, "s4_unexpected_result")
+            if not row["expected"]:
+                unexpected["s4_unexpected_result"] += 1
 
-        medium = records["S5"] = {"observations": [], "not_run": [], "independent_pad_metric": False}
+    def run_media() -> None:
+        medium = records["S5"] = {"observations": [], "not_run": [], "independent_pad_metric": False,
+                                  "observation_scope": groups["S5"]["observation_scope"]}
         for kind in groups["S5"]["cases"]:
             if kind not in selected:
                 medium["not_run"].append({"case": kind, "status": "NOT_RUN_NO_APPROVED_MEDIUM"})
                 continue
             medium_id = _registered_medium(selected[kind], registered, kind)
-            result = analyze(Trial("S5", kind, medium_id=medium_id))
-            medium["observations"].append({"case": kind, **blackbox_medium_observation(result, medium_id, registered)})
-            unexpected += result.status == "PASS"
+            result, summary = analyze(Trial("S5", kind, medium_id=medium_id))
+            row = {"case": kind, **blackbox_medium_observation(result, medium_id, registered), **summary,
+                   **_reject_case_summary(result, None)}
+            medium["observations"].append(row)
             del result
+            stop_on_unexpected_pass(row, "s5_unexpected_pass")
 
-        records["S6"] = {"service_pass_latency": _metric(pass_elapsed_ms, ("p50", "p95", "max")),
-                         "http_pass_latency": _metric(pass_rtt_ms, ("p50", "p95", "max")),
-                         "no_persistence_audit": [{"check": item, "status": "PENDING_MANUAL_INSPECTION"}
-                                                  for item in groups["S6"]["manualAudit"]]}
-        report["status"] = "COMPLETED_WITH_UNEXPECTED_RESULTS" if unexpected else "COMPLETED"
+    try:
+        if not selected.keys() <= {"multiple_faces", "print", "screen"}:
+            raise SessionStop("STOPPED_MEDIUM_CASE_UNKNOWN")
+        for case, identifier in selected.items():
+            if ("S3" in included and case == "multiple_faces") or ("S5" in included and case != "multiple_faces"):
+                _registered_medium(identifier, registered, None if case == "multiple_faces" else case)
+        try:
+            records["S0"] = {"status": "PASSED", **client.health_check()}
+        except (ContractViolationError, TransportError):
+            records["S0"] = {"status": "FAILED"}
+            raise SessionStop("STOPPED_S0_CHECK_FAILED") from None
+
+        calibration = DirectionCalibrationMonitor(groups["S1"])
+        direction = {"status": calibration.status, "counts": calibration.counts, "trials": [],
+                     "failure_scope": groups["S1"]["failure_scope"]}
+        records["S1"] = direction
+        for action in calibration.actions:
+            for attempt in range(1, calibration.total + 1):
+                result, row = analyze(Trial("S1", "direction", action=action))
+                direction["trials"].append({"action": action, "attempt": attempt, **row})
+                direction["status"] = calibration.observe(action, result.status == "PASS")
+                del result
+                if direction["status"] == DIRECTION_FAILURE:
+                    raise SessionStop(DIRECTION_FAILURE)
+        if calibration.status != "PASSED":
+            raise SessionStop(DIRECTION_FAILURE)
+
+        if "S2" in included:
+            run_genuine()
+        if "S3" in included:
+            run_quality()
+        if "S4" in included:
+            run_active()
+        if "S5" in included:
+            run_media()
     except SessionStop as error:
-        report["status"] = str(error)
+        code = str(error)
+        report["status"] = code if code.startswith("STOPPED_") else f"STOPPED_{code}"
     except (CaptureError, ContractViolationError, TransportError):
         report["status"] = "STOPPED_CAPTURE_OR_PROTOCOL_FAILURE"
+    except KeyboardInterrupt:
+        report["status"] = "STOPPED_OPERATOR_ABORT"
+    else:
+        with_min = ("min", "p50", "p95", "max")
+        pass_latency = ("p50", "p95", "max")
+        records["S6"] = {"capture_duration_ms": _metric(capture_durations, with_min),
+                         "frame_interval_ms": _metric(frame_intervals, with_min),
+                         "http_pass_latency": _metric(pass_rtt_ms, pass_latency),
+                         "service_pass_latency": _metric(pass_elapsed_ms, pass_latency),
+                         "no_persistence_audit": [{"check": item, "status": "PENDING_MANUAL_INSPECTION"}
+                                                  for item in groups["S6"]["manualAudit"]]}
+        report["flow_completed"] = True
     finally:
         match.close()
     return finish()
@@ -345,24 +457,53 @@ def run_interactive_session(
     confirmation_id: str, *, report_path: Path, host: str = "127.0.0.1", port: int = 18870,
     registered_media: Mapping[str, str] | None = None, medium_cases: Mapping[str, str] | None = None,
     eyewear_applicable: bool = True,
+    run_scope: str = "s0_s1", include_optional_s4: bool = False, include_optional_s5: bool = False,
 ) -> dict:
     """Operator-only Python entry; caller must have separate written admission."""
-    spec, digest = load_spec()
-    if not _valid_confirmation(confirmation_id) or _confirm_in_person() is not True:
-        report = {**_report_start(spec, digest, "operator_self_test"), "status": GATE_PENDING}
-        write_sanitized_report(report_path, report)
-        return report
-    client = BlackBoxClient({key: spec["protocol"][key] for key in VERSION_KEYS}, host=host, port=port)
+    token = os.environ.pop(TOKEN_ENV, None)
+    client = None
 
-    def prompt(trial: Trial) -> list[bytes] | None:
+    def prompt(trial: Trial) -> CapturedSequence | None:
         setup = _OPERATOR_SETUP.get(trial.case, trial.case)
         return capture_interactively(title=f"{trial.group} · {setup} · {trial.action}",
                                      action=trial.action, stage_instructions=_STAGE_INSTRUCTIONS.get(trial.case),
                                      authorized=True)
 
-    return run_session(client, prompt, confirmation_id=confirmation_id, confirm=lambda: True,
-                       report_path=report_path, registered_media=registered_media, medium_cases=medium_cases,
-                       eyewear_applicable=eyewear_applicable, execution_mode="operator_self_test")
+    try:
+        spec, digest = load_spec()
+        included = _scope_groups(spec, run_scope, include_optional_s4, include_optional_s5)
+
+        def stopped_before_capture(status: str) -> dict:
+            report = _report_start(spec, digest, "operator_self_test", run_scope, included)
+            report["status"] = status
+            write_sanitized_report(report_path, report, (token,) if token else ())
+            return report
+
+        if not _valid_confirmation(confirmation_id) or _confirm_in_person() is not True:
+            return stopped_before_capture(GATE_PENDING)
+        if token is None:
+            try:
+                with warnings.catch_warnings():
+                    # Never use getpass's echoed fallback when the terminal cannot hide input.
+                    warnings.simplefilter("error", getpass.GetPassWarning)
+                    token = getpass.getpass("Private service token (input hidden): ")
+            except (EOFError, OSError, KeyboardInterrupt, getpass.GetPassWarning):
+                return stopped_before_capture("STOPPED_TOKEN_INPUT_UNAVAILABLE")
+        try:
+            client = BlackBoxClient({key: spec["protocol"][key] for key in VERSION_KEYS},
+                                    host=host, port=port, internal_token=token)
+        except ContractViolationError:
+            return stopped_before_capture("STOPPED_CLIENT_CONFIGURATION_INVALID")
+        token = None
+        return run_session(client, prompt, confirmation_id=confirmation_id, confirm=lambda: True,
+                           report_path=report_path, registered_media=registered_media, medium_cases=medium_cases,
+                           eyewear_applicable=eyewear_applicable, execution_mode="operator_self_test",
+                           run_scope=run_scope, include_optional_s4=include_optional_s4,
+                           include_optional_s5=include_optional_s5)
+    finally:
+        if client is not None:
+            client.close()
+        token = None  # Drop references; this does not erase immutable Python string copies.
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -375,6 +516,7 @@ def main(argv: list[str] | None = None) -> int:
         print("SPEC_VERIFICATION_FAILED")
         return 1
     print(f"{spec['specId']} SHA-256 {digest} {GATE_PENDING}")
+    print(f"p2-d-self-test-spec-v1 SHA-256 {SPEC_V1_SHA256} VERIFIED_UNCHANGED")
     return 0
 
 

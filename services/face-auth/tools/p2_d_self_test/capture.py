@@ -5,7 +5,9 @@ Releasing the source and clearing frame references is not secure memory erasure.
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from enum import StrEnum
+import time
 from typing import TYPE_CHECKING, Protocol, Sequence
 
 if TYPE_CHECKING:
@@ -32,6 +34,15 @@ class CaptureState(StrEnum):
     READY_TO_SEND = "READY_TO_SEND"
     ABORTED = "ABORTED"
     CLOSED = "CLOSED"
+
+
+@dataclass(frozen=True)
+class CapturedSequence:
+    """JPEGs and relative timings measured during one confirmed capture."""
+
+    frames: list[bytes] = field(repr=False)
+    capture_duration_ms: float
+    frame_intervals_ms: tuple[float, ...]
 
 
 class FrameSource(Protocol):
@@ -131,6 +142,9 @@ class InteractiveCaptureController:
         self._source_released = False
         self._state = CaptureState.IDLE
         self._frames: list[bytes] = []
+        self._capture_started_at: float | None = None
+        self._capture_finished_at: float | None = None
+        self._frame_times: list[float] = []
 
     @property
     def state(self) -> CaptureState:
@@ -148,6 +162,11 @@ class InteractiveCaptureController:
         if not self._source_released:
             self._source.close()
             self._source_released = True
+
+    def _clear_timing(self) -> None:
+        self._capture_started_at = None
+        self._capture_finished_at = None
+        self._frame_times.clear()
 
     def _on_failure(self, message: str) -> CaptureError:
         try:
@@ -183,28 +202,47 @@ class InteractiveCaptureController:
 
     def confirm_start_capture(self) -> CaptureState:
         self._require(CaptureState.PREVIEWING)
+        self._capture_started_at = time.monotonic()
         self._state = CaptureState.CAPTURING
         return self._state
 
     def capture_next(self) -> CaptureState:
         self._require(CaptureState.CAPTURING)
         try:
+            self._frame_times.append(time.monotonic())
             self._frames.append(encode_frame_jpeg(self._read_bgr()))
             if len(self._frames) == TARGET_FRAMES:
+                self._capture_finished_at = time.monotonic()
                 self._release_source()
                 self._state = CaptureState.READY_TO_SEND
         except Exception:
             raise self._on_failure("读取或编码采集画面失败。") from None
         return self._state
 
-    def take_frames(self) -> list[bytes]:
+    def take_capture(self) -> CapturedSequence:
         self._require(CaptureState.READY_TO_SEND)
-        frames, self._frames = self._frames, []
+        started_at, finished_at = self._capture_started_at, self._capture_finished_at
+        if started_at is None or finished_at is None:
+            raise self._on_failure("采集计时不完整。")
+        capture = CapturedSequence(
+            frames=self._frames,
+            capture_duration_ms=(finished_at - started_at) * 1000,
+            frame_intervals_ms=tuple(
+                (after - before) * 1000
+                for before, after in zip(self._frame_times, self._frame_times[1:])
+            ),
+        )
+        self._frames = []
+        self._clear_timing()
         self._state = CaptureState.CLOSED
-        return frames
+        return capture
+
+    def take_frames(self) -> list[bytes]:
+        return self.take_capture().frames
 
     def abort(self) -> CaptureState:
         self._frames.clear()
+        self._clear_timing()
         if self._state != CaptureState.CLOSED:
             self._state = CaptureState.ABORTED
         self._release_source()
@@ -212,6 +250,7 @@ class InteractiveCaptureController:
 
     def close(self) -> CaptureState:
         self._frames.clear()
+        self._clear_timing()
         self._state = CaptureState.CLOSED
         self._release_source()
         return self._state
@@ -223,8 +262,8 @@ def capture_interactively(
     action: str,
     stage_instructions: Sequence[str] | None = None,
     authorized: bool = False,
-) -> list[bytes] | None:
-    """Return six JPEGs only after the operator presses Send; no network is used."""
+) -> CapturedSequence | None:
+    """Return the measured capture only after the operator presses Send."""
     if authorized is not True:
         return None
     if action not in ("TURN_LEFT", "TURN_RIGHT"):
@@ -241,7 +280,6 @@ def capture_interactively(
         raise CaptureError("采集引导必须提供三个有效阶段。")
 
     import math
-    import time
     try:
         import tkinter as tk
         from tkinter import ttk
@@ -254,7 +292,7 @@ def capture_interactively(
         raise CaptureError("无法初始化人工采集界面。") from None
 
     controller: InteractiveCaptureController | None = None
-    result: list[bytes] | None = None
+    result: CapturedSequence | None = None
     error: CaptureError | None = None
     photo: ImageTk.PhotoImage | None = None
     preview_timer: str | None = None
@@ -274,7 +312,7 @@ def capture_interactively(
         try:
             if controller is not None:
                 if send and controller.state == CaptureState.READY_TO_SEND:
-                    result = controller.take_frames()
+                    result = controller.take_capture()
                 else:
                     controller.abort()
         except Exception:
