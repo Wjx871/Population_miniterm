@@ -1,21 +1,21 @@
 # P2-B.1 模型资产准入审查证据
 
-**本轮仅完成 E0 审查。当前没有资产达到 `RECOMMEND_DOWNLOAD`，不建议开机或启动 P2-B.2 下载、加载或转换。** Azure `yixun-face-auth` 应继续保持 `Stopped (deallocated)`。先补齐资产权利链与合规路线，再由 walker 书面决定是否进入下一阶段。
+**2026-12-07 E0 口径修订：四个首选模型均为 `RECOMMEND_DOWNLOAD`；条件备选 `anti-spoof-mn3.onnx` 仍为 `BLOCKED`。** 邑循仅用于非商业专业工程实训课程研究、私有隔离测试和合成数据验证，不公开再分发原始或衍生权重，不接入真实人口数据库，不对外提供正式业务服务。商业使用、对外服务或公开再分发均须重新完整审查。模型资产许可和真人样本、跨境合规分别管理，不相互阻塞；真人样本准入及内地 → 香港 Azure 真人处理仍 `BLOCKED`。本轮未开机、未下载、未加载、未转换或部署权重。
 
-- 基线：`personal/walker/face-auth/p2-b-model-admission`，`62961e394f4b437ffedc0ae1b9b3f92939a993ed`。公共接口 v1.0 已冻结，P1 独立 MySQL 8.4 E2/E3 已验收，P2-A 已准备隔离 CPU 环境。R00–R06、P1、P2-A 均为既有证据，不是本轮复测。
+- 首稿工程基线：`62961e394f4b437ffedc0ae1b9b3f92939a993ed`；增量修订基线：`personal/walker/face-auth/p2-b-model-admission` @ `78d708efe32d994bd51e648f4eb453b1a6a9d05c`。公共接口 v1.0 已冻结，P1 独立 MySQL 8.4 E2/E3 已验收，P2-A 已准备隔离 CPU 环境。R00–R06、P1、P2-A 均为既有证据，不是本轮复测。
 - 证据范围：固定版本的公开源码、发布说明、许可证、上游提交/树/LFS 指针、问题讨论与本仓冻结代码。结论采用指挥 Agent gem 对 A/B/C/D 四路及关键一手资料的 **2026-12-07 独立交叉复核**。未连接 Azure，未请求下列权重二进制 URL，未下载、加载、转换、部署模型，未接触真人样本，也未生成运行时清单。
-- 配套：[资产准入清单](../../../services/face-auth/MODEL_ASSETS.md) · [样本治理与跨境方案](p2-b-sample-governance-plan.md) · [F0 契约 §3–5](f0-construction-contract.md)。源码许可、指定权重及派生文件许可、训练数据权利分别核验。公开可取、根目录许可或开源自述均不足以补齐精确 checkpoint 权利链。
+- 配套：[资产准入清单](../../../services/face-auth/MODEL_ASSETS.md) · [样本治理与跨境方案](p2-b-sample-governance-plan.md) · [F0 契约 §3–5](f0-construction-contract.md)。源码许可、指定权重及派生文件许可、训练数据权利分别记录。此次依据具体发布证据给出限定用途的权重准入建议；训练数据来源不确定性仍保留，不等于已经确认完整权利链或获得真人数据处理授权。
 
 ## 1. 四个正式角色的内部审查建议
 
-| 角色 | 固定候选产物 | P2-B 内部建议 | 暂不下载的依据 |
+| 角色 | 固定候选产物 | P2-B 内部建议 | 直接许可依据与保留记录的局限 |
 | --- | --- | --- | --- |
-| `yunet` | `face_detection_yunet_2023mar.onnx` | `CONDITIONAL` | 仅保留非商业课程隔离候选。目录 MIT 已有证据；确切 checkpoint 与 WIDER Face、SCRFD labelv2 版本/适用范围待官方确认。 |
-| `sface` | `face_recognition_sface_2021dec.onnx`（FP32） | `BLOCKED` | 目录 Apache-2.0 已有证据；该权重训练数据、发布副本和上游转换/分发授权链未闭合。 |
-| `minifasnet_v1se` | `4_0_0_80x80_MiniFASNetV1SE.pth` → `minifasnet_v1se.onnx` | `BLOCKED` | 根 Apache-2.0 与开源自述存在；指定 checkpoint、训练数据及转换和分发权限待 Minivision 书面确认。 |
-| `minifasnet_v2` | `2.7_80x80_MiniFASNetV2.pth` → `minifasnet_v2.onnx` | `BLOCKED` | 独立 checkpoint 与训练 run 权利待确认，不能承接另一角色的未来授权。 |
+| `yunet` | `face_detection_yunet_2023mar.onnx` | `RECOMMEND_DOWNLOAD` | 目录 README 和 MIT 明确覆盖权重；保留版权及许可。精确 checkpoint 与 WIDER Face、SCRFD `labelv2` 权利链未逐项确认。 |
+| `sface` | `face_recognition_sface_2021dec.onnx`（FP32） | `RECOMMEND_DOWNLOAD` | 目录 README 和 Apache-2.0 明确覆盖权重，Zoo #318 维护者重申；保留许可。精确 FP32 权重的训练数据和上游授权链仍有证据缺口。 |
+| `minifasnet_v1se` | `4_0_0_80x80_MiniFASNetV1SE.pth` → `minifasnet_v1se.onnx` | `RECOMMEND_DOWNLOAD` | 官方开源模型说明、根 Apache-2.0 与实际权重发布记录共同支持私有使用和安全转换；精确训练 run 和非公开数据权利链未确认。 |
+| `minifasnet_v2` | `2.7_80x80_MiniFASNetV2.pth` → `minifasnet_v2.onnx` | `RECOMMEND_DOWNLOAD` | 同一官方发布和 Apache-2.0 依据支持私有使用、隔离转换；单独保留 V2 训练 run 与数据来源缺口，不能承接 V1SE 的散列或验收证据。 |
 
-`CONDITIONAL` 仅是候选保留，**不授权下载**；`BLOCKED` 不表示已判定侵权。两者均不是 CP 或 G 门禁状态。启动必须经审批的四角色同时就绪，缺一不得降级。
+`RECOMMEND_DOWNLOAD` 为 P2-B.1 E0 内部建议，四项均限非商业课程私有隔离和合成验证、不公开再分发；MiniFASNet 还可在获准后做安全的私有 ONNX 转换。该建议不授权下载、不改变 CP/G 状态。进入 P2-B.2 必须经小 g 远端复核和 walker 明确书面放行；部署须四个角色同时通过核验并就绪，缺一不得降级。
 
 ### 散列和长度如何入账
 
@@ -36,40 +36,44 @@
 - Zoo [固定快照](https://github.com/opencv/opencv_zoo/tree/48b10fa505aeb51fbd127fc60a5c660040e823b7) `48b10fa505aeb51fbd127fc60a5c660040e823b7`（2026-10-20 15:55:38 UTC）。gem 核对该两份权重在官方 [4.9.0](https://github.com/opencv/opencv_zoo/tree/80f7c6aa030a87b3f9e8ab7d84f62f13d308c10f)（`80f7c6aa030a87b3f9e8ab7d84f62f13d308c10f`）和 [4.10.0](https://github.com/opencv/opencv_zoo/tree/f88e9b2bafd21f1cad242fb5af6d78f2bcba16a3)（`f88e9b2bafd21f1cad242fb5af6d78f2bcba16a3`）相应树指针一致，不代表整棵仓库树一致。[根 LICENSE](https://github.com/opencv/opencv_zoo/blob/48b10fa505aeb51fbd127fc60a5c660040e823b7/LICENSE) Apache-2.0；[根 README](https://github.com/opencv/opencv_zoo/blob/48b10fa505aeb51fbd127fc60a5c660040e823b7/README.md) 提示按模型分查许可。
 - OpenCV 本体 [4.13.0 LICENSE](https://github.com/opencv/opencv/blob/4.13.0/LICENSE) 为 Apache-2.0。Python 打包脚本 tag `92` 固定 `4ddfc013fd1f13d9b9e379dbebf2cdbeb052e7f8` → OpenCV 子模块 `b4c5ec4042f097e2a5b386b9d413ec7333d0a184`。打包脚本 [MIT LICENSE](https://github.com/opencv/opencv-python/blob/4ddfc013fd1f13d9b9e379dbebf2cdbeb052e7f8/LICENSE.txt) 和 [第三方声明](https://github.com/opencv/opencv-python/blob/4ddfc013fd1f13d9b9e379dbebf2cdbeb052e7f8/LICENSE-3RD-PARTY.txt) 不能替代权重许可。若将来再分发，分别保留适用的版权声明、许可证、第三方清单及 Apache-2.0 要求的修改说明/适用 NOTICE，不推导商标、数据或肖像权利。
 
-### 2.1 YuNet · `CONDITIONAL`
+### 2.1 YuNet · `RECOMMEND_DOWNLOAD`
 
-- **已核事实（gem 2026-12-07）**：`models/face_detection_yunet/face_detection_yunet_2023mar.onnx`；[引入提交](https://github.com/opencv/opencv_zoo/commit/f12e12798e8314f7c074a6656816c048dcc95b7a) `f12e12798e8314f7c074a6656816c048dcc95b7a`，2023-06-06，[PR #151](https://github.com/opencv/opencv_zoo/pull/151)（update yunet to v2）。[固定目录 LICENSE](https://github.com/opencv/opencv_zoo/blob/48b10fa505aeb51fbd127fc60a5c660040e823b7/models/face_detection_yunet/LICENSE) MIT，版权署名 Shiqi Yu（2020）；[目录 README](https://github.com/opencv/opencv_zoo/blob/48b10fa505aeb51fbd127fc60a5c660040e823b7/models/face_detection_yunet/README.md) 明示覆盖本目录全部文件，`yunet.py`/`demo.py` 源码另署 AIRS（2021）。若获批使用/再分发，保留应有 MIT 版权与许可声明。
+- **直接权重许可依据（gem 2026-12-07）**：`models/face_detection_yunet/face_detection_yunet_2023mar.onnx`；[引入提交](https://github.com/opencv/opencv_zoo/commit/f12e12798e8314f7c074a6656816c048dcc95b7a) `f12e12798e8314f7c074a6656816c048dcc95b7a`，2023-06-06，[PR #151](https://github.com/opencv/opencv_zoo/pull/151)（update yunet to v2）。[固定目录 LICENSE](https://github.com/opencv/opencv_zoo/blob/48b10fa505aeb51fbd127fc60a5c660040e823b7/models/face_detection_yunet/LICENSE) MIT，版权署名 Shiqi Yu（2020）；[目录 README](https://github.com/opencv/opencv_zoo/blob/48b10fa505aeb51fbd127fc60a5c660040e823b7/models/face_detection_yunet/README.md) 明示 “All files in this directory are licensed under MIT License.”，与目录 LICENSE 一起作为该目录指定权重的直接许可依据；`yunet.py`/`demo.py` 源码另署 AIRS（2021）。限范围使用须保留 MIT 版权和许可声明，不公开再分发。
 - **预期值，不是下载实测**：Git blob SHA-1 `2d8804a5986e229f1fde3a1994feacc66c91b58b`（131 B LFS 文本指针）；上游内容长度 `232589` B，LFS 预期 SHA-256 `8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4`。候选锁定地址（仅登记未请求）：`https://media.githubusercontent.com/media/opencv/opencv_zoo/48b10fa505aeb51fbd127fc60a5c660040e823b7/models/face_detection_yunet/face_detection_yunet_2023mar.onnx`。
 - **线索，不是定论**：旧训练项目链接的 [`a61a428929148171b488f024b5d6774f93cdbc13`](https://github.com/ShiqiYu/libfacedetection.train/tree/a61a428929148171b488f024b5d6774f93cdbc13) `yunet.onnx` 是 344,799 B，与目标不同。[同期 `00f7a714118166c45f796cfee7e8ffb83b83472e` 训练配置](https://github.com/ShiqiYu/libfacedetection.train/blob/00f7a714118166c45f796cfee7e8ffb83b83472e/configs/yunet_s.py) 指向 WIDER Face 加 SCRFD `labelv2`，该提交 `onnx/yunet_s_640_640.onnx` 恰为 232,589 B、AP 一致。这是强线索，不证明同一二进制或训练 run。[InsightFace 条款](https://github.com/deepinsight/insightface#license) 将标注数据与其衍生模型限制在非商业研究；[WIDER Face 来源](http://shuoyang1213.me/WIDERFACE/)的原始数据权利与标注适用范围应分别确认。
-- **待权利人确认**：该 LFS 对象具体训练 checkpoint、数据/标注版本、许可与使用边界（课程隔离评估、部署、再分发分别询证）。Zoo [#326](https://github.com/opencv/opencv_zoo/issues/326) / [#320](https://github.com/opencv/opencv_zoo/issues/320) 在复核时 open、0 回复，不能把问题当授权。候选为原版 FP32 ONNX，禁止自行换量化或 2026may 动态版，适配器约束见 §5。
+- **保留记录的局限**：该 LFS 对象的具体 training run、数据/标注版本及 WIDER Face 与 SCRFD `labelv2` 适用边界未由权利人逐项书面确认。Zoo [#326](https://github.com/opencv/opencv_zoo/issues/326) / [#320](https://github.com/opencv/opencv_zoo/issues/320) 在原复核时 open、0 回复。基于目录直接许可，此缺口不作为限定课程实验的硬阻塞；用途扩大须重新完整审查。
+- **P2-B.2 执行门槛**：小 g 远端复核和 walker 书面放行后，按固定地址取得原版 FP32 ONNX，实测字节数与 SHA-256 对照 LFS 预期值、只读挂载并执行 §5 适配和失败关闭检查；不自行换量化或 2026may 动态版，不作转换。
 
-### 2.2 SFace · `BLOCKED`
+### 2.2 SFace · `RECOMMEND_DOWNLOAD`
 
-- **已核事实（gem 2026-12-07）**：`models/face_recognition_sface/face_recognition_sface_2021dec.onnx`。[引入提交](https://github.com/opencv/opencv_zoo/commit/ba91a3b91d00d76e86540d4013f944bd6b514e39) `ba91a3b91d00d76e86540d4013f944bd6b514e39`，2022-01-06，[PR #35](https://github.com/opencv/opencv_zoo/pull/35)（update sface: quantization ready）。贡献者 Yaoyao Zhong，ONNX 转换 Chengrui Wang；`sface.py`/`demo.py` 源码署 AIRS（2021）。[目录 LICENSE](https://github.com/opencv/opencv_zoo/blob/48b10fa505aeb51fbd127fc60a5c660040e823b7/models/face_recognition_sface/LICENSE) 为 Apache-2.0，[目录 README](https://github.com/opencv/opencv_zoo/blob/48b10fa505aeb51fbd127fc60a5c660040e823b7/models/face_recognition_sface/README.md) 明示覆盖该目录文件；此许可声明不填补上游数据或确切 checkpoint 的授权证据，保留适用 Apache 声明与 NOTICE 义务。
+- **直接权重许可依据（gem 2026-12-07）**：`models/face_recognition_sface/face_recognition_sface_2021dec.onnx`。[引入提交](https://github.com/opencv/opencv_zoo/commit/ba91a3b91d00d76e86540d4013f944bd6b514e39) `ba91a3b91d00d76e86540d4013f944bd6b514e39`，2022-01-06，[PR #35](https://github.com/opencv/opencv_zoo/pull/35)（update sface: quantization ready）。贡献者 Yaoyao Zhong，ONNX 转换 Chengrui Wang；`sface.py`/`demo.py` 源码署 AIRS（2021）。[目录 LICENSE](https://github.com/opencv/opencv_zoo/blob/48b10fa505aeb51fbd127fc60a5c660040e823b7/models/face_recognition_sface/LICENSE) 为 Apache-2.0，[目录 README](https://github.com/opencv/opencv_zoo/blob/48b10fa505aeb51fbd127fc60a5c660040e823b7/models/face_recognition_sface/README.md) 明示 “All files in this directory are licensed under Apache 2.0 License.”，与目录 LICENSE 一起作为该 FP32 权重的直接许可依据，[Zoo #318](https://github.com/opencv/opencv_zoo/issues/318) 的维护者亦重申 Apache-2.0；限范围使用须保留许可声明和适用 NOTICE，不公开再分发。
 - **预期值，不是下载实测**：Git blob SHA-1 `5817e559d509b2c1d5069f3c49a388bc45d4395f`（133 B LFS 文本指针）；上游内容长度 `38696353` B，LFS 预期 SHA-256 `0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79`。候选锁定地址（仅登记未请求）：`https://media.githubusercontent.com/media/opencv/opencv_zoo/48b10fa505aeb51fbd127fc60a5c660040e823b7/models/face_recognition_sface/face_recognition_sface_2021dec.onnx`。
 - **线索，不是定论**：[`zhongyy/SFace` 固定 `cb5ffb3c4863eecb3abf6a80529daffb05a0e820`](https://github.com/zhongyy/SFace/tree/cb5ffb3c4863eecb3abf6a80529daffb05a0e820) 的论文摘要/MXNet 列 CASIA-WebFace、VGGFace2（Google Image Search 来源）、MS-Celeb-1M / InsightFace MS1MV2；ResNet50/100 示例和 InsightFace 非商业研究限制不可直接贴给这个特定的 FP32 MobileNet。Zoo [#107](https://github.com/opencv/opencv_zoo/issues/107) 只确认 MobileNet 架构；[#313](https://github.com/opencv/opencv_zoo/issues/313)（open、11 评论）与 [#318](https://github.com/opencv/opencv_zoo/issues/318)（成员提到 Apache 2）没有确认精确训练与权利链。
-- **待权利人确认**：原作者、转换方和发布方确认 FP32 文件对应 training run、每项数据来源和权利、转换和发布/分发权限及课程隔离评估、后续部署边界；不能用 INT8 条目、论文实验或发行目录标签代替。原版 ONNX 输入与五点对齐微差见 §5，尚未获得原件或运行。
+- **保留记录的局限**：FP32 对应 training run、数据权利、上游转换和发布授权链未获逐项书面确认；不能用 INT8 条目、论文实验或发行目录标签替代溯源。基于目录直接许可，此缺口不作为限定课程实验的硬阻塞；商业使用、对外服务、公开再分发均须重新完整审查。
+- **P2-B.2 执行门槛**：小 g 远端复核与 walker 书面放行后，只取固定 FP32 原版 ONNX，实测字节数与 SHA-256 对照 LFS，不转换；验证只读挂载、输入输出和失败关闭。保留 §5 的五点对齐微差，必须在真实样本另行获准后按本仓预处理校准阈值。
 
-### 2.3 MiniFASNet V1SE / V2 · 各自 `BLOCKED`
+### 2.3 MiniFASNet V1SE / V2 · 各自 `RECOMMEND_DOWNLOAD`
 
-- **已核共同事实（gem 2026-12-07）**：[固定快照](https://github.com/minivision-ai/Silent-Face-Anti-Spoofing/tree/b6d5f04ad78778917853b25c778acef6d5626d15) `b6d5f04ad78778917853b25c778acef6d5626d15`（2020-08-05）；同一[入库提交](https://github.com/minivision-ai/Silent-Face-Anti-Spoofing/commit/f679b7c96ad407d1114182847d3e0c20619a76d0) `f679b7c96ad407d1114182847d3e0c20619a76d0`（2020-07-14T08:56:46Z，2020-07-14 update model）。[根 LICENSE](https://github.com/minivision-ai/Silent-Face-Anti-Spoofing/blob/b6d5f04ad78778917853b25c778acef6d5626d15/LICENSE) 标准 Apache-2.0、Copyright 2020 Minivision，`ed12d8927c3a66eb7e9c9fcaa1cad2151a4ab83b` 早于模型入库；无 NOTICE、独立权重许可证、tag/Release、`.gitattributes`。权重为普通 Git blob，不走 LFS；[固定 README_EN](https://github.com/minivision-ai/Silent-Face-Anti-Spoofing/blob/b6d5f04ad78778917853b25c778acef6d5626d15/README_EN.md) 有开源模型声明，范围仍须绑定具体权重。若获批衍生/再分发，须明确转换权、Apache 许可及归属、修改说明、适用 NOTICE 或其他第三方义务。
+- **已核共同事实（gem 2026-12-07）**：[固定快照](https://github.com/minivision-ai/Silent-Face-Anti-Spoofing/tree/b6d5f04ad78778917853b25c778acef6d5626d15) `b6d5f04ad78778917853b25c778acef6d5626d15`（2020-08-05）；同一[入库提交](https://github.com/minivision-ai/Silent-Face-Anti-Spoofing/commit/f679b7c96ad407d1114182847d3e0c20619a76d0) `f679b7c96ad407d1114182847d3e0c20619a76d0`（2020-07-14T08:56:46Z，2020-07-14 update model）。[根 LICENSE](https://github.com/minivision-ai/Silent-Face-Anti-Spoofing/blob/b6d5f04ad78778917853b25c778acef6d5626d15/LICENSE) 标准 Apache-2.0、Copyright 2020 Minivision，`ed12d8927c3a66eb7e9c9fcaa1cad2151a4ab83b` 早于模型入库；无除外或限制性权重条款、独立权重许可证、NOTICE、tag/Release 或 `.gitattributes`。权重为普通 Git blob，不走 LFS。[中文 README](https://github.com/minivision-ai/Silent-Face-Anti-Spoofing/blob/b6d5f04ad78778917853b25c778acef6d5626d15/README.md) 和 [README_EN](https://github.com/minivision-ai/Silent-Face-Anti-Spoofing/blob/b6d5f04ad78778917853b25c778acef6d5626d15/README_EN.md) 声明开源静默活体模型，性能表将 APK 模型标为 `Open Source`，与高精度私有模型有别；测试直接指向 `./resources/anti_spoof_models` 的融合模型。两份权重由官方仓库随该许可直接发布。
+- **指定权重的使用及私有转换依据**：以上发布记录与 Apache-2.0 §1 对 Object form/衍生作品的定义、§2 对复制及制作衍生作品的许可共同支持限定课程私有隔离使用和安全 ONNX 转换。不公开再分发 `.pth` 或 `.onnx`；保留 Apache-2.0 许可、版权归属、内部转换修改说明及适用的第三方义务。此结论不覆盖明确未开放的私有模型。
 - **V1SE**：`resources/anti_spoof_models/4_0_0_80x80_MiniFASNetV1SE.pth`（4.0× / 80×80）→ `minifasnet_v1se.onnx`；Git 树预期 `1856130` B；Git blob SHA-1 `55a25b316ef33ced3925687007a31a5e306990db`；原始与转换后文件 SHA-256 均 `PENDING_VERIFICATION`。候选锁定地址（仅登记未请求）：`https://raw.githubusercontent.com/minivision-ai/Silent-Face-Anti-Spoofing/b6d5f04ad78778917853b25c778acef6d5626d15/resources/anti_spoof_models/4_0_0_80x80_MiniFASNetV1SE.pth`。文件名的 `4_0_0` 是上游字面值，不能用裁剪倍率写法代替。
 - **V2**：`resources/anti_spoof_models/2.7_80x80_MiniFASNetV2.pth`（2.7× / 80×80）→ `minifasnet_v2.onnx`；Git 树预期 `1849453` B；Git blob SHA-1 `47c4af2023fb072c0f5b0e0ade4824053a0558e1`；原始与转换后文件 SHA-256 均 `PENDING_VERIFICATION`。候选锁定地址（仅登记未请求）：`https://raw.githubusercontent.com/minivision-ai/Silent-Face-Anti-Spoofing/b6d5f04ad78778917853b25c778acef6d5626d15/resources/anti_spoof_models/2.7_80x80_MiniFASNetV2.pth`。
 - **线索与限度**：维护者 `zhuyingSeu` 在 [#25](https://github.com/minivision-ai/Silent-Face-Anti-Spoofing/issues/25) 称自建数据约每类 500 万张、未用开源集，CelebA 只是类别例子；[#29](https://github.com/minivision-ai/Silent-Face-Anti-Spoofing/issues/29) 表示因法律隐私因素不公开数据。不能外推为两份具体 checkpoint 的训练 run 和采集/用途权利证明。[#146](https://github.com/minivision-ai/Silent-Face-Anti-Spoofing/issues/146)、[#147](https://github.com/minivision-ai/Silent-Face-Anti-Spoofing/issues/147) 复核时 open、均 0 回复；[#125](https://github.com/minivision-ai/Silent-Face-Anti-Spoofing/issues/125) 无权利方答复。提问者自报的散列不是权利方证明，不登记为文件 SHA-256。
-- **待权利人确认**：Minivision（小视科技）针对 V1SE 与 V2 分别确认训练 run、采集/数据许可或可核的合法来源说明、准确文件身份与授权、能否转换 ONNX、何地及何目的部署，是否允许再分发和适用归属条款。不得以未来任一角色的授权覆盖另一角色。
+- **保留记录的局限**：分别记录 V1SE/V2 对应训练 run、数据来源和采集/使用权利链仍未获书面确认。现有证据无明确许可冲突或禁止本次限定用途的条款；这些缺口不再作为非商业课程私有隔离实验的硬阻塞，也不构成商业、对外服务或公开再分发的批准。范围改变须重新完整审查。
+- **P2-B.2 执行门槛**：小 g 远端复核 §4 方案与预注册等价性、walker 书面批准后才可下载；两份 `.pth` 分别实测 SHA-256/长度、在独立非 root 无网 CPU 转换容器依次执行 §4，分别验收 ONNX、等价性及最终批准散列。不混用 V1SE/V2 的原件散列、转换或验收证据。
 
-## 3. 条件备选 anti-spoof-mn3 · 已触发评估，仍 `BLOCKED`
+## 3. 条件备选 anti-spoof-mn3 · 已评估、无需启用，仍 `BLOCKED`
 
-- **触发条件与证据（gem 2026-12-07）**：两路 MiniFASNet 均被阻塞，故只做独立备选审查。[OMZ README](https://github.com/openvinotoolkit/open_model_zoo/blob/32fec02fc17604536d0b3081b0d36db8d7981725/models/public/anti-spoof-mn3/README.md) 与 [model.yml](https://github.com/openvinotoolkit/open_model_zoo/blob/32fec02fc17604536d0b3081b0d36db8d7981725/models/public/anti-spoof-mn3/model.yml) 锁定 `32fec02fc17604536d0b3081b0d36db8d7981725`，原仓库锁定 `82a2c26bacff5462c6f9320c34ae0363ccbed497`。[原仓库 LICENSE](https://github.com/kprokofi/light-weight-face-anti-spoofing/blob/82a2c26bacff5462c6f9320c34ae0363ccbed497/LICENSE) 与 OMZ README 指 MIT，但同 pin `model.yml` 的 `license` 指向 `kirillProkofiev/training_extensions` Apache-2.0，属于待权利方解释的许可元数据冲突。训练数据指向 [CelebA-Spoof Dataset Agreement](https://github.com/ZhangYuanhan-AI/CelebA-Spoof#dataset-agreement)，限非商业研究，组织同一地点内部复制例外，衍生数据和跨境边界待核。不能把软件条款当作数据或权重授权。
+- **原审查背景与证据（gem 2026-12-07）**：首稿按当时口径对备选作独立审查；本轮首选已全部为 `RECOMMEND_DOWNLOAD`，不触发替换。[OMZ README](https://github.com/openvinotoolkit/open_model_zoo/blob/32fec02fc17604536d0b3081b0d36db8d7981725/models/public/anti-spoof-mn3/README.md) 与 [model.yml](https://github.com/openvinotoolkit/open_model_zoo/blob/32fec02fc17604536d0b3081b0d36db8d7981725/models/public/anti-spoof-mn3/model.yml) 锁定 `32fec02fc17604536d0b3081b0d36db8d7981725`，原仓库锁定 `82a2c26bacff5462c6f9320c34ae0363ccbed497`。[原仓库 LICENSE](https://github.com/kprokofi/light-weight-face-anti-spoofing/blob/82a2c26bacff5462c6f9320c34ae0363ccbed497/LICENSE) 与 OMZ README 指 MIT，但同 pin `model.yml` 的 `license` 指向 `kirillProkofiev/training_extensions` Apache-2.0，属于待权利方解释的许可元数据冲突。训练数据指向 [CelebA-Spoof Dataset Agreement](https://github.com/ZhangYuanhan-AI/CelebA-Spoof#dataset-agreement)，限非商业研究，组织同一地点内部复制例外，衍生数据和跨境边界待核。不能把软件条款当作数据或权重授权。
 - **文件期待值**：`anti-spoof-mn3.onnx`；OMZ `12270179` B；官方 **SHA-384** `6de4534964b723397b3e8c995cadcf43bc007cc2f9930b95ae25f76adccece5d1d4d058d0b15117b9e4a9f758424f92a`。文件 SHA-256 `PENDING_VERIFICATION`，没有下载或转换。
 - **替换成本**：原 ONNX 为 RGB float 输入 `[1,3,128,128]`，`(x-mean)/scale`；`mean=[151.2405,119.5950,107.8395]`，`scale=[63.0105,56.4570,55.0035]`，输出 `[1,2]` 概率（`0=真人/1=攻击`）。OMZ IR 版本为 BGR 且内嵌均值/缩放；二者预处理不得混用。当前 MiniFASNet 则为 BGR `[1,3,80,80]`、原始 3 类 logits、类 `1=真人`、双模型融合，既不能替换 tensor，也不能继承阈值。若将来另批替代，要重做角色/清单和启动守卫、裁剪与预处理、输出类别/融合策略、模型 bundle/策略版本、性能和失败关闭、接口/兼容性回归与独立 PoC 门限校准，评估既有模板/版本迁移影响。单个备选不等价于双模型安全链。
-- **当前决定**：仍 `BLOCKED`；不下载、不入运行时清单、不替换角色、不单模型降级；权利冲突及数据用途未获解释，路线变更须另经 walker 与 gem 明确审核。
+- **当前决定**：明确的 MIT 与 Apache-2.0 许可元数据冲突、CelebA-Spoof 限制和输入/输出语义与冻结双路 MiniFASNet 不兼容，故维持 `BLOCKED`。四个首选模型已获限定用途推荐，备选无需启用，不下载、不入清单、不替换、不降级。后续若考虑启用，须先解决冲突与适用范围并另经 walker 与 gem 审核。
 
 ## 4. MiniFASNet 转换与数值等价性验收设计（尚未执行）
 
 以下仅为 B.2 获批后的候选规程；不提供真实运行脚本，不执行上游测试脚本，不用真实帧。每个角色独立留档、串行处理。
 
-1. **准入与原件取证。** 权利方书面准入及 walker 放行后，在获准隔离位置取固定 URL；在解析前核来源、精确文件名、预期字节、上游 blob 身份与本项目实测 SHA-256，生成不含样本的证据号。任一不符隔离失败，不从镜像、其它标签或另一 checkpoint 补齐。源 ONNX 直接采用方案仅适用于经批准的 YuNet/SFace，不转换。
+1. **准入与原件取证。** 经小 g 远端复核准入文档与等价性方案并获 walker 书面放行 P2-B.2 后，在获准隔离位置取固定 URL；在解析前核来源、精确文件名、预期字节、上游 blob 身份与本项目实测 SHA-256，生成不含样本的证据号。任一不符隔离失败，不从镜像、其它标签或另一 checkpoint 补齐。源 ONNX 直接采用方案仅适用于经批准的 YuNet/SFace，不转换。
 2. **按文件名与锁定源码选网。** 按上游 [utility.py](https://github.com/minivision-ai/Silent-Face-Anti-Spoofing/blob/b6d5f04ad78778917853b25c778acef6d5626d15/src/utility.py) `parse_model_name`，下划线分段：V1SE `info[0]="4"` → `scale=4.0`、`80x80`、`MiniFASNetV1SE` → [模型定义](https://github.com/minivision-ai/Silent-Face-Anti-Spoofing/blob/b6d5f04ad78778917853b25c778acef6d5626d15/src/model_lib/MiniFASNet.py) `MiniFASNetSE(keep_dict['1.8M'], embedding_size=128, conv6_kernel=(5,5), drop_p=0.75, num_classes=3, img_channel=3)`。V2 的 `2.7` → `MiniFASNet(keep_dict['1.8M_'], 128, (5,5), 0.2, 3, 3)`。两者 `get_kernel(80,80)=(5,5)` 覆盖默认 7×7；严禁误选 `num_classes=4` 的 `MiniFASNetV2SE`。以审过的源码构建，不执行仓库 demo。
 3. **锁定转换环境。** CPython 3.11、离线 CPU wheelhouse，候选 `torch==2.15.0+cpu`（[官方 v2.15.0](https://github.com/pytorch/pytorch/releases/tag/v2.15.0) 与 [CPU wheel 索引](https://download.pytorch.org/whl/cpu/torch/)）、`onnx==1.23.2`（[Apache-2.0](https://github.com/onnx/onnx/blob/main/LICENSE)）、`onnxruntime==1.32.0`（[MIT](https://github.com/microsoft/onnxruntime/blob/main/LICENSE)）、`numpy==2.2.6`；冻结转换脚本及传递依赖、wheel SHA-256、平台/tag、镜像摘要，离线 `--only-binary=:all: --require-hashes` 安装。生产保持 CPU-only 且不引入 PyTorch/GPU，转换容器及依赖与运行容器分开。
 4. **加载前防御。** 仅用非 root、无网络、资源和权限受限的短命容器；源只读、输出单独受控挂载，不挂宿主凭据、个人目录或 Docker socket。先检查 ZIP 结构、条目名、大小与膨胀倍率，拒路径穿越、未知或越界条目；`pickletools` 仅做 opcode 与全局符号白名单静态检查，不执行反序列化来“探测”未知格式。核验 [GHSA-63cw-57p8-fm3p](https://github.com/pytorch/pytorch/security/advisories/GHSA-63cw-57p8-fm3p)（`<2.10.0` RCE）和 [GHSA-v32g-mr63-3j83](https://github.com/pytorch/pytorch/security/advisories/GHSA-v32g-mr63-3j83)（2.14 `weights_only=True` 任意文件读取），启动前复核届时公告与 wheel 真实性；安全选项不能替代隔离。
@@ -97,21 +101,26 @@ MiniFASNet 静态差异单列，**本轮不改代码**：
 2. 上游 [test.py](https://github.com/minivision-ai/Silent-Face-Anti-Spoofing/blob/b6d5f04ad78778917853b25c778acef6d5626d15/test.py) 对两路 Softmax 求和（展示除以 2），无 0.65 门槛。当前本仓等权平均，`0.65` 对应同概率下求和 `1.30`，真人类 1 须唯一最高且每个合格帧均通过。保持质量、动作、被动、连续性独立门禁。
 3. 上游 Torch float32 Softmax，本仓 float64 稳定 Softmax，切换概率边界不能凭源码保证完全无差；以预注册测试判定，真实 PAD 和跨帧鲁棒性单独取证。
 
-## 6. P2-B.2 决定与解锁次序
+## 6. P2-B.2 双轨分治与分步推进
 
-**当前不建议开机或启动 P2-B.2 真实模型下载/转换。** 四正式模型无一获下载建议，备选也不可用；Azure 保持停机解除分配。内地 → 香港 Azure 真实样本路径也保持 `BLOCKED`，见[样本治理](p2-b-sample-governance-plan.md)。
+模型资产许可与真人样本、跨境合规分别管理，不相互阻塞。本轮仍未启动或连接 Azure；据 P2-A 留档及交接，香港 `yixun-face-auth` 保持 `Stopped (deallocated)`，本轮未向 Azure 复查状态。
 
-1. 先逐权重发起书面权利链核验（模型、精确 checkpoint、数据和部署/转换/分发权限），或由 walker 对合规替代路线书面决策。未达成条件不以单模型、不明镜像或自行替换开工。
-2. 真实数据须另经处理责任主体、校方、志愿者与必要的跨境程序准入。允许合成实验不等于允许启动 VM、真实资产或真人 PoC；优先评估内地隔离路线。
-3. 由 walker 授权基础设施和操作范围，由小 g 在见结果前审定数值、资源和失败策略；保持生产关闭，后续仅在获准隔离环境执行，记录获准原件/产物哈希、只读挂载与目标故障/资源证据。
-4. 经独立复核合格后才讨论 CP/G 门禁，不用 E0、合成、历史 P1 或 P2-A 替代真实权重、真人评测和目标运行。
+**轨道一：模型与合成验证。** 小 g 远端复核本稿及 §4 预注册等价性容差，且 walker 书面授权后，才可按需启动香港 Azure、进入 P2-B.2。此次建议仅面向下列隔离验证，不接入真实人口数据库，不对外提供正式业务服务：
+
+1. 按候选固定 URL 下载四份首选原件，逐件实测 SHA-256 及字节数。YuNet/SFace 对照 LFS 指针期望值；MiniFASNet 对照树元数据并实测原件 SHA-256，Git blob 不能代替。
+2. 在独立非 root 无网 CPU 容器内，用锁定的离线 wheel 和 §4 加载规程串行转换 V1SE、V2，分别验证 ONNX 与数值/决策等价性，按资源 watchdog 停止线执行并锁定每角色一份成品 SHA-256。
+3. 四资产通过核验后按获批散列只读挂载容器，实测失败关闭、异常文件与符号链接拒绝；以纯合成数据验证推理、Java 联调及 CPU、内存、延迟性能。全程不得向云端输入、存储或从云端回传真人图像、真人向量、真人模板、任何个人信息或重要数据。
+4. 任一授权、安全、散列、等价性或资源门槛不满足即停止，不启用备选或单模型降级。开发机不得下载或运行权重；运行时模板仍保持 `PENDING_VERIFICATION`，当前未生成运行用清单。
+
+**轨道二：真人样本与跨境合规。** 五个公开候选数据集、志愿者真实样本准入和内地 → 香港 Azure 真人处理均独立 `BLOCKED`，不成为轨道一合成验证的开工条件。后续由责任处理者及校方单独审核伦理、告知和单独同意、PIA、内地隔离路线；拟出境须另依法履行完整手续。获准模型也不放行真人 PoC，香港合成结果不替代 PoC-01/02 的真人识别精度和活体指标。[样本治理方案](p2-b-sample-governance-plan.md)另列门槛。
 
 ## 7. 独立复核与证据等级
 
 | 项目 | 当前结论 |
 | --- | --- |
 | 四路 A/B/C/D 的独立交叉复核 | 指挥 Agent gem 于 **2026-12-07** 对关键上游一手来源、正式资产建议、备选触发、转换预注册及样本治理结论做了交叉复核；本稿按其交接合并，并区分样本页 2026-12-06 实际查阅和法规 2026-12-07 独立复核。 |
-| 三份文档成稿签收 | 指挥 Agent gem 已于 **2026-12-07** 完成全部 3 份白名单成稿的逐行独立复审、相对链接/散列逐字核验与文件白名单检查，确认 E0 审查交付验收通过（待提交至 `personal/walker/face-auth/p2-b-model-admission` 交小 g 远端复核）；本签收仅限 E0 审查文档，不构成真实下载、转换、采集或 CP/G 门禁放行。 |
+| 三份文档首稿签收 | 指挥 Agent gem 已于 **2026-12-07** 完成全部 3 份白名单成稿的逐行独立复审、相对链接/散列逐字核验与文件白名单检查，确认首稿 E0 审查交付验收通过。首稿已提交为本轮基线 `78d708efe32d994bd51e648f4eb453b1a6a9d05c`；原签收仅限 E0，不构成小 g 对本次修订的远端复核，也不放行下载、转换、采集或 CP/G 门禁。 |
+| 2026-12-07 口径调整增量修订 | 按 walker 确认的非商业课程隔离范围调整 4 个正式角色的 E0 内部建议，并重申备选与真人样本/跨境独立阻塞。指挥 Agent gem 已于 **2026-12-07** 完成全部 3 份白名单文档修订稿的逐行独立复审、相对链接/散列逐字核验与文件白名单校验，确认 E0 口径修订交付验收通过（待提交并推送至 `personal/walker/face-auth/p2-b-model-admission` 交小 g 远端复核；进入 P2-B.2 仍须经小 g 复核及 walker 明确书面放行）。本轮未开机、未下载/加载或转换模型，未改代码及模板。 |
 | E0 | 本轮仅有出处、固定标识、许可缺口、接口/源码核对和拟定规程。 |
 | E1 / E2 / E3 / E4 | 本轮未执行或新增这些等级的验证；未取得真实模型文件、转换结果、目标容器运行、真人 PoC、目标代理或独立验收证据。 |
-| 正式检查点和阶段 | CP-04、CP-10、CP-11、CP-12、CP-13 未因本轮放行，G0–G5 无新通过。模型获批、合法样本与目标环境实测仍须各自举证。 |
+| 正式检查点和阶段 | 仍为 `10/28 PASS`；`CP-04/10–13/23/32–34` 和 `G0`–`G3` 仍为 `BLOCKED`；`G4`–`G5` 仍为 `NOT_STARTED`。没有检查点因本次 E0 修订而放行。 |
