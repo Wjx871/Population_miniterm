@@ -30,10 +30,11 @@ Start-Process -FilePath "$mysql\mysqld.exe" -ArgumentList ($mysqlArgs | ForEach-
 | 用途 | 必填环境变量 |
 |---|---|
 | 两个基线 IT | `ISSUE64_MYSQL84_DB_URL`、`ISSUE64_MYSQL84_DB_USERNAME`、`ISSUE64_MYSQL84_DB_PASSWORD` |
-| P1 MySQL IT | `FACE_P1_MYSQL84_DB_URL`、`FACE_P1_MYSQL84_DB_USERNAME`、`FACE_P1_MYSQL84_DB_PASSWORD` |
+| P1 MySQL IT | `FACE_P1_MYSQL84_DB_URL`、`FACE_P1_MYSQL84_DB_USERNAME`、`FACE_P1_MYSQL84_DB_PASSWORD`、`FACE_P1_MYSQL84_EXPECTED_SCHEMA`、`FACE_P1_MYSQL84_EXPECTED_SERVER_UUID` |
 | 真实撤销权限故障 | `FACE_P1_MYSQL84_FAULT_DB_USERNAME`、`FACE_P1_MYSQL84_FAULT_DB_PASSWORD`，同一个应用 schema |
+| P1 数据目录绑定（可选，收尾实测提供） | `FACE_P1_MYSQL84_EXPECTED_DATADIR` |
 
-JDBC 示例：`jdbc:mysql://127.0.0.1:13308/face_p1_app?createDatabaseIfNotExist=false&connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true`。P1 启动守卫在 Spring 和子 JVM 读写前，检查 URL、隔离库前缀、账号、非保留端口、选项白名单，以及 MySQL 8.4、监听地址、RR、读写模式、`DATABASE()` 和 `CURRENT_USER()`。默认 Surefire 不收录 `*IT`，显式选中 P1 类但缺少授权参数或配置会失败。
+JDBC 示例：`jdbc:mysql://127.0.0.1:13308/face_p1_app?createDatabaseIfNotExist=false&connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true`。P1 启动守卫在 Spring 和子 JVM 启动前校验连接参数和实例身份，完整规则见下文 P1 收尾。默认 Surefire 不收录 `*IT`，显式选中 P1 类但缺少授权参数或配置会失败。早期库外脚本在复测当前版本时也须提供新增的必填环境变量。
 
 ## CP-03 / CP-20：迁移与约束
 
@@ -105,3 +106,68 @@ P2 的真实模型、PoC-01/02，以及 R07 的 HTTPS 代理和前端联调继�
 ## 收尾核查
 
 `mysqladmin.exe --no-defaults --no-login-paths --protocol=TCP --host=127.0.0.1 --port=13308 --user=root --connect-timeout=4 shutdown` 退出 0，验收 mysqld PID `14596` 正常退出。`Get-Process` 和 `Get-NetTCPConnection -State Listen` 实查本轮 MySQL、双 JVM、H2 TCP 与推理监听：匹配的进程及监听均为 0。前后端口快照完全一致：`3306/33060 → 6688`、`3301 → 35124`、`3304 → 3880`；`MySQL84` 服务仍 Running，服务 PID `6104` 未变。`D:\tmp\yixun-p1-mysql84\data\` 和本轮日志保留。库外脚本仅比对本轮随机数据库凭证的字节串，检查 9 个运行日志，匹配 0；凭证没有输出。停库快照见 `run/shutdown-evidence.json`。
+
+## P1 收尾：方法权限与实例绑定
+
+收尾基线为 `personal/walker/face-auth/p1-mysql` / `c7413cee686e7589417eef0609893ab65e945891`。上文原 P1 首跑结果保留为历史证据。收尾无需改迁移、路由过滤链、功能开关或既有数据库。
+
+上文唯一离线失败来自 `Phase06ExportAuditIntegrationTest#allControllerMethodsHavePermissionOrPublicDeclaration`：旧断言要求控制器映射有显式权限声明，除了既有的 `AuthController.login`，而人脸接口当时只依赖过滤链。`FaceAuthController` 和七个映射方法均改为 `public`，五个 `/api/me/face/…` 方法分别声明 `isAuthenticated()`，仅 `loginChallenge`、`login` 两个精确公开 POST 声明 `permitAll()`。审计保留原权限断言及 `AuthController.login` 唯一例外，禁止控制器类级 `permitAll`，方法级只允许 `HealthController.health` 和两个人脸公开方法三个精确方法签名，同时核对 Spring MVC 实际注册的七条路由、HTTP 方法和方法级注解。
+
+新增普通 H2 测试和隔离 `face-mock` 回归，检查匿名、畸形 JWT 和已注销 JWT 的本人路由；直接调用受 Spring Security 保护的控制器代理；公开 POST、非 POST 和其他路径的认证边界；以及两个合成账号的本人资源隔离。跨账号校验核对对方挑战未被消费、对方模板定义与加密字段不变；本人合法撤销仍可完成。
+
+P1 应用测试 URL 仅接受 `127.0.0.1`、1024～65535 排除 `3306/33060/3301/3304`、`face_p1_app(?:_[a-z0-9_]{1,36})?` 和三项固定 JDBC 选项（`createDatabaseIfNotExist=false`、`connectionTimeZone=UTC`、`forceConnectionTimeZoneToSession=true`，每项一次）。数据库账号必须匹配 `face_p1_[a-z0-9_]{1,24}`。测试启动时用 `FACE_P1_MYSQL84_EXPECTED_SCHEMA`、URL、`DATABASE()` 三方绑定，同步验证 `CURRENT_USER()`、MySQL 8.4、端口、回环地址、RR、UTC 会话和读写模式。`FACE_P1_MYSQL84_EXPECTED_SERVER_UUID` 须与 `@@server_uuid` 一致；提供 `FACE_P1_MYSQL84_EXPECTED_DATADIR` 时比对规范化的数据路径，即使未提供也拒绝系统默认目录。两个子 JVM 从私有 stdin 读取相同的预期值，并在启动 Spring 前复验。
+
+`information_schema.SCHEMATA` 探针拒绝当前主体能看见的 `population_miniterm`；低权限查询不能证明不存在不可见 schema。真实补跑的库准备另以隔离实例 root 检查全局无该库，无需为了探针给应用或故障测试主体增加全局权限。
+
+### E1：离线回归
+
+在清除 MySQL IT 环境变量、13308 未运行时执行：
+
+```powershell
+./mvnw.cmd -o '-Djdk.httpclient.disableRetryConnect=true' '-Dpopulation.datasource.replica.enabled=false' '-Dpopulation.redis.enabled=false' test
+```
+
+收尾首跑退出 0，1,440 通过 / 0 失败 / 0 错误 / 6 跳过，共 1,446 项。包括原导出审计类 34 项、人脸权限测试 7 项、隔离 Mock HTTP 测试 2 项、MySQL 守卫纯离线单测 87 项。首跑编译后补齐了外账号 `username` 注入拒绝断言，以及保留端口、非应用库、系统账号和默认数据目录前缀负例，因此用同一命令对最终源码再跑一次。
+
+最终复跑退出 **0**，**1,446 通过 / 0 失败 / 0 错误 / 6 跳过**，134 类、共 1,452 项；导出审计 34 项、人脸权限 7 项、隔离 Mock HTTP 2 项、守卫纯离线 93 项均全过。两次均依据本次生成的 Surefire XML 统计；未执行 `*IT`、未启动 Connector/J 连接池，运行前后 13308 未监听。六个跳过的类、方法和条件与原 P1 完全一致。仓库外证据：`D:\tmp\yixun-p1-closeout-evidence\offline-full.log`、`offline-full-repeat.log` 及同名 `.json` 报告摘要。
+
+最终源码的人脸权限用例实测：五个本人路由在每种无效凭证下均 401；控制器是 Spring AOP 代理，清空认证上下文后直接调用五个方法均抛出认证/授权异常。两个公开 POST 的关闭态为 503、非法输入为 400，开启态挑战为 200；公开路径上的 GET、PUT、DELETE 及测试中的非白名单路径均 401。`face-mock` 的五个本人接口和六种公开非 POST 请求也均 401。以合成 A 请求 B 的状态仍只看到 A 的 `NOT_ENROLLED`；冒用 B 的 `userId` 或 `username` 复验为 400，套用 B 的登记或更新挑战为 409 且挑战仍 `ISSUED`，夹带 B 的 ID 撤销为 400。A 合法登记并撤销后，B 的 ACTIVE 行及加密字段仍与操作前一致。
+
+六个既有跳过用例及条件：
+
+| 类 | 方法 | 未开启的条件和用途 |
+|---|---|---|
+| `Issue34FirstIssueRedTest` | `anotherApplicantAlsoCreatesDuplicate` | 未设 `issue34.red=true`；原始基线 RED 验证 |
+| `Issue34FirstIssueRedTest` | `simultaneousHttpRequestsBothCreateDrafts` | 未设 `issue34.red=true`；原始基线 RED 验证 |
+| `Issue34FirstIssueRedTest` | `duplicateCreatesTwoRealHttpDrafts(String)` | 未设 `issue34.red=true`；原始基线 RED 验证 |
+| `Issue37ExpiryBatchIntegrationTest` | `tenThousandCandidatesPerKindHaveBoundedResults` | 未设 `issue37.large=true`；万条数据的额外批处理验证 |
+| `Issue64DurabilityRedGateTest` | `revokedJwtMustRemainRejectedAfterRedisEmptyRecovery` | 未设 `issue64.red=true`；原始撤销 RED 门禁 |
+| `Issue64TargetPrerequisiteCheckTest` | `targetPrerequisiteCheckOnly_doesNotProveTargetGreen` | 未设 `issue64.target.prereq=true`；指定目标环境前置诊断 |
+
+### E2/E3：独立 MySQL 8.4 补验
+
+原 `D:\tmp\yixun-p1-mysql84\data\` 未用来启动或初始化。收尾新实例读取指纹：MySQL `8.4.8`，PID `12916`，仅监听 `127.0.0.1:13308`，数据目录 `D:\tmp\yixun-p1-closeout-mysql84\data\`，UUID `d392eea9-f1f1-11f1-b798-080058000005`，`REPEATABLE-READ`、`+00:00`、`read_only=0`、`super_read_only=0`。使用上文相同的程序绝对路径和隔离参数，`$p1` 改为收尾目录；复现时在全新目录生成新 UUID，不能沿用此旧值。
+
+库外包装入口 `python -B 'D:\tmp\yixun-p1-closeout-evidence\closeout.py' mysql`。每次 CLI 使用 `mysql.exe --no-defaults --no-login-paths --protocol=TCP --host=127.0.0.1 --port=13308 --database=face_p1_app --user=face_p1_migrate`，SQL 走 stdin、凭证由子进程环境提供。先应用历史内存投影，再原字节执行 V4_020～022；V4_022 同连接设置 `@r00_expected_schema=DATABASE()`。仅在该库设置测试撤销水位 `READY/1000`，应用账号为 schema 内 DML，故障账号仅有表级 DML 且不能读取 `jwt_revocation_checkpoint`。此轮未编辑任何迁移文件。
+
+```powershell
+$p1Common = @('-o', '-Djdk.httpclient.disableRetryConnect=true',
+  '-Dpopulation.datasource.replica.enabled=false', '-Dpopulation.redis.enabled=false',
+  '-Dface.p1.mysql84.required=true')
+# 在两个独立进程分别只改 EXPECTED_SERVER_UUID 或 EXPECTED_DATADIR，其余连接配置保持正确：
+./mvnw.cmd @p1Common '-Dtest=FaceP1DualJvmMySql84IT' test
+# 恢复实例真实指纹后：
+./mvnw.cmd @p1Common '-Dtest=FaceP1WorkflowMySql84IT,FaceP1RaceMySql84IT,FaceP1DualJvmMySql84IT,FaceP1FailureMySql84IT' test
+```
+
+错误 UUID 与错误目录两次均退出 1，各为 0 通过 / 0 断言失败 / 1 预期守卫错误 / 0 跳过。拒绝点均在父 JVM 的 `FaceP1MySql84TestDb.require()`，早于 Spring、Hikari 或子 JVM 启动，分别报告实例身份和数据目录不符。库外日志为 `wrong-server-uuid.log`、`wrong-datadir.log`；这些预期拒绝不计入正常 IT 的统计。
+
+正常 IT 退出 **0**，共 **41 通过 / 0 失败 / 0 错误 / 0 跳过**：`FaceP1WorkflowMySql84IT` 8、`FaceP1RaceMySql84IT` 20、`FaceP1DualJvmMySql84IT` 1、`FaceP1FailureMySql84IT` 12。两个 JVM 均实测通过相同守卫：A PID `18724` / HTTP `2916`，B PID `41092` / HTTP `2917`，合成回环推理端口 `2868`，MySQL TCP `13308`。跨实例同挑战得到 `200/409`；B 撤销先提交后，A 登录返回 401 且无 JWT；跨节点登出后旧会话被拒；共享限频返回 `429 / Retry-After: 60`。单库竞态与权限故障用例也都通过。E3 在同一台机器的两个独立 OS JVM 上完成，合成推理不能证明真实模型或代理联调。
+
+### 收尾与证据边界
+
+`mysqladmin.exe --no-defaults --no-login-paths --protocol=TCP --host=127.0.0.1 --port=13308 --user=root --connect-timeout=4 shutdown` 退出 **0**，独立实例 PID `12916` 也退出 **0**。实查无测试 MySQL、子 JVM 或回环推理监听残留。受保护快照前后一致：`MySQL84` Running、服务 PID `6104`；`3306/33060 → 6688`、`3301 → 35124`、`3304 → 3880`。进程/端口核验依据进程类型及实际监听；系统随后将 B 原 PID 重新分配给 Edge，已不是测试 JVM。原 P1 目录仍在，保留目录中 `auto.cnf`、`mysql.ibd` 和 `ibdata1` 的大小及修改时间一致。
+
+只将新建的 `D:\tmp\yixun-p1-closeout-mysql84\` 移入系统回收站，Windows 回收操作退出 0，源路径消失；核对对应 `$I` / `$R` 元数据与载荷，保留的 221 个文件路径及大小相符，`data/auto.cnf` 的 SHA-256 相符。库外 `D:\tmp\yixun-p1-closeout-evidence\` 保留 `mysql-supervisor.log`、`mysql-it-final.log`、两组守卫负例、Surefire 摘要及 `recycle-evidence.json`。七份运行日志的随机数据库凭证匹配为 0。
+
+E0：权限声明及文件范围静态核验；E1：离线全仓回归；E2：隔离 MySQL 8.4.8 应用、竞态、故障与守卫补验；E3：同一真实 MySQL 上的双独立 JVM。真实模型、PoC-01/02、HTTPS 代理与前端联调仍 `BLOCKED`，不据此放行整个门禁。

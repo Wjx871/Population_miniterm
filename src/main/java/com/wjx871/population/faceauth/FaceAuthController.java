@@ -9,6 +9,7 @@ import jakarta.servlet.http.HttpServletRequest;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.http.MediaType;
+import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -17,7 +18,7 @@ import org.springframework.web.bind.annotation.RestController;
 
 @RestController
 @RequiredArgsConstructor
-class FaceAuthController {
+public class FaceAuthController {
     private final FaceStatusService statuses;
     private final FaceReauthService reauth;
     private final FaceLifecycleService lifecycle;
@@ -28,13 +29,15 @@ class FaceAuthController {
     private final ObjectProvider<FaceMockShell> mockShell;
 
     @GetMapping("/api/me/face/status")
-    ApiResponse<FaceStatus> status(@AuthenticationPrincipal AuthenticatedUser user) {
+    @PreAuthorize("isAuthenticated()")
+    public ApiResponse<FaceStatus> status(@AuthenticationPrincipal AuthenticatedUser user) {
         FaceMockShell mock = mockShell.getIfAvailable();
         return ApiResponse.ok(mock == null ? statuses.status(user) : mock.status(user));
     }
 
     @PostMapping(path = "/api/me/face/reauth", consumes = MediaType.APPLICATION_JSON_VALUE)
-    ApiResponse<FaceChallenge> reauth(@AuthenticationPrincipal AuthenticatedUser user, HttpServletRequest request,
+    @PreAuthorize("isAuthenticated()")
+    public ApiResponse<FaceChallenge> reauth(@AuthenticationPrincipal AuthenticatedUser user, HttpServletRequest request,
             @RequestBody JsonNode body) {
         var session = FaceSessionBinding.require(request);
         var input = FaceInputs.reauth(body);
@@ -43,17 +46,20 @@ class FaceAuthController {
     }
 
     @PostMapping("/api/me/face/enroll")
-    ApiResponse<FaceStatus> enroll(@AuthenticationPrincipal AuthenticatedUser user, HttpServletRequest request) {
+    @PreAuthorize("isAuthenticated()")
+    public ApiResponse<FaceStatus> enroll(@AuthenticationPrincipal AuthenticatedUser user, HttpServletRequest request) {
         return submitSelf(user, request, "ENROLL");
     }
 
     @PostMapping("/api/me/face/template/update")
-    ApiResponse<FaceStatus> update(@AuthenticationPrincipal AuthenticatedUser user, HttpServletRequest request) {
+    @PreAuthorize("isAuthenticated()")
+    public ApiResponse<FaceStatus> update(@AuthenticationPrincipal AuthenticatedUser user, HttpServletRequest request) {
         return submitSelf(user, request, "UPDATE");
     }
 
     @PostMapping(path = "/api/me/face/revoke", consumes = MediaType.APPLICATION_JSON_VALUE)
-    ApiResponse<FaceStatus> revoke(@AuthenticationPrincipal AuthenticatedUser user, HttpServletRequest request,
+    @PreAuthorize("isAuthenticated()")
+    public ApiResponse<FaceStatus> revoke(@AuthenticationPrincipal AuthenticatedUser user, HttpServletRequest request,
             @RequestBody JsonNode body) {
         var session = FaceSessionBinding.require(request);
         String password = FaceInputs.revoke(body);
@@ -62,14 +68,16 @@ class FaceAuthController {
     }
 
     @PostMapping(path = "/api/auth/face/challenge", consumes = MediaType.APPLICATION_JSON_VALUE)
-    ApiResponse<FaceChallenge> loginChallenge(HttpServletRequest request) {
+    @PreAuthorize("permitAll()")
+    public ApiResponse<FaceChallenge> loginChallenge(HttpServletRequest request) {
         String username = FaceInputs.loginChallenge(request);
         FaceMockShell mock = mockShell.getIfAvailable();
         return ApiResponse.ok(mock == null ? loginChallenges.issue(username, request) : mock.loginChallenge(username));
     }
 
     @PostMapping("/api/auth/face/login")
-    ApiResponse<LoginVO> login(HttpServletRequest request) {
+    @PreAuthorize("permitAll()")
+    public ApiResponse<LoginVO> login(HttpServletRequest request) {
         FaceMockShell mock = mockShell.getIfAvailable();
         if (mock == null) return ApiResponse.ok(faceLogin.login(request));
         var upload = multipart.read(request, true, capturePolicy(mock));

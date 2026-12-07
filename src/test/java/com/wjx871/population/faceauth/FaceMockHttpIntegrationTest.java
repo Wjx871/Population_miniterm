@@ -1,6 +1,9 @@
 package com.wjx871.population.faceauth;
 
 import static com.wjx871.population.faceauth.FaceAuthHttpIntegrationTest.upload;
+import static com.wjx871.population.faceauth.FaceAuthSecurityDeclarationTest.nonPostPublicRequests;
+import static com.wjx871.population.faceauth.FaceAuthSecurityDeclarationTest.requireUnauthorized;
+import static com.wjx871.population.faceauth.FaceAuthSecurityDeclarationTest.selfRequests;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -33,6 +36,13 @@ class FaceMockHttpIntegrationTest {
     @Autowired MockMvc mvc;
     @Autowired JdbcTemplate db;
     @Autowired ObjectMapper json;
+    @Autowired FaceAuthProperties properties;
+
+    @Test
+    void mockProfileKeepsSelfRoutesAndNonPostRequestsPrivate() throws Exception {
+        requireUnauthorized(mvc, selfRequests(properties.getConsentVersion()), null);
+        requireUnauthorized(mvc, nonPostPublicRequests(), null);
+    }
 
     @Test
     void isolatedLoginUsesExistingAuthStoreAndLogoutWithoutTouchingBiometricTables() throws Exception {

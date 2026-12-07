@@ -1,10 +1,84 @@
 package com.wjx871.population.export;
 import static org.assertj.core.api.Assertions.*;import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;import com.fasterxml.jackson.databind.*;import com.wjx871.population.application.BusinessType;import java.io.*;import java.lang.reflect.Method;import java.nio.file.*;import java.time.*;import java.util.*;import org.apache.poi.ss.usermodel.*;import org.apache.poi.xssf.usermodel.XSSFWorkbook;import org.junit.jupiter.api.*;import org.springframework.beans.factory.annotation.Autowired;import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;import org.springframework.boot.test.context.*;import org.springframework.context.ApplicationContext;import org.springframework.context.annotation.*;import org.springframework.http.MediaType;import org.springframework.jdbc.core.JdbcTemplate;import org.springframework.security.access.prepost.PreAuthorize;import org.springframework.test.web.servlet.*;import org.springframework.transaction.annotation.Transactional;import org.springframework.web.bind.annotation.*;
+import com.wjx871.population.auth.AuthController;
+import com.wjx871.population.auth.LoginDTO;
+import com.wjx871.population.faceauth.FaceAuthController;
+import com.wjx871.population.system.HealthController;
+import jakarta.servlet.http.HttpServletRequest;
+import java.lang.reflect.Modifier;
+import org.springframework.aop.support.AopUtils;
+import org.springframework.core.annotation.AnnotatedElementUtils;
+import org.springframework.web.servlet.mvc.method.annotation.RequestMappingHandlerMapping;
 @SpringBootTest(properties={"export.dir=./target/test-exports","export.normal-max-rows=5","export.sensitive-max-rows=20","export.file-retention-days=7"})@AutoConfigureMockMvc@Import(Phase06ExportAuditIntegrationTest.ClockConfig.class)class Phase06ExportAuditIntegrationTest {@TestConfiguration static class ClockConfig{@Bean@Primary Clock clock(){return Clock.fixed(Instant.parse("2026-07-11T00:00:00Z"),ZoneOffset.UTC);}}
 @Autowired MockMvc mvc;@Autowired ObjectMapper json;@Autowired JdbcTemplate jdbc;@Autowired ExportCleanupService cleanup;@Autowired ApplicationContext context;Path root=Path.of("target/test-exports");
 @BeforeEach void setup()throws Exception{if(Files.exists(root))try(var s=Files.walk(root)){s.sorted(Comparator.reverseOrder()).filter(p->!p.equals(root)).forEach(p->{try{Files.deleteIfExists(p);}catch(Exception ignored){}});}Files.createDirectories(root);jdbc.update("DELETE FROM data_export_log");jdbc.update("DELETE FROM data_export_request");jdbc.update("DELETE FROM residence_permit_log");jdbc.update("DELETE FROM residence_permit_application");jdbc.update("DELETE FROM residence_permit");jdbc.update("DELETE FROM floating_population");jdbc.update("DELETE FROM floating_registration_application");jdbc.update("DELETE FROM residence_archive");jdbc.update("DELETE FROM cancellation_record");jdbc.update("DELETE FROM migration_in");jdbc.update("DELETE FROM migration_out");jdbc.update("DELETE FROM residence");jdbc.update("DELETE FROM household_member");jdbc.update("DELETE FROM sys_approval_log");jdbc.update("DELETE FROM sys_approval_request");jdbc.update("DELETE FROM application_material");jdbc.update("DELETE FROM business_application");jdbc.update("DELETE FROM operation_log");jdbc.update("DELETE FROM household WHERE household_id>=401");jdbc.update("DELETE FROM person WHERE person_id>=401");jdbc.update("INSERT INTO person(person_id,name,gender,id_card,phone,current_address,status,current_status_code) VALUES(401,'=危险姓名','1','110101199001010011','13800138000','北京市朝阳区示例路1号','正常','REGISTERED')");jdbc.update("INSERT INTO household(household_id,household_no,address,region_code,establish_date,status,version) VALUES(401,'HX401','北京市朝阳区示例路1号','110000',DATE '2020-01-01','ACTIVE',0)");jdbc.update("INSERT INTO residence(person_id,household_id,registered_address,region_code,register_type_code,register_date,start_date,status,version) VALUES(401,401,'北京市朝阳区示例路1号','110000','OTHER',DATE '2020-01-01',DATE '2020-01-01','ACTIVE',0)");jdbc.update("INSERT INTO business_application(application_no,business_type,title,applicant_user_id,applicant_department_id,applicant_region_code,target_person_id,status,reason,version) VALUES('SCOPE-401','KEY_POPULATION_RELEASE','范围授权',1,1,'110000',401,'COMPLETED','测试',0)");}
 @AfterEach void clean()throws Exception{if(Files.exists(root))try(var s=Files.walk(root)){s.sorted(Comparator.reverseOrder()).filter(p->!p.equals(root)).forEach(p->{try{Files.deleteIfExists(p);}catch(Exception ignored){}});}}
-@Test void allControllerMethodsHavePermissionOrPublicDeclaration(){for(String name:context.getBeanNamesForAnnotation(RestController.class)){Class<?> type=org.springframework.aop.support.AopUtils.getTargetClass(context.getBean(name));for(Method m:type.getDeclaredMethods())if(mapped(m)&&!(type.getSimpleName().equals("AuthController")&&m.getName().equals("login")))assertThat(m.getAnnotation(PreAuthorize.class)!=null||type.getAnnotation(PreAuthorize.class)!=null).as(type.getSimpleName()+"."+m.getName()).isTrue();}}
+@Test
+void allControllerMethodsHavePermissionOrPublicDeclaration() throws NoSuchMethodException {
+    Method passwordLogin = AuthController.class.getDeclaredMethod("login", LoginDTO.class, HttpServletRequest.class);
+    Set<Method> publicMethods = Set.of(
+            HealthController.class.getDeclaredMethod("health"),
+            FaceAuthController.class.getDeclaredMethod("loginChallenge", HttpServletRequest.class),
+            FaceAuthController.class.getDeclaredMethod("login", HttpServletRequest.class));
+    for (String name : context.getBeanNamesForAnnotation(RestController.class)) {
+        Class<?> type = AopUtils.getTargetClass(context.getBean(name));
+        PreAuthorize classAuthorization = AnnotatedElementUtils.findMergedAnnotation(type, PreAuthorize.class);
+        if (classAuthorization != null) {
+            assertThat(classAuthorization.value()).as("%s class authorization", type.getSimpleName())
+                    .doesNotContain("permitAll");
+        }
+        for (Method method : type.getDeclaredMethods()) {
+            String label = type.getSimpleName() + "." + method.getName();
+            PreAuthorize authorization = AnnotatedElementUtils.findMergedAnnotation(method, PreAuthorize.class);
+            if (authorization != null && authorization.value().contains("permitAll")) {
+                assertThat(publicMethods).as("permitAll on %s", label).contains(method);
+            }
+            if (mapped(method) && !method.equals(passwordLogin)) {
+                assertThat(method.isAnnotationPresent(PreAuthorize.class) || type.isAnnotationPresent(PreAuthorize.class))
+                        .as(label).isTrue();
+            }
+        }
+    }
+    assertFaceRoutes();
+}
+
+private void assertFaceRoutes() {
+    Map<String, FaceRoute> expected = Map.of(
+            "status", new FaceRoute(RequestMethod.GET, "/api/me/face/status", "isAuthenticated()"),
+            "reauth", new FaceRoute(RequestMethod.POST, "/api/me/face/reauth", "isAuthenticated()"),
+            "enroll", new FaceRoute(RequestMethod.POST, "/api/me/face/enroll", "isAuthenticated()"),
+            "update", new FaceRoute(RequestMethod.POST, "/api/me/face/template/update", "isAuthenticated()"),
+            "revoke", new FaceRoute(RequestMethod.POST, "/api/me/face/revoke", "isAuthenticated()"),
+            "loginChallenge", new FaceRoute(RequestMethod.POST, "/api/auth/face/challenge", "permitAll()"),
+            "login", new FaceRoute(RequestMethod.POST, "/api/auth/face/login", "permitAll()"));
+    Set<String> found = new HashSet<>();
+    assertThat(Modifier.isPublic(FaceAuthController.class.getModifiers())).as("FaceAuthController visibility").isTrue();
+    context.getBean("requestMappingHandlerMapping", RequestMappingHandlerMapping.class).getHandlerMethods()
+            .forEach((mapping, handler) -> {
+                if (!FaceAuthController.class.isAssignableFrom(handler.getBeanType())) {
+                    return;
+                }
+                Method method = handler.getMethod();
+                String name = method.getName();
+                String label = "FaceAuthController." + name;
+                FaceRoute route = expected.get(name);
+                assertThat(route).as("%s expected route", label).isNotNull();
+                assertThat(found.add(name)).as("%s mapped once", label).isTrue();
+                assertThat(Modifier.isPublic(method.getModifiers())).as("%s visibility", label).isTrue();
+                assertThat(mapping.getMethodsCondition().getMethods()).as("%s HTTP method", label)
+                        .containsExactly(route.method());
+                assertThat(mapping.getPatternValues()).as("%s path", label).containsExactly(route.path());
+                if ("permitAll()".equals(route.authorization())) {
+                    assertThat(method.getDeclaredAnnotation(PostMapping.class)).as("%s @PostMapping", label).isNotNull();
+                }
+                PreAuthorize authorization = method.getDeclaredAnnotation(PreAuthorize.class);
+                assertThat(authorization).as("%s method authorization", label).isNotNull();
+                assertThat(authorization.value()).as("%s authorization expression", label).isEqualTo(route.authorization());
+            });
+    assertThat(found).containsExactlyInAnyOrderElementsOf(expected.keySet());
+}
+
+private record FaceRoute(RequestMethod method, String path, String authorization) {}
 @Test void unauthenticatedBusinessAccessReturns401()throws Exception{mvc.perform(get("/api/exports")).andExpect(status().isUnauthorized());}
 @Test void l1CannotSensitiveApply()throws Exception{sensitive("viewer",403);}
 @Test void viewerCannotWritePerson()throws Exception{mvc.perform(post("/api/persons").header("Authorization",bearer(token("viewer"))).contentType(MediaType.APPLICATION_JSON).content("{\"name\":\"测试\",\"gender\":\"1\",\"idCard\":\"110101199001010099\"}")).andExpect(status().isForbidden());}

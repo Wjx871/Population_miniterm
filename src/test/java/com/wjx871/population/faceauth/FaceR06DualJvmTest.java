@@ -94,8 +94,7 @@ class FaceR06DualJvmTest {
 
     static void verifyMySqlSharedState(String run, FaceP1MySql84TestDb.Settings settings, JdbcTemplate db,
                                        FixtureKeys keys, ScenarioUser user) throws Exception {
-        verifySharedState("p1-" + run, "P1 MySQL 8.4", 13308,
-                new NodeDatabase(settings.url(), settings.username(), settings.password()), db, keys, user);
+        verifySharedState("p1-" + run, "P1 MySQL 8.4", settings.port(), new NodeDatabase(settings), db, keys, user);
     }
 
     private static void verifySharedState(String idPrefix, String evidence, int databasePort, NodeDatabase database,
@@ -315,7 +314,16 @@ class FaceR06DualJvmTest {
         @Override public String toString() { return "ScenarioUser[redacted]"; }
     }
 
-    private record NodeDatabase(String url, String username, String password) {
+    private record NodeDatabase(String url, String username, String password,
+                                FaceP1MySql84TestDb.Settings mysqlSettings) {
+        NodeDatabase(String url, String username, String password) {
+            this(url, username, password, null);
+        }
+
+        NodeDatabase(FaceP1MySql84TestDb.Settings settings) {
+            this(settings.url(), settings.username(), settings.password(), settings);
+        }
+
         @Override public String toString() { return "NodeDatabase[redacted]"; }
     }
 
@@ -456,8 +464,14 @@ class FaceR06DualJvmTest {
             drain = new Thread(this::readMarkers, id + "-stdout");
             drain.setDaemon(true);
             drain.start();
-            process.getOutputStream().write(String.join("\n", database.username(), database.password(), keys.jwt(), keys.template(),
-                    keys.rateLimit(), keys.inference(), "").getBytes(StandardCharsets.UTF_8));
+            String databaseInput = String.join("\n", database.username(), database.password(), "");
+            var mysql = database.mysqlSettings();
+            if (mysql != null) {
+                databaseInput += String.join("\n", mysql.expectedSchema(), mysql.expectedServerUuid(),
+                        mysql.expectedDatadir() == null ? "" : mysql.expectedDatadir(), "");
+            }
+            String keyInput = String.join("\n", keys.jwt(), keys.template(), keys.rateLimit(), keys.inference(), "");
+            process.getOutputStream().write((databaseInput + keyInput).getBytes(StandardCharsets.UTF_8));
             process.getOutputStream().flush();
         }
 
@@ -556,14 +570,24 @@ class FaceR06DualJvmTest {
                         || !HTTP_ORIGIN.matcher(inferenceOrigin).matches() || tcpPort(args[2]) == 0) {
                     throw new IllegalStateException("invalid isolated test fixture coordinates");
                 }
-                var database = new NodeDatabase(args[1], input.readLine(), input.readLine());
-                boolean mysql = id.startsWith("p1-");
+                String username = input.readLine();
+                String password = input.readLine();
+                NodeDatabase database;
                 String driver;
-                if (mysql) {
-                    FaceP1MySql84TestDb.verify(new FaceP1MySql84TestDb.Settings(
-                            database.url(), database.username(), database.password()));
+                if (id.startsWith("p1-")) {
+                    String expectedSchema = input.readLine();
+                    String expectedServerUuid = input.readLine();
+                    String expectedDatadir = input.readLine();
+                    if (expectedDatadir == null) {
+                        throw new IllegalStateException("incomplete private MySQL fixture input");
+                    }
+                    var settings = new FaceP1MySql84TestDb.Settings(args[1], username, password, expectedSchema,
+                            expectedServerUuid, expectedDatadir.isEmpty() ? null : expectedDatadir);
+                    FaceP1MySql84TestDb.verify(settings);
+                    database = new NodeDatabase(settings);
                     driver = "com.mysql.cj.jdbc.Driver";
                 } else {
+                    database = new NodeDatabase(args[1], username, password);
                     if (!"sa".equals(database.username()) || !isFixtureKey(database.password())) {
                         throw new IllegalStateException("invalid H2 fixture credentials");
                     }
