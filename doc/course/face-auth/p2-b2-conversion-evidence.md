@@ -1,5 +1,7 @@
 # P2-B.2 云端来源核验与转换停工证据
 
+**最终状态（2026-12-07）：** v1 等价性复验因阈值上侧覆盖不足维持 FAIL（§7）；经批准的 v2 均匀加密复验、四模型静态检查和生产依赖烟测随后通过（§8）。gem 已独立复核四份资产并在云端只读落位（§9）。P2-C 使用同一组资产在云端回环部署，启动和后续验证见 [P2-C 推理运行证据](p2-c-runtime-verification-evidence.md)。合成结果不替代真人 PoC-01/02，不构成 G1 放行。
+
 **来源完整性通过；转换停于 ZIP 门禁（退出 42）。** 两份固定 MiniFASNet 原件的长度和 Git blob SHA-1 均与上游一致，但都不是本轮准入规程要求的 ZIP 容器。没有反序列化、模型推理或 ONNX 导出。四角色联合可加载性及等价性保持 `BLOCKED`。
 
 - 施工基线：`personal/walker/face-auth/p2-b-model-admission` @ `5ff9704bd99dbaf7ea3f01fded4e7fcaa1d52dad`。按 [P2-B.1 §4](p2-b-model-admission-evidence.md#4-minifasnet-转换与数值等价性验收设计尚未执行) 的冻结流程，在授权 Azure 主机开展非商业、私有隔离、无真人数据的核验。

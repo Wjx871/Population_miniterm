@@ -1,0 +1,26 @@
+# P2-C 推理服务部署
+
+本目录只包含隔离部署定义。香港测试主机只承载已复核的四模型与合成测试；真人数据、Java 端启用和公网服务不在本轮范围。
+
+1. 在获准云端独立构建目录仅放置 Dockerfile.runtime、冻结的 app/、既有 requirements-prod-verify.lock 与从 P2-B.2 已核验生产 wheelhouse 得到的 wheelhouse/。不把 models/、日志、令牌或仓库其他内容用作构建上下文。
+2. 先核对已缓存基础镜像的固定摘要、锁文件和应用文件；使用本地离线依赖构建。独立镜像审计时不挂模型、不设令牌，核对 UID/GID、唯一 21 项分发包、CPU 原生库和应用导入。Dockerfile 丢弃 ORT wheel 中可能包含的演示 ONNX，保留其锁定运行时。
+3. 部署前确认 models/ 仅有四份已复核的模型与从冻结模板派生的云端运行清单，固定权限为 root:root、0644，目录 root:root、0755；严禁把真实运行清单放入仓库。仅在云端部署目录以 0600 创建 .env.runtime，保存独立随机 FACE_AUTH_INTERNAL_TOKEN；不要在终端、Docker 配置转储或运行日志中打印。
+4. 到获准部署目录执行 Compose。镜像变量填入已通过审计的本地镜像标识；若使用本地标签，启动前后都用镜像 ID 核对。Compose 的 config -q 只校验，不渲染包含秘密的配置。
+
+```sh
+docker build --pull=false --platform linux/amd64 --network=none -f Dockerfile.runtime -t yixun-face-auth:p2-c .
+# 审计通过后，在 /opt/yixun/face-auth/deploy/p2-c：
+export P2C_RUNTIME_IMAGE=yixun-face-auth:p2-c
+docker image inspect --format '{{.Id}}' "$P2C_RUNTIME_IMAGE"
+docker compose -f docker-compose.yml config -q
+docker compose -f docker-compose.yml up -d --pull never --no-build
+docker inspect --format '{{.Image}}' yixun-face-auth-p2-c
+```
+
+端口只绑定云端宿主的 127.0.0.1:8870。需核查回环连通性时，先验证 known_hosts 中该主机的 Ed25519 指纹确为 SHA256:Ap0EyLD8gSqbjC6f/bBFvLrOSzG4L1+VMMnK5YvR978，再从 Windows 用 PowerShell 建立临时隧道。探针同分析服务一样需要令牌；无令牌返回 401 可核实隧道连通，授权 /health 和 /ready 实测在云端读取本地 0600 凭证完成。结束隧道后不保留本地监听。
+
+```powershell
+ssh -i "$env:USERPROFILE\.ssh\yixun_azure_ed25519" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$env:USERPROFILE\.ssh\known_hosts" -o ExitOnForwardFailure=yes -N -L 127.0.0.1:18870:127.0.0.1:8870 azureuser@20.247.49.90
+```
+
+测试和核查只输出脱敏回执；禁止对正式容器做含环境变量的全量 inspect、展示 Compose 渲染配置、记录请求体或记录模型输出向量。临时故障容器使用独立路径和回环端口；正式 models/ 挂载始终为只读。

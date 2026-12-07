@@ -1,0 +1,41 @@
+FROM docker.io/library/python@sha256:807598ca5fc229ee3c3df79960185d05138befcd43ebc337d0a0ac3d19612285 AS locked-build
+
+# The build context holds only app/, this Dockerfile, the reviewed lock, and
+# wheelhouse/. Bind both dependency inputs so their files are never in a layer.
+RUN --mount=type=bind,source=wheelhouse,target=/wheelhouse,readonly \
+    --mount=type=bind,source=requirements-prod-verify.lock,target=/requirements-prod-verify.lock,readonly \
+    python -m venv --without-pip /opt/venv \
+    && python -m pip --python /opt/venv/bin/python --disable-pip-version-check install \
+       --no-cache-dir --no-index --find-links=/wheelhouse --only-binary=:all: --require-hashes \
+       -r /requirements-prod-verify.lock \
+    && python -m pip --python /opt/venv/bin/python check \
+    && chmod -R a+rX /opt/venv
+
+FROM docker.io/library/python@sha256:807598ca5fc229ee3c3df79960185d05138befcd43ebc337d0a0ac3d19612285
+
+ENV PATH="/opt/venv/bin:$PATH" \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    FACE_AUTH_MODEL_DIR=/models \
+    OMP_NUM_THREADS=2 \
+    OPENBLAS_NUM_THREADS=2 \
+    MKL_NUM_THREADS=2 \
+    FACE_AUTH_ORT_INTRA_OP_THREADS=2 \
+    FACE_AUTH_ORT_INTER_OP_THREADS=1 \
+    FACE_AUTH_MAX_INFLIGHT=2
+
+# The ORT wheel can contain example ONNX models under datasets/. Omit only those
+# examples from the production filesystem; the source wheel is unmodified.
+RUN --mount=type=bind,from=locked-build,source=/opt/venv,target=/build-venv,readonly \
+    mkdir -p /opt/venv /models \
+    && tar -C /build-venv --exclude='./lib/python3.11/site-packages/onnxruntime/datasets/*.onnx' -cf /tmp/p2-c-venv.tar . \
+    && tar -C /opt/venv -xf /tmp/p2-c-venv.tar \
+    && rm /tmp/p2-c-venv.tar \
+    && groupadd -g 10001 app \
+    && useradd --no-create-home -u 10001 -g 10001 app
+
+WORKDIR /srv/face-auth
+COPY --chown=10001:10001 app/ ./app/
+USER 10001:10001
+EXPOSE 8870
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8870", "--workers", "1", "--no-access-log"]
