@@ -162,14 +162,49 @@ export function projectSanitizedTrial(item) {
     const status = item?.gates?.[key];
     return [key, GATE_STATUSES.has(status) ? status : 'NOT_RUN'];
   }));
-  const overallResult = OVERALL_RESULTS.includes(item?.overallResult) ? item.overallResult : 'UNKNOWN_RESULT';
+  let overallResult = OVERALL_RESULTS.includes(item?.overallResult) ? item.overallResult : 'UNKNOWN_RESULT';
+  let outcome = OUTCOME_ALLOWLIST.has(item?.outcome) ? item.outcome : overallResult;
   const testType = TEST_TYPES.includes(item?.testType) ? item.testType : 'A_POSE_CAPTURE';
   const sampleCategory = SAMPLE_CATEGORIES.includes(item?.sampleCategory) ? item.sampleCategory : 'SYNTHETIC_FIXTURE';
   const expectedFrames = expectedFramesForTestType(testType);
   const padOnly = testType === 'B2_PASSIVE_PAD_ONLY';
   const identity = IDENTITY_TEST_TYPES.includes(testType);
-  const identityOutcome = identity && IDENTITY_OUTCOMES.includes(item?.identityOutcome) ? item.identityOutcome
-    : identity ? overallResult === 'ABORTED' ? 'ABORTED' : 'UNKNOWN_RESULT' : null;
+  const recordedIdentityOutcome = identity && IDENTITY_OUTCOMES.includes(item?.identityOutcome) ? item.identityOutcome : null;
+  const failureCategory = FAILURE_CATEGORIES.includes(item?.failureCategory) ? item.failureCategory : 'NONE';
+  // Older Module C records could label a known non-decision PASS or REJECT.
+  if (identity && (overallResult === 'PASS' || overallResult === 'REJECT')) {
+    const reported = [outcome, recordedIdentityOutcome, failureCategory];
+    if (reported.includes('ABORTED')) {
+      overallResult = 'ABORTED';
+      outcome = 'ABORTED';
+    } else if (reported.includes('SAME_FRAME_DISAGREEMENT')) {
+      overallResult = 'UNKNOWN_RESULT';
+      outcome = 'SAME_FRAME_DISAGREEMENT';
+    } else if (reported.includes('SERVICE_UNAVAILABLE') || outcome === 'UPSTREAM_UNAVAILABLE') {
+      overallResult = 'UNKNOWN_RESULT';
+      outcome = 'UPSTREAM_UNAVAILABLE';
+    } else if (reported.includes('UNKNOWN_RESULT') || outcome === 'PROTOCOL_ERROR') {
+      overallResult = 'UNKNOWN_RESULT';
+      if (outcome !== 'PROTOCOL_ERROR') outcome = 'UNKNOWN_RESULT';
+    }
+  }
+  const hasComparedOutcome = COMPARED_OUTCOMES.includes(recordedIdentityOutcome);
+  const submitted = item?.submitted === true;
+  // Re-projection must not turn a contradictory history row into a 1:1 decision.
+  const identityCompared = testType === 'C2_IDENTITY_VERIFY' && submitted && hasComparedOutcome
+    && item?.identityComparisonStatus === 'RAN' && (item?.failureCategory == null || item.failureCategory === 'NONE')
+    && (recordedIdentityOutcome === 'MATCH'
+      ? overallResult === 'PASS' && ['PASS', 'MATCH'].includes(outcome)
+      : overallResult === 'REJECT' && ['REJECT', 'NO_MATCH'].includes(outcome));
+  let identityOutcome = recordedIdentityOutcome;
+  if (identity) {
+    if (overallResult === 'ABORTED') identityOutcome = 'ABORTED';
+    else if (overallResult === 'UNKNOWN_RESULT' || overallResult === 'INTERRUPTED') {
+      identityOutcome = outcome === 'UPSTREAM_UNAVAILABLE'
+        || (outcome === 'UNKNOWN_RESULT' && recordedIdentityOutcome === 'SERVICE_UNAVAILABLE')
+        ? 'SERVICE_UNAVAILABLE' : 'UNKNOWN_RESULT';
+    } else if (!recordedIdentityOutcome || (hasComparedOutcome && !identityCompared)) identityOutcome = 'UNKNOWN_RESULT';
+  }
   const sampleMode = sampleModeForCategory(sampleCategory);
   return {
     trialId: safeUuid(item?.trialId),
@@ -181,16 +216,15 @@ export function projectSanitizedTrial(item) {
     resultScope: RESULT_SCOPE_BY_TEST_TYPE[testType],
     fullLivenessChainCompleted: (identity || ((testType === 'A_POSE_CAPTURE' || testType === 'B1_FULL_LIVENESS')
       && overallResult === 'PASS')) && item?.fullLivenessChainCompleted === true,
-    failureCategory: FAILURE_CATEGORIES.includes(item?.failureCategory) ? item.failureCategory : 'NONE',
+    failureCategory,
     versions: validLivenessVersions(item?.versions, sampleMode) ? { ...item.versions } : null,
     identityOutcome,
-    identityComparisonStatus: identity ? (testType === 'C2_IDENTITY_VERIFY' && COMPARED_OUTCOMES.includes(identityOutcome)
-      && item?.identityComparisonStatus === 'RAN' ? 'RAN' : 'NOT_RUN') : null,
+    identityComparisonStatus: identity ? (identityCompared ? 'RAN' : 'NOT_RUN') : null,
     templateId: identity ? opaqueTemplateId(item?.templateId) : null,
     physicalAction: padOnly ? 'NONE' : ACTIONS.includes(item?.physicalAction) ? item.physicalAction : null,
-    submitted: item?.submitted === true,
+    submitted,
     overallResult,
-    outcome: OUTCOME_ALLOWLIST.has(item?.outcome) ? item.outcome : overallResult,
+    outcome,
     httpStatus: Number.isInteger(item?.httpStatus) && item.httpStatus >= 100 && item.httpStatus <= 599
       ? item.httpStatus : null,
     publicErrorCode: ALLOWED_ERROR_CODES.has(item?.publicErrorCode) ? item.publicErrorCode : null,
@@ -236,12 +270,13 @@ function summarizeBucket(rows) {
   let protocolError = 0;
   const durations = [];
   for (const row of rows) {
+    const identity = IDENTITY_TEST_TYPES.includes(row.testType);
     if (row.submitted) submitted++;
+    if (row.outcome === 'SAME_FRAME_DISAGREEMENT' && (identity || row.overallResult === 'REJECT')) sameFrameDisagreement++;
     if (row.overallResult === 'PASS') pass++;
     else if (row.overallResult === 'REJECT') {
       reject++;
-      if (row.outcome === 'SAME_FRAME_DISAGREEMENT') sameFrameDisagreement++;
-      else if (!IDENTITY_TEST_TYPES.includes(row.testType) || row.outcome === 'LIVENESS_REJECTED') gateFailed++;
+      if (row.outcome !== 'SAME_FRAME_DISAGREEMENT' && (!identity || row.outcome === 'LIVENESS_REJECTED')) gateFailed++;
     } else if (row.overallResult === 'ABORTED') aborted++;
     else if (row.overallResult === 'INTERRUPTED') interrupted++;
     else {
@@ -312,13 +347,15 @@ export function computeWorkbenchStats(trials, templateEvents = []) {
   }));
   const enroll = safeTrials.filter((row) => row.testType === 'C1_TEMPORARY_ENROLL');
   const verify = safeTrials.filter((row) => row.testType === 'C2_IDENTITY_VERIFY');
-  const compared = verify.filter((row) => row.identityComparisonStatus === 'RAN');
+  const compared = verify.filter((row) => row.identityComparisonStatus === 'RAN'
+    && COMPARED_OUTCOMES.includes(row.identityOutcome));
   const count = (rows, outcome) => rows.filter((row) => row.identityOutcome === outcome).length;
   const matchCount = count(compared, 'MATCH');
   const enrollSuccessCount = count(enroll, 'ENROLL_SUCCESS');
   const enrollLivenessRejectedCount = count(enroll, 'LIVENESS_REJECTED');
-  const interruptedCount = verify.filter((row) => row.overallResult === 'INTERRUPTED'
-    || (row.overallResult === 'UNKNOWN_RESULT' && row.stopReason === 'BRIDGE_INTERRUPTED')).length;
+  const isInterrupted = (row) => row.overallResult === 'INTERRUPTED'
+    || (row.overallResult === 'UNKNOWN_RESULT' && row.stopReason === 'BRIDGE_INTERRUPTED');
+  const unconfirmed = verify.filter((row) => row.overallResult === 'UNKNOWN_RESULT' && !isInterrupted(row));
   const identityStats = {
     enrollTotal: enroll.length, enrollSuccessCount, enrollLivenessRejectedCount,
     enrollOtherFailCount: enroll.length - enrollSuccessCount - enrollLivenessRejectedCount,
@@ -329,9 +366,10 @@ export function computeWorkbenchStats(trials, templateEvents = []) {
     verifyNotRunCount: verify.length - compared.length,
     livenessRejectedCount: count(verify, 'LIVENESS_REJECTED'), noTemplateCount: count(verify, 'NO_TEMPLATE'),
     templateExpiredCount: count(verify, 'TEMPLATE_EXPIRED'), versionMismatchCount: count(verify, 'VERSION_MISMATCH'),
-    abortedCount: count(verify, 'ABORTED'), interruptedCount,
-    unknownResultCount: count(verify, 'UNKNOWN_RESULT') - interruptedCount,
-    serviceUnavailableCount: count(verify, 'SERVICE_UNAVAILABLE'),
+    abortedCount: verify.filter((row) => row.overallResult === 'ABORTED').length,
+    interruptedCount: verify.filter(isInterrupted).length,
+    unknownResultCount: unconfirmed.filter((row) => row.identityOutcome !== 'SERVICE_UNAVAILABLE').length,
+    serviceUnavailableCount: count(unconfirmed, 'SERVICE_UNAVAILABLE'),
     templateClearCount: projectTemplateEvents(templateEvents).length,
   };
   return {

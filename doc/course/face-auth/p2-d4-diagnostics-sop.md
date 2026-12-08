@@ -24,9 +24,32 @@ Chrome 的左转与右转流程各核对 6/6 张重新解码、重新推理、�
 
 ## 仅在获书面放行后：远端准备与本机隧道
 
-在 Windows PowerShell 5.1，从本仓库根运行。`ssh-keygen -F` 只查已存的固定记录；出现不一致或未知主机时停止。下例保持 Azure 主机现有防火墙，不开放额外公网端口。工具源码是唯一上传对象，不传模型、令牌或样本到源码目录。
+在 Windows PowerShell 5.1，从本仓库根运行。先填写本轮书面批准的诊断源码完整提交 SHA；模块 C 的 `diag_server.py` 在启动时依赖同一提交的 `identity_matcher.py`。以下命令从单个冻结提交提取四份指定的源码，逐份核对原始 Git 文件对象，并输出提交与四行 SHA-256，供远端启动前及停机后核验。`ssh-keygen -F` 只查已存的固定记录；出现不一致或未知主机时停止。不上传临时 ZIP、模型、令牌或样本，不开放额外公网端口。
 
 ```powershell
+$diagCommit = '<填写本轮获准的完整小写提交 SHA>'
+if ($diagCommit -cnotmatch '^[0-9a-f]{40}$') { throw 'Set the approved frozen diagnostic commit' }
+$diagPackage = 'services/face-auth/tools/p2_d4_diagnostics'
+$diagNames = @('__init__.py','diagnostic_evaluator.py','diag_server.py','identity_matcher.py')
+$diagPaths = @($diagNames | ForEach-Object { "$diagPackage/$_" })
+$diagLocal = Join-Path ([System.IO.Path]::GetTempPath()) ("p2-d4-source-" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $diagLocal -ErrorAction Stop | Out-Null
+$diagZip = Join-Path $diagLocal 'diagnostics.zip'
+$diagExtract = Join-Path $diagLocal 'src'
+git -c core.autocrlf=false -c core.eol=lf archive --format=zip --output $diagZip "$diagCommit^{commit}" -- @diagPaths
+if ($LASTEXITCODE -ne 0) { throw 'Frozen source export failed' }
+Expand-Archive -LiteralPath $diagZip -DestinationPath $diagExtract -ErrorAction Stop
+$diagTools = @($diagPaths | ForEach-Object { Join-Path $diagExtract $_ })
+$diagHashes = for ($i = 0; $i -lt $diagNames.Count; $i++) {
+    $want = git rev-parse --verify "${diagCommit}:$($diagPaths[$i])"
+    if ($LASTEXITCODE -ne 0) { throw "Missing Git file: $($diagPaths[$i])" }
+    $got = git hash-object --no-filters -- $diagTools[$i]
+    if ($LASTEXITCODE -ne 0 -or $got -cne $want) { throw "Source bytes differ: $($diagNames[$i])" }
+    '{0} *{1}' -f (Get-FileHash -LiteralPath $diagTools[$i] -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant(), $diagNames[$i]
+}
+"Frozen diagnostic commit: $diagCommit"
+$diagHashes
+
 $diagHost = '20.247.49.90'
 $diagPeer = "azureuser@$diagHost"
 $diagKey = Join-Path $env:USERPROFILE '.ssh/yixun_azure_ed25519'
@@ -38,21 +61,40 @@ if ($LASTEXITCODE -ne 0 -or $stamp -notmatch '(^|\s)SHA256:Ap0EyLD8gSqbjC6f/bBFv
 $diagSsh = @('-i',$diagKey,'-o','IdentitiesOnly=yes','-o','StrictHostKeyChecking=yes','-o','HostKeyAlgorithms=ssh-ed25519','-o',"UserKnownHostsFile=$diagHosts")
 ssh @diagSsh $diagPeer 'mkdir -p "$HOME/p2-d4-stage/tools" && mkdir -m 0755 "$HOME/p2-d4-stage/tools/p2_d4_diagnostics"'
 if ($LASTEXITCODE -ne 0) { throw 'Could not prepare tool-only stage' }
-$diagTools = @('__init__.py','diagnostic_evaluator.py','diag_server.py') | ForEach-Object { "services/face-auth/tools/p2_d4_diagnostics/$_" }
 scp @diagSsh @diagTools "${diagPeer}:p2-d4-stage/tools/p2_d4_diagnostics/"
 if ($LASTEXITCODE -ne 0) { throw 'Tool transfer failed' }
 ssh @diagSsh $diagPeer
 ```
 
-在经严格核验的 Linux SSH 会话中启动一次性容器。先对三份 Python 源文件与 `models`/`manifest.json` 用 `sha256sum` 核对本轮交付和已验收 P2-C 的散列；检查 `8879` 不在监听。示例暂存目录已存在时，改用新批准的只含源码目录并同步替换下文路径，不覆盖旧目录。用已就绪镜像而非拉取新镜像；容器采用 host 网络只是为了将进程直接绑定宿主 `127.0.0.1:8879`，禁止以 `0.0.0.0` 或 Docker 公网端口发布代替。不要启动正式 `yixun-face-auth-p2-c` 容器。
+在经严格核验的 Linux SSH 会话中启动一次性容器。将下例 `SHA256` 之间的占位行替换为**本机从批准提交导出时输出的四行 SHA-256**，按原顺序粘贴。目录必须恰好包含四份常规源码文件，无符号链接、隐藏文件或其他额外内容；清单或散列不符立即停止。另核对 `models`、`manifest.json` 与已验收 P2-C 的散列，检查 `8879` 不在监听。示例暂存目录已存在时，改用新批准的只含源码目录并同步替换路径，不覆盖旧目录。用已就绪镜像而非拉取新镜像；容器采用 host 网络只是为了将进程直接绑定宿主 `127.0.0.1:8879`，禁止以 `0.0.0.0` 或 Docker 公网端口发布代替。不要启动正式 `yixun-face-auth-p2-c` 容器。
 
 ```bash
 test "$(hostname)" = yixun-face-auth || exit 1
 stage="$HOME/p2-d4-stage/tools/p2_d4_diagnostics"
-test -d "$stage" && test -z "$(ss -H -ltn 'sport = :8879')" || exit 1
-sha256sum "$stage"/*.py /opt/yixun/face-auth/models/{face_detection_yunet_2023mar.onnx,face_recognition_sface_2021dec.onnx,minifasnet_v1se.onnx,minifasnet_v2.onnx,manifest.json}
-# 核对后才继续。0555/0444 让容器无特权 UID 10001 只读访问工具。
-chmod 0555 "$stage" && chmod 0444 "$stage"/*.py || exit 1
+diag_files=(__init__.py diagnostic_evaluator.py diag_server.py identity_matcher.py)
+expected_diag_hashes=$(cat <<'SHA256'
+<替换为本机输出的四行 SHA-256 与文件名>
+SHA256
+)
+verify_diag_stage() (
+  test -d "$stage" && test ! -L "$stage" && cd -- "$stage" || exit 1
+  shopt -s dotglob nullglob
+  entries=(*)
+  test "${#entries[@]}" -eq "${#diag_files[@]}" || exit 1
+  for name in "${diag_files[@]}"; do test -f "$name" && test ! -L "$name" || exit 1; done
+  seen=$(sha256sum --binary -- "${diag_files[@]}") || exit 1
+  test "$seen" = "$expected_diag_hashes"
+)
+verify_diag_stage || { printf 'Diagnostic source inventory or SHA-256 mismatch\n' >&2; exit 1; }
+busy=$(ss -H -ltn 'sport = :8879') && test -z "$busy" || exit 1
+sha256sum /opt/yixun/face-auth/models/{face_detection_yunet_2023mar.onnx,face_recognition_sface_2021dec.onnx,minifasnet_v1se.onnx,minifasnet_v2.onnx,manifest.json} || exit 1
+```
+
+与已验收 P2-C 的模型及清单散列逐项对照，一致后才在同一 SSH 会话继续。用 `0555`/`0444` 赋予容器内 UID 10001 只读访问权，源码和模型分别只读挂载；保留只读根、临时 `/tmp`、禁日志持久化和 Python `-B`。
+
+```bash
+chmod 0555 "$stage" || exit 1
+(cd -- "$stage" && chmod 0444 -- "${diag_files[@]}") || exit 1
 image=sha256:54d47d0d6ff95f1a9277114ab3f4545b1e69a55761eba903079fa3c3f31e594d
 docker image inspect --format '{{.Id}}' "$image" || exit 1
 read -r -s -p 'P2-D.4 temporary token: ' FACE_DIAG_TOKEN; printf '\n'
@@ -100,7 +142,7 @@ finally { Remove-Item Env:FACE_DIAG_TOKEN -ErrorAction SilentlyContinue; $diagSe
 
 1. 点击「取消 / 清除」，关页，核对相机指示灯熄灭，撤销本次站点相机权限；不要保存页面、截图或网络记录。若关闭期间已有请求在途，取消浏览器等待不等于远端操作回滚，须先确认远端进程退出。
 2. 停 bridge 并确认本机 `8766` 无监听；`Ctrl+C` 终止该 SSH 转发，核对 `Get-NetTCPConnection -State Listen -LocalPort 8766,8879 -ErrorAction SilentlyContinue` 无输出（测试启动前应已确认这两端口未被其他进程占用）。退出令牌环境所在终端。
-3. 停远端**独立**诊断容器；若前台未响应，从另一条严格 SSH 会话执行 `docker stop yixun-face-auth-p2-d4-diag`（`--rm` 只清理该临时容器）。在停止前可只读核对 `docker diff` 无受写文件，`docker exec ... find /tmp -type f` 无文件；已禁容器日志持久化，不转储内存。停后核对 `docker ps -a --filter name=^/yixun-face-auth-p2-d4-diag$` 无记录、`ss -H -ltn 'sport = :8879'` 无输出；模型/清单只读散列与启动前一致，源码暂存目录没有样本，正式服务状态未变。
+3. 停远端**独立**诊断容器；若前台未响应，从另一条严格 SSH 会话执行 `docker stop yixun-face-auth-p2-d4-diag`（`--rm` 只清理该临时容器）。在停止前可只读核对 `docker diff` 无受写文件，`docker exec ... find /tmp -type f` 无文件；已禁容器日志持久化，不转储内存。停后核对 `docker ps -a --filter name=^/yixun-face-auth-p2-d4-diag$` 无记录、`ss -H -ltn 'sport = :8879'` 无输出；再次运行 `verify_diag_stage`，确认目录仍只含原四份源码，SHA-256 逐份不变，无样本、缓存或诊断落盘数据。另核对模型及清单 SHA-256 与启动前一致，正式服务状态未变。再次启动时为当轮冻结提交重新导出并使用新的源码暂存目录。
 4. 净核时只保存监听/轨道/文件是否释放等脱敏结果，发现任何临时数据或残留先隔离、记录并按书面销毁规程处理。不要清理用途不明的文件；是否停止 Azure VM 由单独授权决定。
 
 ## 后续校准轮：非镜像方向与本地脱敏回执

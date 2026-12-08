@@ -233,6 +233,8 @@ function summarizeLivenessGates(base, testType, httpStatus, receipt) {
  * - PASS (200, applicable gates PASS and same-frame comparisons match for the selected scope)
  * - REJECT / GATE_FAILED (real model/gate rejection, e.g. 422 NO_FACE/LOW_QUALITY/LIVENESS_FAILED)
  * - REJECT / SAME_FRAME_DISAGREEMENT (200 all 5 gates PASS, but same-frame comparison disagrees)
+ * - For Module C, same-frame disagreement and unresolved receipts are UNKNOWN_RESULT,
+ *   and an upstream ABORTED remains an aborted, submitted trial.
  * - UNKNOWN_RESULT / UPSTREAM_UNAVAILABLE (500/502/503 or SERVICE_NOT_READY/INTERNAL_ERROR/network loss)
  * - UNKNOWN_RESULT / PROTOCOL_ERROR (400/401/413/429 or malformed/unsafe summary)
  */
@@ -276,9 +278,11 @@ export function summarizeExploratoryTrial({
     transportDurationMs,
   );
   if (scoped) base = summarizeLivenessGates(base, testType, httpStatus, observation);
-  if (identity && observation && base.outcome !== 'SAME_FRAME_DISAGREEMENT'
-    && !['MATCH', 'ENROLL_SUCCESS'].includes(observation.identityOutcome)) {
-    base.outcome = observation.identityOutcome;
+  const observedIdentityOutcome = identity ? observation?.identityOutcome : null;
+  const identitySameFrameDisagreement = observedIdentityOutcome
+    && (base.outcome === 'SAME_FRAME_DISAGREEMENT' || observation.failureCategory === 'SAME_FRAME_DISAGREEMENT');
+  if (observedIdentityOutcome && !['MATCH', 'ENROLL_SUCCESS'].includes(observedIdentityOutcome)) {
+    base.outcome = observedIdentityOutcome;
   }
   const pad = observation?.gates?.passivePad;
   const modelStatus = (submodel) => submodel?.status ?? (pad?.status && pad.status !== 'NOT_RUN' ? 'NOT_OBSERVABLE' : 'NOT_RUN');
@@ -301,11 +305,23 @@ export function summarizeExploratoryTrial({
     outcome = 'PROTOCOL_ERROR';
     stopReason = 'UPSTREAM_PROTOCOL_ERROR';
     stopSource = 'UPSTREAM';
-  } else if (isUpstreamUnavailable) {
+  } else if (isUpstreamUnavailable || observedIdentityOutcome === 'SERVICE_UNAVAILABLE') {
     kind = 'TRIAL_INTERRUPTED';
     overallResult = 'UNKNOWN_RESULT';
     outcome = 'UPSTREAM_UNAVAILABLE';
     stopReason = 'UPSTREAM_UNREACHABLE';
+    stopSource = 'UPSTREAM';
+  } else if (observedIdentityOutcome === 'ABORTED') {
+    kind = 'TRIAL_ABORTED';
+    overallResult = 'ABORTED';
+    outcome = 'ABORTED';
+    stopReason = null;
+    stopSource = 'UPSTREAM';
+  } else if (identitySameFrameDisagreement || observedIdentityOutcome === 'UNKNOWN_RESULT') {
+    kind = 'TRIAL_INTERRUPTED';
+    overallResult = 'UNKNOWN_RESULT';
+    outcome = identitySameFrameDisagreement ? 'SAME_FRAME_DISAGREEMENT' : 'UNKNOWN_RESULT';
+    stopReason = identitySameFrameDisagreement ? 'SAME_FRAME_DISAGREEMENT' : null;
     stopSource = 'UPSTREAM';
   } else if (base.outcome === 'PASS') {
     kind = 'TRIAL';
@@ -320,6 +336,7 @@ export function summarizeExploratoryTrial({
     stopReason = ['GATE_FAILED', 'SAME_FRAME_DISAGREEMENT'].includes(base.outcome) ? base.outcome : null;
     stopSource = 'UPSTREAM';
   }
+  const decidedIdentity = overallResult === 'PASS' || outcome === 'NO_MATCH';
   return {
     ...base,
     kind,
@@ -333,15 +350,16 @@ export function summarizeExploratoryTrial({
     resultScope: RESULT_SCOPE_BY_TEST_TYPE[testType],
     fullLivenessChainCompleted: identity ? observation?.fullLivenessChainCompleted === true
       : (testType === 'A_POSE_CAPTURE' || testType === 'B1_FULL_LIVENESS') && overallResult === 'PASS',
-    failureCategory: scoped
+    failureCategory: identity && outcome === 'SAME_FRAME_DISAGREEMENT' ? outcome : scoped
       ? observation?.failureCategory ?? (isProtocolError || isUpstreamUnavailable ? 'INTERNAL_ERROR' : 'NONE')
       : legacyFailureCategory(observation, publicCode),
     passivePadDetail,
     versions: observation?.versions ?? null,
     ...(identity ? {
-      identityOutcome: observation?.identityOutcome ?? (isUpstreamUnavailable ? 'SERVICE_UNAVAILABLE' : 'UNKNOWN_RESULT'),
-      identityComparisonStatus: observation?.identityComparisonStatus ?? 'NOT_RUN',
-      templateId: opaqueTemplateId(observation?.templateId),
+      identityOutcome: outcome === 'SAME_FRAME_DISAGREEMENT' ? 'UNKNOWN_RESULT'
+        : observedIdentityOutcome ?? (outcome === 'UPSTREAM_UNAVAILABLE' ? 'SERVICE_UNAVAILABLE' : 'UNKNOWN_RESULT'),
+      identityComparisonStatus: decidedIdentity ? observation?.identityComparisonStatus ?? 'NOT_RUN' : 'NOT_RUN',
+      templateId: decidedIdentity ? opaqueTemplateId(observation?.templateId) : null,
     } : {}),
     publicErrorCode: publicCode,
     submitted: true,

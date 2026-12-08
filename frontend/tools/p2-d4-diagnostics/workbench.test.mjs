@@ -1115,10 +1115,12 @@ test('Module B and C reject missing, swapped, or unknown versions against each e
 });
 
 test('Module C identity counts are independent of A/B and exclude comparisons that never ran', () => {
+  const nonDecisions = { ABORTED: 'ABORTED', UNKNOWN_RESULT: 'UNKNOWN_RESULT', SERVICE_UNAVAILABLE: 'UNKNOWN_RESULT' };
   const row = (testType, identityOutcome, extra = {}) => ({
-    testType, module: 'C_ENROLL_VERIFY', identityOutcome,
+    testType, module: 'C_ENROLL_VERIFY', identityOutcome, submitted: true,
     identityComparisonStatus: ['MATCH', 'NO_MATCH'].includes(identityOutcome) ? 'RAN' : 'NOT_RUN',
-    overallResult: ['MATCH', 'ENROLL_SUCCESS'].includes(identityOutcome) ? 'PASS' : 'REJECT', ...extra,
+    overallResult: nonDecisions[identityOutcome] ?? (['MATCH', 'ENROLL_SUCCESS'].includes(identityOutcome) ? 'PASS' : 'REJECT'),
+    ...extra,
   });
   const trials = [
     { testType: 'A_POSE_CAPTURE', overallResult: 'PASS' },
@@ -1150,6 +1152,126 @@ test('Module C identity counts are independent of A/B and exclude comparisons th
   assert.equal(JSON.parse(json).templateEvents[0].kind, 'TEMPLATE_CLEARED');
   const widths = csv.trimEnd().split('\r\n').map((line) => line.split(',').length);
   assert.equal(new Set(widths).size, 1, `CSV header, trial and event row widths differ: ${widths}`);
+});
+
+test('C-R01: Module C post-upload non-decisions remain distinct in receipts, ledger, history and export', async () => {
+  const completedWithoutMatch = (outcome, category = outcome) => {
+    const receipt = {
+      ...makeCReceipt(C2, 'MATCH'), identityOutcome: outcome, failureCategory: category,
+      identityComparisonStatus: 'NOT_RUN', templateId: null,
+    };
+    if (category === 'SAME_FRAME_DISAGREEMENT') receipt.sameFrameComparison.frames[1].directionSignMatches = false;
+    return receipt;
+  };
+  const cases = [
+    [200, makeCReceipt(C1, 'ABORTED'), 'ABORTED', 'ABORTED'],
+    [200, completedWithoutMatch('ABORTED'), 'ABORTED', 'ABORTED'],
+    [200, makeCReceipt(C2, 'UNKNOWN_RESULT'), 'UNKNOWN_RESULT', 'UNKNOWN_RESULT'],
+    [200, completedWithoutMatch('UNKNOWN_RESULT', 'SAME_FRAME_DISAGREEMENT'), 'UNKNOWN_RESULT', 'SAME_FRAME_DISAGREEMENT'],
+    [503, { ...makeCReceipt(C2, 'SERVICE_UNAVAILABLE'), publicErrorCode: 'SERVICE_NOT_READY' }, 'UNKNOWN_RESULT', 'UPSTREAM_UNAVAILABLE'],
+    [200, makeCReceipt(C2, 'MATCH'), 'PASS', 'PASS'],
+    [200, makeCReceipt(C2, 'NO_MATCH'), 'REJECT', 'NO_MATCH'],
+  ];
+  let responseIndex = 0;
+  await withExploratoryBridge({
+    responder: async (req, res) => {
+      if (req.url === `${IDENTITY_UPSTREAM}/clear`) {
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ status: 'NO_TEMPLATE' }));
+        return;
+      }
+      const [status, receipt] = cases[responseIndex++];
+      res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(receipt));
+    },
+  }, async ({ bridge, control, config, readLedger }) => {
+    const page = randomUUID();
+    assert.equal((await control('page', page)).status, 200);
+    const expectedRows = [];
+    const observation = ({ submitted, overallResult, outcome, fullLivenessChainCompleted,
+      identityOutcome, identityComparisonStatus }) => ({
+      submitted, overallResult, outcome, fullLivenessChainCompleted,
+      identityOutcome, identityComparisonStatus,
+    });
+    for (const [status, receipt, overallResult, outcome] of cases) {
+      const started = await control('trial/start', page, cStartHeaders(receipt.testType));
+      assert.equal(started.status, 200);
+      const { activeTrial } = (await started.json()).workbench;
+      const result = await identitySubmit(bridge, page, activeTrial, receipt.testType === C1 ? { replace: 'false' } : {});
+      assert.equal(result.status, status);
+      const { workbenchTrial } = await result.json();
+      const expected = {
+        submitted: true, overallResult, outcome, fullLivenessChainCompleted: receipt.fullLivenessChainCompleted,
+        identityOutcome: receipt.identityOutcome, identityComparisonStatus: receipt.identityComparisonStatus,
+      };
+      assert.deepEqual(observation(workbenchTrial), expected, `${receipt.testType}: ${outcome}`);
+      expectedRows.push(expected);
+      if (status === 503) assert.equal((await fetch(`${bridge.origin}/bridge/diag/health`)).status, 200);
+    }
+    const { workbench } = await config();
+    assert.deepEqual(workbench.trials.map(observation), expectedRows);
+    const { rows } = await readLedger();
+    assert.deepEqual(rows.filter((row) => ['TRIAL', 'TRIAL_ABORTED', 'TRIAL_INTERRUPTED'].includes(row.kind)).map((row) => {
+      const expectedKind = row.overallResult === 'ABORTED' ? 'TRIAL_ABORTED'
+        : row.overallResult === 'UNKNOWN_RESULT' ? 'TRIAL_INTERRUPTED' : 'TRIAL';
+      assert.equal(row.kind, expectedKind);
+      return observation(row);
+    }), expectedRows);
+    const exported = await (await fetch(`${bridge.origin}/bridge/workbench/export?format=json`)).json();
+    assert.deepEqual(exported.trials.map(observation), expectedRows);
+    const { stats } = exported;
+    assert.equal(stats.submittedTrials, 7);
+    assert.equal(stats.decidedTrials, 2);
+    assert.equal(stats.rejectCount, 1);
+    assert.equal(stats.abortedCount, 2);
+    assert.equal(stats.sameFrameDisagreementCount, 1);
+    assert.equal(stats.identityStats.verifyComparedCount, 2);
+    assert.equal(stats.identityStats.verifyMatchRate, 0.5);
+    assert.equal(stats.identityStats.unknownResultCount, 2);
+    assert.equal(stats.identityStats.serviceUnavailableCount, 1);
+  });
+});
+
+test('C-R01: contradictory history cannot add a comparison or make unconfirmed counts negative', () => {
+  const row = (identityOutcome, extra) => ({
+    testType: C2, submitted: true, identityOutcome, identityComparisonStatus: 'RAN',
+    overallResult: 'REJECT', outcome: 'NO_MATCH', ...extra,
+  });
+  const trials = [
+    row('NO_MATCH', { outcome: 'SAME_FRAME_DISAGREEMENT' }),
+    row('NO_MATCH', { failureCategory: 'SAME_FRAME_DISAGREEMENT' }),
+    row('MATCH', { overallResult: 'UNKNOWN_RESULT', outcome: 'UPSTREAM_UNAVAILABLE' }),
+    row('NO_MATCH', { submitted: false }),
+    row('NO_MATCH', { identityComparisonStatus: 'NOT_RUN' }),
+    row('ABORTED', { overallResult: 'INTERRUPTED', outcome: 'INTERRUPTED', stopReason: 'BRIDGE_INTERRUPTED' }),
+  ];
+  const { identityStats } = computeWorkbenchStats(trials);
+  assert.equal(identityStats.verifyComparedCount, 0);
+  assert.equal(identityStats.verifyNotRunCount, trials.length);
+  assert.equal(identityStats.verifyMatchRate, null);
+  assert.equal(identityStats.interruptedCount, 1);
+  assert.equal(identityStats.unknownResultCount, 2);
+  assert.equal(identityStats.serviceUnavailableCount, 1);
+  assert.equal(computeWorkbenchStats([trials.at(-1)]).identityStats.unknownResultCount, 0);
+
+  const legacy = [
+    row('ABORTED', { outcome: 'ABORTED', failureCategory: 'ABORTED' }),
+    row('UNKNOWN_RESULT', { outcome: 'UNKNOWN_RESULT', failureCategory: 'UNKNOWN_RESULT' }),
+    row('NO_MATCH', { outcome: 'SAME_FRAME_DISAGREEMENT', failureCategory: 'SAME_FRAME_DISAGREEMENT' }),
+    row('SERVICE_UNAVAILABLE', { outcome: 'UPSTREAM_UNAVAILABLE', failureCategory: 'INTERNAL_ERROR' }),
+    row('UNKNOWN_RESULT', { outcome: 'PROTOCOL_ERROR', failureCategory: 'INTERNAL_ERROR' }),
+  ];
+  const { trials: projected, stats } = JSON.parse(formatSanitizedExport({}, legacy, 'json'));
+  assert.deepEqual(projected.map(({ overallResult, outcome, identityOutcome }) => [overallResult, outcome, identityOutcome]), [
+    ['ABORTED', 'ABORTED', 'ABORTED'],
+    ['UNKNOWN_RESULT', 'UNKNOWN_RESULT', 'UNKNOWN_RESULT'],
+    ['UNKNOWN_RESULT', 'SAME_FRAME_DISAGREEMENT', 'UNKNOWN_RESULT'],
+    ['UNKNOWN_RESULT', 'UPSTREAM_UNAVAILABLE', 'SERVICE_UNAVAILABLE'],
+    ['UNKNOWN_RESULT', 'PROTOCOL_ERROR', 'UNKNOWN_RESULT'],
+  ]);
+  assert(projected.every((row) => row.submitted && row.identityComparisonStatus === 'NOT_RUN'));
+  assert.deepEqual(projected.map((row) => row.failureCategory), legacy.map((row) => row.failureCategory));
+  assert.equal(stats.decidedTrials, 0);
+  assert.equal(stats.rejectCount, 0);
+  assert.equal(stats.identityStats.verifyComparedCount, 0);
 });
 
 test('Module C is locked in PREREGISTERED and browser requests cannot override session or category', async () => {
