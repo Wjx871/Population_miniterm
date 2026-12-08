@@ -22,9 +22,29 @@
 
 Chrome 的左转与右转流程各核对 6/6 张重新解码、重新推理、释放且字节与实际 multipart 一致的 JPEG。左转夹具五项 `PASS`；右转夹具顺序为 `PASS / FAIL / NOT_RUN / NOT_RUN / NOT_RUN`。独立断裂用例保留一帧后模拟单脸瞬移，`1 → 0` 清空，未上传且 Worker 已释放。该轮浏览器后台的 10 次连接试图被拒绝代理拦截，未转发。
 
+## walker 个人 Windows 接入：P2-OPS.1
+
+Windows 与 Azure `yixun-face-auth` 均须在已授权的同一 tailnet 中在线；Windows 保持 Clash Verge / Mihomo TUN 和现有代理设置，不选用 Tailscale Exit Node。默认连接 Azure 的 Tailscale IPv4 `100.105.79.96:22`，不依赖 MagicDNS。PowerShell 从仓库根执行（各 SSH 窗口独立初始化）：
+
+```powershell
+$diagUser = Read-Host 'Azure SSH 用户名'
+$diagConnection = & .\scripts\windows\get-walker-azure-ssh.ps1 -UserName $diagUser
+$diagSshExe = $diagConnection.Ssh
+$diagSsh = $diagConnection.Options
+$diagPeer = $diagConnection.Target
+```
+
+辅助脚本只读取本机身份文件路径及 `known_hosts` 中已验证的公网 IP 记录。它先核对唯一 Ed25519 指纹，再以 `HostKeyAlias=20.247.49.90` 将私网和公网都绑定到同一记录。实际 SSH/SCP 保持 `StrictHostKeyChecking=yes`，禁用其他 SSH 配置和自动更新主机密钥；不创建私网的 `known_hosts` 条目，也不执行 `ssh-keyscan`。指纹不符或记录缺失立即停止，交由运维复核。
+
+- 连接诊断：运行 `tailscale status`、`tailscale ping --c=5 --until-direct=false 100.105.79.96`、`tailscale netcheck`，以及 `Find-NetRoute -RemoteIPAddress 100.105.79.96`；若 Tailscale 不在 PATH，使用已安装目录中的 `tailscale.exe`。期望私网 `/32` 路由走 Tailscale。`ping` 的 `via DERP(hkg)` 是中继，`via <IP>:<port>` 是直连；开连或 WLAN 重连后两者可能切换，不能仅凭 `netcheck` 推断 Azure 路径。首选短时复测私网 `22`，无需为中继修改 Clash 或放开整个 `100.64.0.0/10`。
+- 若 tailnet 离线或私网 `22` 持续不可达，先核对两端在线与路由。只有确需回退且既有 Azure 公网 SSH 白名单仍适用时，才在每个相关窗口把辅助脚本调用改为 `-UserName $diagUser -PublicFallback`，显式选择 `20.247.49.90`；辅助脚本从不自动切换。主机指纹错误不是回退理由。运维接入切换不授予任何真人采集或传输权限；使用的实际路径必须已获本轮书面放行。
+- 诊断仍只转发本机 `127.0.0.1:8879` 至 Azure `127.0.0.1:8879`；P2-C 单独使用 `127.0.0.1:18870` 至 Azure `127.0.0.1:8870`。不在 Tailscale 地址或公网监听推理端口。P2-OPS.1 已验证重连同一 WLAN 后无需改 NSG 即可恢复私网 SSH，且私网 `8870/8879` 未开放；VM 重启恢复留待下次正常 Azure 关机、开机周期验证，不为本轮专门重启。
+
 ## 仅在获书面放行后：远端准备与本机隧道
 
 在 Windows PowerShell 5.1，从本仓库根运行。先填写本轮书面批准的诊断源码完整提交 SHA；模块 C 的 `diag_server.py` 在启动时依赖同一提交的 `identity_matcher.py`。以下命令从单个冻结提交提取四份指定的源码，逐份核对原始 Git 文件对象，并输出提交与四行 SHA-256，供远端启动前及停机后核验。`ssh-keygen -F` 只查已存的固定记录；出现不一致或未知主机时停止。不上传临时 ZIP、模型、令牌或样本，不开放额外公网端口。
+
+先在本窗口执行上一节的 SSH 初始化，再运行下列命令。
 
 ```powershell
 $diagCommit = '<填写本轮获准的完整小写提交 SHA>'
@@ -50,20 +70,11 @@ $diagHashes = for ($i = 0; $i -lt $diagNames.Count; $i++) {
 "Frozen diagnostic commit: $diagCommit"
 $diagHashes
 
-$diagHost = '20.247.49.90'
-$diagPeer = "azureuser@$diagHost"
-$diagKey = Join-Path $env:USERPROFILE '.ssh/yixun_azure_ed25519'
-$diagHosts = Join-Path $env:USERPROFILE '.ssh/known_hosts'
-$diagEd = @(ssh-keygen -F $diagHost -f $diagHosts | Where-Object { $_ -match ' ssh-ed25519 ' })
-if ($diagEd.Count -ne 1) { throw 'Unexpected Ed25519 records' }
-$stamp = $diagEd | ssh-keygen -lf -
-if ($LASTEXITCODE -ne 0 -or $stamp -notmatch '(^|\s)SHA256:Ap0EyLD8gSqbjC6f/bBFvLrOSzG4L1\+VMMnK5YvR978(\s|$)') { throw 'SSH fingerprint mismatch' }
-$diagSsh = @('-i',$diagKey,'-o','IdentitiesOnly=yes','-o','StrictHostKeyChecking=yes','-o','HostKeyAlgorithms=ssh-ed25519','-o',"UserKnownHostsFile=$diagHosts")
-ssh @diagSsh $diagPeer 'mkdir -p "$HOME/p2-d4-stage/tools" && mkdir -m 0755 "$HOME/p2-d4-stage/tools/p2_d4_diagnostics"'
+& $diagSshExe @diagSsh $diagPeer 'mkdir -p "$HOME/p2-d4-stage/tools" && mkdir -m 0755 "$HOME/p2-d4-stage/tools/p2_d4_diagnostics"'
 if ($LASTEXITCODE -ne 0) { throw 'Could not prepare tool-only stage' }
-scp @diagSsh @diagTools "${diagPeer}:p2-d4-stage/tools/p2_d4_diagnostics/"
+scp.exe @diagSsh @diagTools "${diagPeer}:p2-d4-stage/tools/p2_d4_diagnostics/"
 if ($LASTEXITCODE -ne 0) { throw 'Tool transfer failed' }
-ssh @diagSsh $diagPeer
+& $diagSshExe @diagSsh $diagPeer
 ```
 
 在经严格核验的 Linux SSH 会话中启动一次性容器。将下例 `SHA256` 之间的占位行替换为**本机从批准提交导出时输出的四行 SHA-256**，按原顺序粘贴。目录必须恰好包含四份常规源码文件，无符号链接、隐藏文件或其他额外内容；清单或散列不符立即停止。另核对 `models`、`manifest.json` 与已验收 P2-C 的散列，检查 `8879` 不在监听。示例暂存目录已存在时，改用新批准的只含源码目录并同步替换路径，不覆盖旧目录。用已就绪镜像而非拉取新镜像；容器采用 host 网络只是为了将进程直接绑定宿主 `127.0.0.1:8879`，禁止以 `0.0.0.0` 或 Docker 公网端口发布代替。不要启动正式 `yixun-face-auth-p2-c` 容器。
@@ -115,7 +126,7 @@ unset FACE_DIAG_TOKEN
 保持诊断进程前台运行，在第二个已用上述指纹步骤校验的本机 PowerShell 窗口建立独立隧道。核查本地 8879 仅由这条 SSH 进程在 `127.0.0.1` 监听，不使用 `-g`。远端 `ss` 只能发现诊断监听 `127.0.0.1:8879`；其他服务不得因此改变。
 
 ```powershell
-ssh @diagSsh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8879:127.0.0.1:8879 $diagPeer
+& $diagSshExe @diagSsh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8879:127.0.0.1:8879 $diagPeer
 ```
 
 在第三个本机 PowerShell 窗口，从项目根启动 bridge。令牌在本机桥接进程存活时留在环境与进程内存；退出后取消该环境变量，不承诺擦除运行时不可变字符串的底层副本。

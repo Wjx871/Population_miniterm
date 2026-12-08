@@ -101,33 +101,18 @@ v2 校验覆盖 LF 原始字节冻结、四种范围及显式可选组、S1 的�
 
 ### 7.1 固定主机密钥与本地端口
 
+从仓库根执行。walker 个人接入默认使用 Tailscale 私网 `100.105.79.96`；只有公网路径另有本轮许可、现有公网白名单适用时，才可显式传入 `-PublicFallback`。前置条件、指纹及诊断步骤见 [P2-OPS.1 接入手册](p2-d4-diagnostics-sop.md#walker-个人-windows-接入p2-ops1)。本节的真人传输准入不因接入方式调整而改变。
+
 ```powershell
 if ($PSVersionTable.PSEdition -ne 'Desktop' -or $PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -ne 1) {
     throw 'Require Windows PowerShell 5.1'
 }
 $ErrorActionPreference = 'Stop'
-$p2dHost = '20.247.49.90'
-$p2dTarget = 'azureuser@' + $p2dHost
-$p2dSsh = (Get-Command ssh.exe -CommandType Application).Source
-$p2dKeygen = (Get-Command ssh-keygen.exe -CommandType Application).Source
-$p2dKey = Join-Path $env:USERPROFILE '.ssh\yixun_azure_ed25519'
-$p2dKnown = Join-Path $env:USERPROFILE '.ssh\known_hosts'
-$p2dFingerprint = 'SHA256:Ap0EyLD8gSqbjC6f/bBFvLrOSzG4L1+VMMnK5YvR978'
-if (!(Test-Path -LiteralPath $p2dKey -PathType Leaf) -or !(Test-Path -LiteralPath $p2dKnown -PathType Leaf)) {
-    throw 'Missing approved SSH identity or known_hosts'
-}
-$p2dFound = @(& $p2dKeygen -F $p2dHost -f $p2dKnown)
-if ($LASTEXITCODE -ne 0) { throw 'Host key not found' }
-$p2dEd = @($p2dFound | Where-Object { $_ -cmatch '^\S+\s+ssh-ed25519\s+\S+(?:\s|$)' })
-if ($p2dEd.Count -ne 1) { throw 'Require exactly one approved Ed25519 host key' }
-$p2dKeyLine = @($p2dEd | & $p2dKeygen -l -f - -E sha256)
-if ($LASTEXITCODE -ne 0 -or $p2dKeyLine.Count -ne 1 -or ($p2dKeyLine[0] -split '\s+')[1] -cne $p2dFingerprint) {
-    throw 'Ed25519 fingerprint mismatch'
-}
-$p2dStrict = @('-F', 'NUL', '-p', '22', '-T', '-i', $p2dKey,
-    '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'IdentitiesOnly=yes',
-    '-o', 'HostKeyAlgorithms=ssh-ed25519', '-o', 'GlobalKnownHostsFile=NUL',
-    '-o', ('UserKnownHostsFile=' + $p2dKnown), '-o', 'UpdateHostKeys=no', '-o', 'ConnectTimeout=10')
+$p2dUser = Read-Host 'Azure SSH 用户名'
+$p2dConnection = & .\scripts\windows\get-walker-azure-ssh.ps1 -UserName $p2dUser
+$p2dTarget = $p2dConnection.Target
+$p2dSsh = $p2dConnection.Ssh
+$p2dStrict = @($p2dConnection.Options) + '-T'
 function Invoke-P2DRemote([string]$CommandText) {
     $CommandText | & $p2dSsh @p2dStrict $p2dTarget 'sed ''s/\r$//'' | bash -s'
     if ($LASTEXITCODE -ne 0) { throw 'P2-D remote check failed' }

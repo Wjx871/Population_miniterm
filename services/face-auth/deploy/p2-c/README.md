@@ -17,10 +17,13 @@ docker compose -f docker-compose.yml up -d --pull never --no-build
 docker inspect --format '{{.Image}}' yixun-face-auth-p2-c
 ```
 
-端口只绑定云端宿主的 127.0.0.1:8870。需核查回环连通性时，先验证 known_hosts 中该主机的 Ed25519 指纹确为 SHA256:Ap0EyLD8gSqbjC6f/bBFvLrOSzG4L1+VMMnK5YvR978，再从 Windows 用 PowerShell 建立临时隧道。探针同分析服务一样需要令牌；无令牌返回 401 可核实隧道连通，授权 /health 和 /ready 实测在云端读取本地 0600 凭证完成。结束隧道后不保留本地监听。
+端口只绑定云端宿主的 `127.0.0.1:8870`。以下为 walker 个人 Windows 接入示例，从仓库根运行。辅助脚本默认选 Tailscale 私网，复用已核验的 Ed25519 主机记录并保持严格校验；获准时可按 [P2-OPS.1 接入手册](../../../../doc/course/face-auth/p2-d4-diagnostics-sop.md#walker-个人-windows-接入p2-ops1) 显式回退至公网。探针同分析服务一样需要令牌；无令牌返回 401 可核实隧道连通，授权 /health 和 /ready 实测在云端读取本地 0600 凭证完成。结束隧道后不保留本地监听。
 
 ```powershell
-ssh -i "$env:USERPROFILE\.ssh\yixun_azure_ed25519" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o HostKeyAlgorithms=ssh-ed25519 -o "UserKnownHostsFile=$env:USERPROFILE\.ssh\known_hosts" -o ExitOnForwardFailure=yes -N -L 127.0.0.1:18870:127.0.0.1:8870 azureuser@20.247.49.90
+$p2cUser = Read-Host 'Azure SSH 用户名'
+$p2cConnection = & .\scripts\windows\get-walker-azure-ssh.ps1 -UserName $p2cUser
+$p2cSsh = $p2cConnection.Options
+& $p2cConnection.Ssh @p2cSsh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:18870:127.0.0.1:8870 $p2cConnection.Target
 ```
 
 测试和核查只输出脱敏回执；禁止对正式容器做含环境变量的全量 inspect、展示 Compose 渲染配置、记录请求体或记录模型输出向量。临时故障容器使用独立路径和回环端口；正式 models/ 挂载始终为只读。
