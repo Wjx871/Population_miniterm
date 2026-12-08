@@ -54,10 +54,12 @@ const STOP_REASON_ALLOWLIST = new Set([
   'OPERATOR_CLOSED_SESSION',
   'CLIENT_AUTO_DIRECTION_CONTRADICTION',
   'CLIENT_GATE_FAILED',
+  'CLIENT_REVIEW_FAILED',
   'CLIENT_TIMEOUT',
   'CLIENT_INTERRUPTED',
   'BRIDGE_INTERRUPTED',
   'UPSTREAM_UNREACHABLE',
+  'UPSTREAM_PROTOCOL_ERROR',
   'BYSTANDER_OR_UNAUTHORIZED_SUBJECT',
   'SECURITY_BOUNDARY_VIOLATION',
   'ASSET_INTEGRITY_MISMATCH',
@@ -73,7 +75,8 @@ const STOP_PHASE_ALLOWLIST = new Set([
   'IDLE', 'STARTING', 'CAPTURE', 'FRONT', 'TURN', 'RETURN', 'REVIEWING', 'CONFIRM', 'SUBMIT', 'SESSION',
 ]);
 const OUTCOME_ALLOWLIST = new Set([
-  'PASS', 'GATE_FAILED', 'SAME_FRAME_DISAGREEMENT', 'ABORTED', 'INTERRUPTED', 'UNKNOWN_RESULT',
+  'PASS', 'GATE_FAILED', 'SAME_FRAME_DISAGREEMENT', 'ABORTED', 'INTERRUPTED',
+  'UNKNOWN_RESULT', 'UPSTREAM_UNAVAILABLE', 'PROTOCOL_ERROR',
 ]);
 const MODULE_ALLOWLIST = new Set(Object.values(CONSOLE_MODULES));
 
@@ -148,17 +151,28 @@ function summarizeBucket(rows) {
   let submitted = 0;
   let pass = 0;
   let reject = 0;
+  let gateFailed = 0;
+  let sameFrameDisagreement = 0;
   let aborted = 0;
   let interrupted = 0;
   let unknownResult = 0;
+  let upstreamUnavailable = 0;
+  let protocolError = 0;
   const durations = [];
   for (const row of rows) {
     if (row.submitted) submitted++;
     if (row.overallResult === 'PASS') pass++;
-    else if (row.overallResult === 'REJECT') reject++;
-    else if (row.overallResult === 'ABORTED') aborted++;
+    else if (row.overallResult === 'REJECT') {
+      reject++;
+      if (row.outcome === 'SAME_FRAME_DISAGREEMENT') sameFrameDisagreement++;
+      else gateFailed++;
+    } else if (row.overallResult === 'ABORTED') aborted++;
     else if (row.overallResult === 'INTERRUPTED') interrupted++;
-    else unknownResult++;
+    else {
+      unknownResult++;
+      if (row.outcome === 'PROTOCOL_ERROR') protocolError++;
+      else if (row.outcome === 'UPSTREAM_UNAVAILABLE') upstreamUnavailable++;
+    }
     if (Number.isFinite(row.transportDurationMs) && row.transportDurationMs >= 0) {
       durations.push(row.transportDurationMs);
     }
@@ -181,9 +195,13 @@ function summarizeBucket(rows) {
     decidedTrials: decided,
     passCount: pass,
     rejectCount: reject,
+    gateFailedCount: gateFailed,
+    sameFrameDisagreementCount: sameFrameDisagreement,
     abortedCount: aborted,
     interruptedCount: interrupted,
     unknownResultCount: unknownResult,
+    upstreamUnavailableCount: upstreamUnavailable,
+    protocolErrorCount: protocolError,
     unconfirmedCount: unconfirmed,
     decidedPassRate: decided > 0 ? Number((pass / decided).toFixed(4)) : null,
     decidedPassDenominator: decided,

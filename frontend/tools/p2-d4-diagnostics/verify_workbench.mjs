@@ -88,20 +88,26 @@ async function verify(screenshotDir) {
   const token = randomBytes(32).toString('base64url');
   const fixture = await startFixture(token);
   let bridge;
+  let r03Bridge;
+  let r01ReviewBridge;
+  let r01CaptureBridge;
   let proxy;
   let browser;
   const screenshots = [];
 
   try {
     bridge = await startDiagnosticsBridge({ port: 0, upstream: fixture.url, token, mode: 'exploratory', allowCamera: false });
+    r03Bridge = await startDiagnosticsBridge({ port: 0, upstream: fixture.url, token, mode: 'exploratory', allowCamera: false });
+    r01ReviewBridge = await startDiagnosticsBridge({ port: 0, upstream: fixture.url, token, mode: 'exploratory', allowCamera: false });
+    r01CaptureBridge = await startDiagnosticsBridge({ port: 0, upstream: fixture.url, token, mode: 'exploratory', allowCamera: false });
     proxy = await rejectProxy();
-    const loopback = new URL(bridge.origin);
+    const allowedHosts = [bridge, r03Bridge, r01ReviewBridge, r01CaptureBridge].map((b) => new URL(b.origin).host);
     browser = await chromium.launch({
       channel: 'chrome',
       headless: true,
       args: [
         `--proxy-server=${proxy.origin}`,
-        `--proxy-bypass-list=<-loopback>;${loopback.host}`,
+        `--proxy-bypass-list=<-loopback>;${allowedHosts.join(';')}`,
         '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
         '--disable-background-networking',
         '--disable-quic',
@@ -222,7 +228,151 @@ async function verify(screenshotDir) {
     await expect(page.locator('#session-status-badge')).toContainText('CLOSED');
     assert(await page.locator('#start').isDisabled());
 
-    // 7. Zero storage / zero camera / zero external / zero token exposure
+    // 7. Additional targeted browser regressions for R01 / R03-2 / R03-3 on fresh isolated sessions
+    // 7a. R03-2 + R03-3: cancel-then-immediate-start (stale abort/config immune) + pre-upload review failure (ABORTED, not UNKNOWN_RESULT)
+    let r03Results;
+    {
+      const r03Context = await browser.newContext({ viewport: { width: 1280, height: 900 }, serviceWorkers: 'block', acceptDownloads: false });
+      const r03AnalyzeCalls = [];
+      r03Context.on('request', (req) => {
+        const u = new URL(req.url());
+        if (u.origin === r03Bridge.origin && req.method() === 'POST' && u.pathname === '/bridge/diag/analyze') {
+          r03AnalyzeCalls.push(req.url());
+        }
+      });
+      await r03Context.route('**/*', (route) => (
+        new URL(route.request().url()).origin === r03Bridge.origin ? route.continue() : route.abort('blockedbyclient')
+      ));
+      const p = await r03Context.newPage();
+      await p.goto(r03Bridge.origin);
+
+      // R03-2: Hold first trial/abort response briefly while user cancels and immediately clicks start
+      let delayedOnce = false;
+      await p.route('**/bridge/workbench/trial/abort', async (route) => {
+        if (!delayedOnce) {
+          delayedOnce = true;
+          await new Promise((r) => setTimeout(r, 250));
+        }
+        await route.continue();
+      });
+      await p.locator('#dir-left').click();
+      await p.locator('#start').click();
+      await p.waitForFunction(() => document.querySelector('#trial-state')?.textContent === 'CAPTURING', null, { timeout: 15_000 });
+      await p.locator('#cancel').click();
+      // Immediately start next trial before delayed abort response arrives
+      await p.locator('#start').click();
+      await waitState(p, 'CONFIRM');
+      await p.locator('#confirm').click();
+      await waitState(p, 'RESULT');
+      await expect(p.locator('#result-overall-badge')).toContainText('PASS');
+      await expect(p.locator('#history-tbody tr.history-row')).toHaveCount(2);
+
+      // R03-3: Inject pre-upload review failure (createImageBitmap throws during REVIEWING)
+      await p.locator('#dir-left').click();
+      await p.locator('#start').click();
+      await waitState(p, 'CONFIRM');
+      const analyzeCountBeforeReviewFail = r03AnalyzeCalls.length;
+      await p.evaluate(() => {
+        const real = globalThis.createImageBitmap;
+        globalThis.__restoreBitmap = () => { globalThis.createImageBitmap = real; };
+        globalThis.createImageBitmap = async () => { throw new Error('INJECTED_REVIEW_DECODE_FAILURE'); };
+      });
+      await p.locator('#confirm').click();
+      await expect(p.locator('#history-tbody tr.history-row')).toHaveCount(3);
+      await expect(p.locator('#result-overall-badge')).toContainText('ABORTED');
+      await expect(p.locator('#result-card')).toContainText('CLIENT_REVIEW_FAILED');
+      assert.equal(r03AnalyzeCalls.length, analyzeCountBeforeReviewFail, 'R03_REVIEW_FAILURE_MUST_NOT_UPLOAD');
+
+      // Restore decode and confirm Bridge trial lock was cleanly released -> next trial succeeds
+      await p.evaluate(() => globalThis.__restoreBitmap());
+      await runSyntheticTrial(p, 'TURN_LEFT', 'PASS');
+      await expect(p.locator('#history-tbody tr.history-row')).toHaveCount(4);
+
+      const r03Ledger = await readFile(join(tempEvidenceRoot, 'yixun', 'p2-d4-evidence', r03Bridge.evidenceId), 'utf8');
+      const r03Rows = r03Ledger.trim().split('\n').map((l) => JSON.parse(l));
+      assert(r03Rows.some((r) => r.kind === 'TRIAL_ABORTED' && r.stopReason === 'CLIENT_REVIEW_FAILED' && r.submitted === false && r.overallResult === 'ABORTED'));
+      r03Results = { cancelThenImmediateStartPass: true, preUploadReviewFailureAbortedCleanly: true, nextTrialAfterReviewFailPass: true };
+      await r03Context.close();
+    }
+
+    // 7b. R01-a: Multi-face detected during post-encode JPEG review refuses upload and security-locks session
+    {
+      const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 }, serviceWorkers: 'block', acceptDownloads: false });
+      const uploadCalls = [];
+      ctx.on('request', (req) => {
+        const u = new URL(req.url());
+        if (u.origin === r01ReviewBridge.origin && req.method() === 'POST' && u.pathname === '/bridge/diag/analyze') uploadCalls.push(req.url());
+      });
+      await ctx.route('**/*', (route) => (
+        new URL(route.request().url()).origin === r01ReviewBridge.origin ? route.continue() : route.abort('blockedbyclient')
+      ));
+      const p = await ctx.newPage();
+      await p.goto(r01ReviewBridge.origin);
+      await p.locator('#dir-left').click();
+      await p.locator('#start').click();
+      await waitState(p, 'CONFIRM');
+
+      // Hook newly created review Worker so its detect response reports faceCount: 2
+      await p.evaluate(() => {
+        const OrigWorker = globalThis.Worker;
+        globalThis.Worker = class HookedWorker extends OrigWorker {
+          set onmessage(fn) {
+            if (typeof fn !== 'function') { super.onmessage = fn; return; }
+            super.onmessage = (event) => {
+              if (event?.data?.value && typeof event.data.value.faceCount === 'number') {
+                const patched = {
+                  ...event.data,
+                  value: { faceCount: 2, bbox: null, rawPose: null, quality: { ok: false, code: 'MULTI_FACE' } },
+                };
+                fn({ data: patched });
+                return;
+              }
+              fn(event);
+            };
+          }
+          get onmessage() { return super.onmessage; }
+        };
+      });
+      await p.locator('#confirm').click();
+      await expect(p.locator('#session-status-badge')).toContainText('LOCKED');
+      await expect(p.locator('#session-status')).toContainText('BYSTANDER_OR_UNAUTHORIZED_SUBJECT');
+      assert(await p.locator('#start').isDisabled());
+      assert.equal(uploadCalls.length, 0, 'R01_REVIEW_MULTIFACE_MUST_NOT_UPLOAD');
+      const revLedger = await readFile(join(tempEvidenceRoot, 'yixun', 'p2-d4-evidence', r01ReviewBridge.evidenceId), 'utf8');
+      const revRows = revLedger.trim().split('\n').map((l) => JSON.parse(l));
+      assert(revRows.some((r) => r.kind === 'TRIAL_ABORTED' && r.stopReason === 'BYSTANDER_OR_UNAUTHORIZED_SUBJECT' && r.stopPhase === 'REVIEWING'));
+      assert(revRows.some((r) => r.kind === 'SESSION_CLOSED' && r.status === 'LOCKED' && r.reason === 'BYSTANDER_OR_UNAUTHORIZED_SUBJECT'));
+      await ctx.close();
+    }
+
+    // 7c. R01-b: Real MediaPipe 0.10.35 Worker + synthetic 2-face input automatically triggers security lock during capture
+    {
+      const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 }, serviceWorkers: 'block', acceptDownloads: false });
+      const uploadCalls = [];
+      ctx.on('request', (req) => {
+        const u = new URL(req.url());
+        if (u.origin === r01CaptureBridge.origin && req.method() === 'POST' && u.pathname === '/bridge/diag/analyze') uploadCalls.push(req.url());
+      });
+      await ctx.route('**/*', (route) => (
+        new URL(route.request().url()).origin === r01CaptureBridge.origin ? route.continue() : route.abort('blockedbyclient')
+      ));
+      const p = await ctx.newPage();
+      await p.goto(r01CaptureBridge.origin);
+      await p.locator('#scenario').selectOption('multi-face');
+      await p.locator('#start').click();
+      await expect(p.locator('#session-status-badge')).toContainText('LOCKED', { timeout: 20_000 });
+      await expect(p.locator('#session-status')).toContainText('BYSTANDER_OR_UNAUTHORIZED_SUBJECT');
+      assert(await p.locator('#start').isDisabled());
+      assert.equal(uploadCalls.length, 0, 'R01_CAPTURE_MULTIFACE_MUST_NOT_UPLOAD');
+      await expect.poll(() => p.workers().length, { timeout: 2000 }).toBe(0);
+      const capLedger = await readFile(join(tempEvidenceRoot, 'yixun', 'p2-d4-evidence', r01CaptureBridge.evidenceId), 'utf8');
+      const capRows = capLedger.trim().split('\n').map((l) => JSON.parse(l));
+      assert(capRows.some((r) => r.kind === 'TRIAL_ABORTED' && r.stopReason === 'BYSTANDER_OR_UNAUTHORIZED_SUBJECT'));
+      assert(capRows.some((r) => r.kind === 'SESSION_CLOSED' && r.status === 'LOCKED' && r.reason === 'BYSTANDER_OR_UNAUTHORIZED_SUBJECT'));
+      await ctx.close();
+    }
+
+    // 8. Zero storage / zero camera / zero external / zero token exposure
     const storage = await page.evaluate(async () => ({
       localStorage: localStorage.length,
       sessionStorage: sessionStorage.length,
@@ -259,6 +409,11 @@ async function verify(screenshotDir) {
       modulesChecked: ['A_POSE_CAPTURE', 'B_LIVENESS', 'C_ENROLL_VERIFY', 'D_FULL_AUTH_FLOW'],
       reloadVerified: true,
       sessionCloseVerified: true,
+      targetedRegressions: {
+        ...r03Results,
+        r01PostEncodeReviewMultiFaceLock: true,
+        r01LiveCaptureMultiFaceAutoLock: true,
+      },
       storage,
       externalRequests: 0,
       pageErrors: 0,
@@ -269,7 +424,7 @@ async function verify(screenshotDir) {
     else process.env.LOCALAPPDATA = previousLocalAppData;
     try { await browser?.close(); } finally {
       try { await proxy?.close(); } finally {
-        try { await bridge?.close(); } finally {
+        try { await Promise.allSettled([bridge?.close(), r03Bridge?.close(), r01ReviewBridge?.close(), r01CaptureBridge?.close()]); } finally {
           await fixture.close();
           await rm(tempEvidenceRoot, { recursive: true, force: true }).catch(() => {});
         }

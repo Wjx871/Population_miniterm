@@ -101,9 +101,9 @@ try {
 | 验证项 | 命令（在 `frontend/` 执行） | 结果 |
 | --- | --- | --- |
 | 严格预注册模式回归（D.4 v3） | `node --test tools/p2-d4-diagnostics/diag-evidence.test.mjs` | 15/15 通过，0 失败，退出 0 |
-| 自由调试工作台专项单测（A/B/C） | `node --test tools/p2-d4-diagnostics/workbench.test.mjs` | 8/8 通过，0 失败，退出 0（含 v2 归档回执 SHA-256 逐字节校验） |
+| 自由调试工作台专项单测（A/B/C + R01/R02/R03） | `node --test tools/p2-d4-diagnostics/workbench.test.mjs` | 14/14 通过，0 失败，退出 0（覆盖多人安全锁纵深防御、独立上游在途保护与健康恢复、四类非通过结果分离、TTL 到期/启动确认丢失及 v2 归档回执 SHA-256 校验） |
 | 严格模式 Chrome 合成端到端 | `node tools/p2-d4-diagnostics/verify_d4_diagnostics.mjs` | PASS，0 外联 / 0 相机 / 0 存储 / 0 令牌泄露 / 0 报错，退出 0 |
-| 自由调试工作台 Chrome 合成端到端 | `node tools/p2-d4-diagnostics/verify_workbench.mjs` | PASS（右转 REJECT → 取消 ABORTED → 连续两次左转 PASS，4 试次、4 模块导航、筛选/详情/重载/关闭全通），退出 0 |
+| 自由调试工作台 Chrome 合成端到端 | `node tools/p2-d4-diagnostics/verify_workbench.mjs` | PASS（主流程 4 试次 + 模块 A/B/C/D 导航/筛选/详情/重载/关闭 + R01 采集期与编码复核期双重多人安全锁 + R03 取消即启与复核失败收口），退出 0 |
 | 前端既有单测回归 | `npm.cmd run test:unit` | 265/265 通过，0 失败，退出 0 |
 | 生产构建产物隔离 | `npm.cmd run build -- --outDir D:/CodexTemp/p2-d4-workbench-dist-check` | Vite 构建通过，产物中 0 工作台脚本、0 `.wasm`、0 `.task` |
 

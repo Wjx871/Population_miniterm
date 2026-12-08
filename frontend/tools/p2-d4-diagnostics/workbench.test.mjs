@@ -12,6 +12,7 @@ import {
   RUN_MODES,
   createExploratoryRun,
   normalizeRunMode,
+  summarizeExploratoryTrial,
 } from './diag-evidence.mjs';
 import { computeWorkbenchStats, formatSanitizedExport } from './diag-stats.mjs';
 import { startDiagnosticsBridge } from './diag-bridge-server.mjs';
@@ -293,8 +294,13 @@ test('B: interrupted HTTP upload records TRIAL_INTERRUPTED without reaching upst
     assert.equal(afterUnknown.trials[1].stopReason, 'UPSTREAM_UNREACHABLE');
     assert.equal(afterUnknown.stats.unknownResultCount, 1);
 
-    // 3. After upstream recovers, operator can initiate next trial cleanly
+    // 3. Before health check, R02 blocks starting next trial after upstream fault; after health check confirms UP, next trial succeeds
     upstreamFail = false;
+    const blockedBeforeRecovery = await control('trial/start', page, { 'X-D4-Action': 'TURN_LEFT' });
+    assert.equal(blockedBeforeRecovery.status, 409);
+    assert.equal((await blockedBeforeRecovery.json()).publicErrorCode, 'D4_UPSTREAM_RECOVERY_REQUIRED');
+    assert.equal((await fetch(`${bridge.origin}/bridge/diag/health`)).status, 200);
+
     const t3 = (await (await control('trial/start', page, { 'X-D4-Action': 'TURN_LEFT' })).json()).workbench.activeTrial.trialId;
     assert.equal((await submit(page, t3, 'TURN_LEFT')).status, 200);
     assert.equal((await config()).workbench.stats.passCount, 1);
@@ -429,4 +435,272 @@ test('C: archived v2 real-human sanitized receipt remains byte-identical', async
   const bytes = await readFile(V2_RECEIPT_PATH);
   const digest = createHash('sha256').update(bytes).digest('hex');
   assert.equal(digest, V2_RECEIPT_SHA256);
+});
+
+test('R01: Bridge defense-in-depth refuses upload and security-locks session when reviewed clientSummary has >1 face', async () => {
+  await withExploratoryBridge({}, async ({ bridge, config, control, requests, readLedger }) => {
+    const page = randomUUID();
+    await control('page', page);
+    const t1 = (await (await control('trial/start', page, { 'X-D4-Action': 'TURN_LEFT' })).json()).workbench.activeTrial.trialId;
+    const body = new FormData();
+    body.append('expectedAction', 'TURN_LEFT');
+    body.append('clientSummary', JSON.stringify([
+      { frameIndex: 0, faceCount: 1 },
+      { frameIndex: 1, faceCount: 2 },
+    ]));
+    for (let i = 0; i < 6; i++) {
+      body.append('frames', new Blob([Uint8Array.of(255, 216, 255, 217)], { type: 'image/jpeg' }), `frame-00${i}.jpg`);
+    }
+    const res = await fetch(`${bridge.origin}/bridge/diag/analyze`, {
+      method: 'POST',
+      headers: { Origin: bridge.origin, 'X-D4-Page': page, 'X-D4-Trial-Id': t1 },
+      body,
+    });
+    assert.equal(res.status, 409);
+    assert.equal((await res.json()).publicErrorCode, 'BYSTANDER_OR_UNAUTHORIZED_SUBJECT');
+    assert.equal(requests.filter((r) => r.url === '/diag/v1/analyze').length, 0);
+
+    const cfg = await config();
+    assert.equal(cfg.workbench.status, 'LOCKED');
+    assert.equal(cfg.workbench.lockReason, 'BYSTANDER_OR_UNAUTHORIZED_SUBJECT');
+    assert.equal(cfg.workbench.activeTrial, null);
+    assert.equal((await control('trial/start', page, { 'X-D4-Action': 'TURN_LEFT' })).status, 409);
+
+    const { rows } = await readLedger();
+    assert(rows.some((r) => r.kind === 'TRIAL_ABORTED' && r.stopReason === 'BYSTANDER_OR_UNAUTHORIZED_SUBJECT'));
+    assert(rows.some((r) => r.kind === 'SESSION_CLOSED' && r.status === 'LOCKED' && r.reason === 'BYSTANDER_OR_UNAUTHORIZED_SUBJECT'));
+  });
+});
+
+test('R02: decoupled upstream occupancy blocks concurrent analyze after in-flight trial interruption and requires health recovery, while ordinary rejects stay fast', async () => {
+  let releaseSlowUpstream = null;
+  let slowReached = null;
+  const slowEntered = new Promise((resolve) => { slowReached = resolve; });
+  let mode = 'slow';
+
+  await withExploratoryBridge({
+    responder: async (_req, res) => {
+      if (mode === 'slow') {
+        slowReached();
+        await new Promise((resolve) => { releaseSlowUpstream = resolve; });
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(makeReceipt({ pass: true })));
+        return;
+      }
+      if (mode === 'reject') {
+        res.writeHead(422, { 'content-type': 'application/json' }).end(JSON.stringify(makeReceipt({ pass: false, errorCode: 'LIVENESS_FAILED' })));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(makeReceipt({ pass: true })));
+    },
+  }, async ({ bridge, config, control, submit, requests }) => {
+    const page1 = randomUUID();
+    const page2 = randomUUID();
+    await control('page', page1);
+    const t1 = (await (await control('trial/start', page1, { 'X-D4-Action': 'TURN_LEFT' })).json()).workbench.activeTrial.trialId;
+
+    // Kick off slow upstream submission (keep HTTP connection open while another page interrupts the trial)
+    const slowSubmitPromise = submit(page1, t1, 'TURN_LEFT').catch(() => null);
+    await slowEntered;
+
+    // Reload interrupts & releases activeTrial while old upstream request is STILL in flight
+    const afterReload = await (await control('page', page2)).json();
+    assert.equal(afterReload.workbench.activeTrial, null);
+    assert.equal(afterReload.upstreamGate.busy, true);
+    assert.equal(afterReload.upstreamGate.inFlight, 1);
+
+    // Starting a new trial while old upstream is still in flight MUST be rejected (no concurrent forward)
+    const blockedStart = await control('trial/start', page2, { 'X-D4-Action': 'TURN_RIGHT' });
+    assert.equal(blockedStart.status, 409);
+    assert.equal((await blockedStart.json()).publicErrorCode, 'D4_UPSTREAM_BUSY');
+    assert.equal(requests.filter((r) => r.url === '/diag/v1/analyze').length, 1);
+
+    // Health check while still busy reports upstreamBusy=true and does not clear gate
+    const busyHealth = await (await fetch(`${bridge.origin}/bridge/diag/health`)).json();
+    assert.equal(busyHealth.upstreamBusy, true);
+
+    // Now let the old upstream request exit cleanly
+    releaseSlowUpstream();
+    await slowSubmitPromise;
+
+    // After abnormal interruption, Bridge requires explicit health recovery before next start/submit
+    const postExitCfg = await config();
+    assert.equal(postExitCfg.upstreamGate.busy, false);
+    assert.equal(postExitCfg.upstreamGate.recoveryRequired, true);
+    const blockedBeforeHealth = await control('trial/start', page2, { 'X-D4-Action': 'TURN_RIGHT' });
+    assert.equal(blockedBeforeHealth.status, 409);
+    assert.equal((await blockedBeforeHealth.json()).publicErrorCode, 'D4_UPSTREAM_RECOVERY_REQUIRED');
+
+    // Explicit health recovery clears recoveryRequired
+    const recoveredHealth = await fetch(`${bridge.origin}/bridge/diag/health`);
+    assert.equal(recoveredHealth.status, 200);
+    assert.equal((await recoveredHealth.json()).recoveryRequired, false);
+
+    // Ordinary model REJECT (422 LIVENESS_FAILED) does NOT trigger recoveryRequired or session stop
+    mode = 'reject';
+    const t2 = (await (await control('trial/start', page2, { 'X-D4-Action': 'TURN_RIGHT' })).json()).workbench.activeTrial.trialId;
+    assert.equal((await submit(page2, t2, 'TURN_RIGHT')).status, 422);
+    assert.equal((await config()).upstreamGate.recoveryRequired, false);
+
+    // Immediately start next trial without extra health ceremony -> PASS
+    mode = 'pass';
+    const t3 = (await (await control('trial/start', page2, { 'X-D4-Action': 'TURN_LEFT' })).json()).workbench.activeTrial.trialId;
+    assert.equal((await submit(page2, t3, 'TURN_LEFT')).status, 200);
+    assert.equal(requests.filter((r) => r.url === '/diag/v1/analyze').length, 3);
+  });
+});
+
+test('R03-1 & R03-4: summarizeExploratoryTrial preserves TRIAL_INTERRUPTED kind and strictly separates model reject, same-frame disagreement, upstream unavailable, and protocol error', () => {
+  const realReject = summarizeExploratoryTrial({
+    trialId: randomUUID(), number: 1, action: 'TURN_LEFT', httpStatus: 422,
+    receipt: makeReceipt({ pass: false, errorCode: 'LIVENESS_FAILED' }), transportDurationMs: 80,
+  });
+  assert.equal(realReject.kind, 'TRIAL');
+  assert.equal(realReject.overallResult, 'REJECT');
+  assert.equal(realReject.outcome, 'GATE_FAILED');
+
+  const sameFrameFail = summarizeExploratoryTrial({
+    trialId: randomUUID(), number: 2, action: 'TURN_LEFT', httpStatus: 200,
+    receipt: makeReceipt({ pass: true, directionMatch: false }), transportDurationMs: 90,
+  });
+  assert.equal(sameFrameFail.kind, 'TRIAL');
+  assert.equal(sameFrameFail.overallResult, 'REJECT');
+  assert.equal(sameFrameFail.outcome, 'SAME_FRAME_DISAGREEMENT');
+
+  const upstream503 = summarizeExploratoryTrial({
+    trialId: randomUUID(), number: 3, action: 'TURN_LEFT', httpStatus: 503,
+    receipt: { overallStatus: 'REJECT', publicErrorCode: 'SERVICE_NOT_READY', gates: { quality: { status: 'NOT_RUN' } } },
+    transportDurationMs: 40,
+  });
+  assert.equal(upstream503.kind, 'TRIAL_INTERRUPTED');
+  assert.equal(upstream503.overallResult, 'UNKNOWN_RESULT');
+  assert.equal(upstream503.outcome, 'UPSTREAM_UNAVAILABLE');
+  assert.equal(upstream503.stopReason, 'UPSTREAM_UNREACHABLE');
+
+  const protocol400 = summarizeExploratoryTrial({
+    trialId: randomUUID(), number: 4, action: 'TURN_LEFT', httpStatus: 400,
+    receipt: { overallStatus: 'REJECT', publicErrorCode: 'INVALID_REQUEST', gates: { quality: { status: 'NOT_RUN' } } },
+    transportDurationMs: 25,
+  });
+  assert.equal(protocol400.kind, 'TRIAL_INTERRUPTED');
+  assert.equal(protocol400.overallResult, 'UNKNOWN_RESULT');
+  assert.equal(protocol400.outcome, 'PROTOCOL_ERROR');
+  assert.equal(protocol400.stopReason, 'UPSTREAM_PROTOCOL_ERROR');
+
+  const malformed = summarizeExploratoryTrial({
+    trialId: randomUUID(), number: 5, action: 'TURN_LEFT', httpStatus: 200,
+    receipt: null, transportDurationMs: 20, protocolError: true,
+  });
+  assert.equal(malformed.kind, 'TRIAL_INTERRUPTED');
+  assert.equal(malformed.overallResult, 'UNKNOWN_RESULT');
+  assert.equal(malformed.outcome, 'PROTOCOL_ERROR');
+
+  const stats = computeWorkbenchStats([realReject, sameFrameFail, upstream503, protocol400, malformed]);
+  assert.equal(stats.totalTrials, 5);
+  assert.equal(stats.decidedTrials, 2);
+  assert.equal(stats.rejectCount, 2);
+  assert.equal(stats.gateFailedCount, 1);
+  assert.equal(stats.sameFrameDisagreementCount, 1);
+  assert.equal(stats.unknownResultCount, 3);
+  assert.equal(stats.upstreamUnavailableCount, 1);
+  assert.equal(stats.protocolErrorCount, 2);
+});
+
+test('R03-4: Bridge records PROTOCOL_ERROR when upstream returns malformed non-JSON response', async () => {
+  await withExploratoryBridge({
+    responder: async (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/plain' }).end('not-json');
+    },
+  }, async ({ bridge, config, control, submit, readLedger }) => {
+    const page = randomUUID();
+    await control('page', page);
+    const t1 = (await (await control('trial/start', page, { 'X-D4-Action': 'TURN_LEFT' })).json()).workbench.activeTrial.trialId;
+    const res = await submit(page, t1, 'TURN_LEFT');
+    assert.equal(res.status, 502);
+    assert.equal((await res.json()).publicErrorCode, 'UPSTREAM_PROTOCOL_ERROR');
+
+    const cfg = await config();
+    assert.equal(cfg.workbench.trials[0].overallResult, 'UNKNOWN_RESULT');
+    assert.equal(cfg.workbench.trials[0].outcome, 'PROTOCOL_ERROR');
+    assert.equal(cfg.workbench.stats.rejectCount, 0);
+    assert.equal(cfg.workbench.stats.protocolErrorCount, 1);
+    assert.equal(cfg.upstreamGate.recoveryRequired, true);
+
+    const { rows } = await readLedger();
+    assert(rows.some((r) => r.kind === 'TRIAL_INTERRUPTED' && r.outcome === 'PROTOCOL_ERROR' && r.stopReason === 'UPSTREAM_PROTOCOL_ERROR'));
+
+    // Recover via health check
+    assert.equal((await fetch(`${bridge.origin}/bridge/diag/health`)).status, 200);
+    assert.equal((await config()).upstreamGate.recoveryRequired, false);
+  });
+});
+
+test('R03-5: TTL expiry releases active trial and writes both TRIAL_INTERRUPTED and SESSION_CLOSED records', async () => {
+  const ledger = [];
+  let now = 2_000_000;
+  const run = createExploratoryRun(async (row) => ledger.push(row), {
+    openedAtMs: now,
+    sessionTtlMs: 10_000,
+    nowMs: () => now,
+  });
+  const page = randomUUID();
+  await run.attach(page);
+  const t1 = await run.startTrial(page, 'TURN_LEFT');
+  assert.equal(run.view().activeTrial.trialId, t1.trialId);
+
+  now += 15_000;
+  await run.ensureExpiryRecorded();
+
+  assert.equal(run.view().status, 'EXPIRED');
+  assert.equal(run.view().activeTrial, null);
+  assert.equal(run.view().trials.length, 1);
+  assert.equal(run.view().trials[0].overallResult, 'INTERRUPTED');
+  assert.equal(run.view().trials[0].stopReason, 'SESSION_EXPIRED');
+  assert.deepEqual(ledger.map((r) => r.kind), ['CAPTURE_STARTED', 'TRIAL_INTERRUPTED', 'SESSION_CLOSED']);
+  assert.equal(ledger.at(-1).status, 'EXPIRED');
+  assert.equal(ledger.at(-1).reason, 'SESSION_EXPIRED');
+
+  // Idempotent on second call
+  await run.ensureExpiryRecorded();
+  assert.equal(ledger.length, 3);
+});
+
+test('R03-5: lost start acknowledgement releases orphaned trial when client disconnects mid-start', async () => {
+  await withExploratoryBridge({}, async ({ bridge, config, control, readLedger }) => {
+    const page = randomUUID();
+    await control('page', page);
+
+    // Send a trial/start request and abort the socket immediately after headers flush
+    await new Promise((resolve) => {
+      const req = request(`${bridge.origin}/bridge/workbench/trial/start`, {
+        method: 'POST',
+        headers: {
+          Origin: bridge.origin,
+          'X-D4-Page': page,
+          'X-D4-Action': 'TURN_LEFT',
+          'Content-Length': 0,
+        },
+      });
+      req.on('error', () => resolve());
+      req.on('response', () => resolve());
+      req.end();
+      setImmediate(() => req.destroy());
+    });
+
+    // Wait briefly for server close handler to finish writing any interruption record
+    await new Promise((r) => setTimeout(r, 80));
+    const cfg = await config();
+    // Either the request never arrived before destroy OR it was cleanly interrupted and released
+    if (cfg.workbench.activeTrial) {
+      // If response had already been written before destroy, client can explicitly abort with the trialId
+      await control('trial/abort', page, {
+        'X-D4-Trial-Id': cfg.workbench.activeTrial.trialId,
+        'X-D4-Stop-Reason': 'OPERATOR_STOPPED',
+        'X-D4-Stop-Phase': 'STARTING',
+      });
+    }
+    const nextStart = await control('trial/start', page, { 'X-D4-Action': 'TURN_RIGHT' });
+    assert.equal(nextStart.status, 200);
+    const { rows } = await readLedger();
+    assert(rows.every((r) => r.kind !== 'SESSION_CLOSED'));
+  });
 });

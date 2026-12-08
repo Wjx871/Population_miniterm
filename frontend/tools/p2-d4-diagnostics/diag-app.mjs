@@ -81,6 +81,9 @@ const HINT = {
   STAGE_SOFT_LIMIT: '当前阶段耗时较长，可取消后发起新试次。',
   DIAGNOSTIC_UNAVAILABLE: '诊断服务不可用，或上游模式与当前运行模式不匹配。',
   AWAIT_CAMERA: '重拍已清除旧序列，请再次点击开启真实摄像头。',
+  CLIENT_REVIEW_FAILED: '本地编码后 JPEG 复核失败，已结束本次试次（未上传）。',
+  UPSTREAM_BUSY: '上一笔上游推理请求尚未完全退出，请稍候后再开始新试次。',
+  UPSTREAM_RECOVERY_REQUIRED: '上次提交异常中断，请先确认诊断上游健康恢复后再开始新试次。',
   EVIDENCE_WRITE_FAILED: '本地脱敏记录写入失败，已停止提交并锁定会话。',
   SESSION_LOCKED: '当前测试会话已锁定或结束，不可继续发起试次。',
 };
@@ -89,15 +92,25 @@ const STOP_HINTS = {
   CLIENT_AUTO_DIRECTION_CONTRADICTION: '本地引导检测到方向与指令不符，本轮已停止。',
   OPERATOR_DIRECTION_MISMATCH: '已记录操作者报告的方向不一致，本轮已停止。',
   CLIENT_GATE_FAILED: '本地采集门禁未通过，本轮已停止。',
+  CLIENT_REVIEW_FAILED: '编码后同帧复核异常，已结束本次试次（未上传）。',
   CLIENT_INTERRUPTED: '采集或诊断中断，本轮已停止。',
   BRIDGE_INTERRUPTED: '页面已更换或采集连接已中断，本轮已停止。',
   OPERATOR_STOPPED: '已手动停止本轮。',
   SAME_FRAME_DISAGREEMENT: '同帧对照未全数一致，本轮已停止。',
   GATE_FAILED: '诊断门禁未通过，本轮已停止。',
   EVIDENCE_WRITE_FAILED: '无法写入脱敏回执，本轮已停止。',
-  BYSTANDER_OR_UNAUTHORIZED_SUBJECT: '已触发旁人入镜 / 安全边界锁定，会话已冻结。',
+  BYSTANDER_OR_UNAUTHORIZED_SUBJECT: '检测到旁人入镜 / 多人画面，已清理样本并安全锁定会话。',
   COMPLETED: '两组均已完成，请关闭页面。',
 };
+
+const SECURITY_LOCK_REASONS = new Set([
+  'BYSTANDER_OR_UNAUTHORIZED_SUBJECT',
+  'SECURITY_BOUNDARY_VIOLATION',
+  'ASSET_INTEGRITY_MISMATCH',
+  'EVIDENCE_WRITE_FAILED',
+]);
+
+const TERMINAL_WORKBENCH_STATUSES = new Set(['LOCKED', 'CLOSED', 'EXPIRED']);
 
 const QUALITY_TEXT = {
   OK: '画质正常',
@@ -122,11 +135,15 @@ let awaitingCamera = false;
 let allowCamera = false;
 let calibration = null;
 let workbench = null;
+let upstreamGate = { inFlight: 0, busy: false, recoveryRequired: false, lastFaultCode: null };
 let preregHistory = { stats: computeWorkbenchStats([]), trials: [] };
 let evidenceId = null;
 let lastHealth = null;
 let healthCall = null;
 let healthSeq = 0;
+let configSeq = 0;
+let lastAppliedConfigSeq = 0;
+let pendingAbort = null;
 let resources = null;
 let activeReview = null;
 let previewUrl = null;
@@ -237,6 +254,7 @@ function paintModeAndSession() {
 function paint() {
   const busy = !!healthCall || LIVE.includes(state.status);
   const locked = isSessionLocked();
+  const upstreamBusy = isExploratory() && upstreamGate?.busy === true;
   $('state').textContent = healthCall ? 'CHECKING_DIAGNOSTIC' : state.status;
   Object.assign($('state').dataset, {
     epoch: String(state.epoch),
@@ -265,11 +283,11 @@ function paint() {
   }
 
   $('start').hidden = allowCamera;
-  $('start').disabled = busy || disposed || allowCamera || locked;
+  $('start').disabled = busy || disposed || allowCamera || locked || upstreamBusy;
 
   $('camera-controls').hidden = !allowCamera;
   $('camera').hidden = !allowCamera;
-  const cameraAllowedNow = allowCamera && $('approval').checked && !busy && !disposed && !locked
+  const cameraAllowedNow = allowCamera && $('approval').checked && !busy && !disposed && !locked && !upstreamBusy
     && (isExploratory() || !!calibration?.nextAction);
   $('camera').disabled = !cameraAllowedNow;
   $('approval').disabled = busy && !awaitingCamera;
@@ -314,6 +332,10 @@ function paint() {
     $('hint').textContent = STOP_HINTS[calibration.stopped] ?? '本轮已停止。';
   } else if (isExploratory() && locked) {
     $('hint').textContent = STOP_HINTS[workbench?.lockReason] ?? HINT.SESSION_LOCKED;
+  } else if (upstreamBusy) {
+    $('hint').textContent = HINT.UPSTREAM_BUSY;
+  } else if (isExploratory() && upstreamGate?.recoveryRequired && !busy) {
+    $('hint').textContent = HINT.UPSTREAM_RECOVERY_REQUIRED;
   }
 
   updateStepper();
@@ -412,14 +434,20 @@ function dispatch(type, data = {}, frozen = null) {
     }
   }
 
-  // EXPLORATORY mode: end only the current trial on ordinary failure; preserve session for next trial.
+  // EXPLORATORY mode:
+  // - R01: MULTIPLE_FACES / bystander detection triggers security session lock immediately (both camera and synthetic).
+  // - Ordinary failures end only the current trial and preserve the session for the next trial.
   if (isExploratory() && activeTrialId) {
+    if (type === 'OBSERVATION' && (state.hint === 'MULTIPLE_FACES' || (data.observation?.faceCount ?? 0) > 1)) {
+      void abortExploratoryTrial('BYSTANDER_OR_UNAUTHORIZED_SUBJECT', previous);
+      return;
+    }
     if (session?.mode === 'camera' && type === 'DISCONTINUITY') {
       void abortExploratoryTrial('CLIENT_INTERRUPTED', previous);
       return;
     }
     if (session?.mode === 'camera' && type === 'OBSERVATION' &&
-      ['WRONG_LEFT', 'WRONG_RIGHT', 'MULTIPLE_FACES', 'TRACK_BROKEN', 'SOURCE_CHANGED', 'ANALYSIS_GAP', 'FACE_LOST'].includes(state.hint)) {
+      ['WRONG_LEFT', 'WRONG_RIGHT', 'TRACK_BROKEN', 'SOURCE_CHANGED', 'ANALYSIS_GAP', 'FACE_LOST'].includes(state.hint)) {
       const reason = state.hint.startsWith('WRONG_') ? 'CLIENT_AUTO_DIRECTION_CONTRADICTION' : 'CLIENT_GATE_FAILED';
       void abortExploratoryTrial(reason, previous);
       return;
@@ -479,8 +507,9 @@ async function generate(job) {
   const epoch = state.epoch;
   if (session.scenario === 'track-break' && state.stage === 'FRONT' && state.frames.length === 1) session.shifted = true;
   const shift = session.scenario === 'track-break' ? (session.shifted ? 64 : -64) : 0;
-  const yaw = state.stage === 'TURN' ? imageYawForSyntheticAction(session.action) : 0;
-  const image = await renderYawFrame(1, job.variant++, yaw);
+  const faces = session.scenario === 'multi-face' ? 2 : 1;
+  const yaw = faces === 1 && state.stage === 'TURN' ? imageYawForSyntheticAction(session.action) : 0;
+  const image = await renderYawFrame(faces, job.variant++, yaw);
   try {
     if (resources !== job) return;
     if (epoch === state.epoch) {
@@ -615,6 +644,7 @@ async function reviewAndSubmit({ epoch, frames, policy }, token) {
   paint();
   const reviewStart = now();
   let reviewDurationMs = null;
+  let uploadStarted = false;
   try {
     r.adapter = createMediaPipeWorkerAdapter({ quality: GUIDE.quality });
     await r.adapter.ready();
@@ -629,6 +659,28 @@ async function reviewAndSubmit({ epoch, frames, policy }, token) {
           frameId: ++frameId, epoch, timestampMs: ts, mediaTimeMs: ts, source: bitmap,
         }));
         if (!live()) return;
+        // R01: Re-check multi-face on the encoded JPEG before any upload. Refuse upload, clear frames, lock session.
+        if (obs.faceCount > 1) {
+          reviewDurationMs = Math.max(0, Math.round(now() - reviewStart));
+          await r.adapter.dispose();
+          r.adapter = null;
+          if (!live()) return;
+          if (isExploratory()) {
+            void abortExploratoryTrial('BYSTANDER_OR_UNAUTHORIZED_SUBJECT', state, {
+              phaseOverride: 'REVIEWING',
+              reviewDurationMs,
+              explicitTrialId: trialIdForSubmit,
+            });
+          } else if (session?.mode === 'camera') {
+            stopCalibration('CLIENT_GATE_FAILED', state);
+          } else {
+            trialPhase = 'ABORTED';
+            leave('CANCEL');
+            state = { ...state, hint: 'MULTIPLE_FACES' };
+            paint();
+          }
+          return;
+        }
         rows.push({
           frameIndex,
           width: bitmap.width,
@@ -643,6 +695,7 @@ async function reviewAndSubmit({ epoch, frames, policy }, token) {
       } finally { bitmap.close(); }
     }
     await r.adapter.dispose();
+    r.adapter = null;
     if (!live()) return;
     reviewDurationMs = Math.max(0, Math.round(now() - reviewStart));
     trialPhase = 'SUBMITTING';
@@ -662,6 +715,7 @@ async function reviewAndSubmit({ epoch, frames, policy }, token) {
     if (captureDurationMs !== null) reqHeaders['X-D4-Capture-Ms'] = String(captureDurationMs);
     if (reviewDurationMs !== null) reqHeaders['X-D4-Review-Ms'] = String(reviewDurationMs);
 
+    uploadStarted = true;
     const netStart = now();
     const response = await fetch('/bridge/diag/analyze', {
       method: 'POST',
@@ -680,49 +734,94 @@ async function reviewAndSubmit({ epoch, frames, policy }, token) {
     $('result').textContent = JSON.stringify(receipt, null, 2);
 
     latestTrialResult = receipt.workbenchTrial ?? buildFallbackResultCard(action, receipt, response.status, reviewDurationMs, transportMs);
-    trialPhase = 'RESULT';
+    trialPhase = latestTrialResult.overallResult === 'UNKNOWN_RESULT' ? 'UNKNOWN_RESULT' : 'RESULT';
     activeTrialId = null;
 
     if (!isExploratory() && session?.mode === 'camera') {
       calibration = { ...calibration, nextAction: null };
     }
     dispatch('SUBMIT_RESULT', { epoch, result: { httpStatus: response.status, code: receipt.publicErrorCode } });
-    await refreshConfig(false);
+    await refreshConfig(false, token);
   } catch {
-    if (live()) {
-      clearReports();
-      $('result').textContent = 'DIAGNOSTIC_UNAVAILABLE';
-      latestTrialResult = {
-        trialId: trialIdForSubmit,
-        number: currentTrials().length + 1,
-        physicalAction: action,
-        overallResult: 'UNKNOWN_RESULT',
-        httpStatus: 0,
-        publicErrorCode: 'D4_DIAGNOSTIC_UNAVAILABLE',
-        captureDurationMs,
-        reviewDurationMs,
-        transportDurationMs: null,
-        frameCount: 6,
-        validFrameCount: null,
-        gates: {
-          quality: 'NOT_RUN', directionAndAction: 'NOT_RUN', continuity: 'NOT_RUN',
-          passivePad: 'NOT_RUN', alignmentAndEmbedding: 'NOT_RUN',
-        },
-        comparison: {
-          faceCount: { match: 0, mismatch: 0, notCompared: 6 },
-          stageClass: { match: 0, mismatch: 0, notCompared: 6 },
-          directionSign: { match: 0, mismatch: 0, notCompared: 6 },
-        },
-        stopReason: 'UPSTREAM_UNREACHABLE',
-        stopSource: 'UPSTREAM',
-        stopPhase: 'SUBMIT',
-      };
-      trialPhase = 'UNKNOWN_RESULT';
-      activeTrialId = null;
-      dispatch('SUBMIT_RESULT', { epoch, result: { httpStatus: 0, code: 'DIAGNOSTIC_UNAVAILABLE' } });
-      if (!isExploratory() && session?.mode === 'camera') stopCalibration('CLIENT_INTERRUPTED');
-      else await refreshConfig(false);
+    if (!live()) return;
+    if (!uploadStarted) {
+      // R03-3: Pre-upload review failure must abort and release the active trial (ABORTED), never report post-submit UNKNOWN_RESULT.
+      reviewDurationMs ??= Math.max(0, Math.round(now() - reviewStart));
+      if (isExploratory()) {
+        void abortExploratoryTrial('CLIENT_REVIEW_FAILED', state, {
+          phaseOverride: 'REVIEWING',
+          reviewDurationMs,
+          explicitTrialId: trialIdForSubmit,
+        });
+      } else if (session?.mode === 'camera') {
+        stopCalibration('CLIENT_INTERRUPTED', state);
+      } else {
+        trialPhase = 'ABORTED';
+        latestTrialResult = {
+          trialId: trialIdForSubmit,
+          number: currentTrials().length + 1,
+          physicalAction: action,
+          overallResult: 'ABORTED',
+          outcome: 'ABORTED',
+          httpStatus: null,
+          publicErrorCode: null,
+          captureDurationMs,
+          reviewDurationMs,
+          transportDurationMs: null,
+          frameCount: null,
+          validFrameCount: null,
+          gates: {
+            quality: 'NOT_RUN', directionAndAction: 'NOT_RUN', continuity: 'NOT_RUN',
+            passivePad: 'NOT_RUN', alignmentAndEmbedding: 'NOT_RUN',
+          },
+          comparison: {
+            faceCount: { match: 0, mismatch: 0, notCompared: 6 },
+            stageClass: { match: 0, mismatch: 0, notCompared: 6 },
+            directionSign: { match: 0, mismatch: 0, notCompared: 6 },
+          },
+          stopReason: 'CLIENT_REVIEW_FAILED',
+          stopSource: 'CLIENT_AUTOMATIC',
+          stopPhase: 'REVIEWING',
+        };
+        leave('CANCEL');
+        state = { ...state, hint: 'CLIENT_REVIEW_FAILED' };
+        paint();
+      }
+      return;
     }
+    clearReports();
+    $('result').textContent = 'DIAGNOSTIC_UNAVAILABLE';
+    latestTrialResult = {
+      trialId: trialIdForSubmit,
+      number: currentTrials().length + 1,
+      physicalAction: action,
+      overallResult: 'UNKNOWN_RESULT',
+      outcome: 'UPSTREAM_UNAVAILABLE',
+      httpStatus: 0,
+      publicErrorCode: 'D4_DIAGNOSTIC_UNAVAILABLE',
+      captureDurationMs,
+      reviewDurationMs,
+      transportDurationMs: null,
+      frameCount: 6,
+      validFrameCount: null,
+      gates: {
+        quality: 'NOT_RUN', directionAndAction: 'NOT_RUN', continuity: 'NOT_RUN',
+        passivePad: 'NOT_RUN', alignmentAndEmbedding: 'NOT_RUN',
+      },
+      comparison: {
+        faceCount: { match: 0, mismatch: 0, notCompared: 6 },
+        stageClass: { match: 0, mismatch: 0, notCompared: 6 },
+        directionSign: { match: 0, mismatch: 0, notCompared: 6 },
+      },
+      stopReason: 'UPSTREAM_UNREACHABLE',
+      stopSource: 'UPSTREAM',
+      stopPhase: 'SUBMIT',
+    };
+    trialPhase = 'UNKNOWN_RESULT';
+    activeTrialId = null;
+    dispatch('SUBMIT_RESULT', { epoch, result: { httpStatus: 0, code: 'DIAGNOSTIC_UNAVAILABLE' } });
+    if (!isExploratory() && session?.mode === 'camera') stopCalibration('CLIENT_INTERRUPTED');
+    else await refreshConfig(false, token);
   } finally {
     if (activeReview === r) activeReview = null;
     await r.adapter?.dispose();
@@ -736,12 +835,22 @@ async function checkUpstreamHealth(signal) {
   if (seq !== healthSeq) return null;
   if (!response.ok || health.status !== 'UP') throw new Error('DIAG_MODE_UNAVAILABLE');
   lastHealth = health;
-  $('upstream').textContent = `${health.status} (${health.mode})`;
+  if (isExploratory()) {
+    upstreamGate = {
+      ...upstreamGate,
+      busy: health.upstreamBusy === true,
+      recoveryRequired: health.recoveryRequired === true,
+    };
+  }
+  $('upstream').textContent = health.upstreamBusy
+    ? `${health.status} (${health.mode} · 旧请求退出中)`
+    : `${health.status} (${health.mode})`;
   return health;
 }
 
 async function startSession(mode) {
   if (disposed || healthCall || LIVE.includes(state.status) || isSessionLocked()) return;
+  if (isExploratory() && upstreamGate?.busy) return;
   if (mode === 'camera' && (!allowCamera || !$('approval').checked || (!isExploratory() && !calibration?.nextAction))) return;
   if (mode === 'synthetic' && allowCamera) return;
 
@@ -760,27 +869,52 @@ async function startSession(mode) {
   paint();
 
   try {
+    // R03-2: Wait for any in-flight abort from a just-cancelled trial to finish releasing Bridge state.
+    if (pendingAbort) {
+      await pendingAbort.catch(() => {});
+      if (healthCall !== controller || token !== activeTrialToken || disposed || isSessionLocked()) {
+        if (healthCall === controller) { healthCall = null; trialPhase = 'IDLE'; paint(); }
+        return;
+      }
+    }
+
     const health = await checkUpstreamHealth(controller.signal);
     if (healthCall !== controller || token !== activeTrialToken) return;
     const expectedUpstream = mode === 'camera' ? 'ISOLATED_MODELS' : 'SYNTHETIC_FIXTURE';
     if (!health || health.mode !== expectedUpstream) throw new Error('DIAG_MODE_UNAVAILABLE');
+    if (isExploratory() && (health.upstreamBusy || health.recoveryRequired)) {
+      throw new Error('DIAG_UPSTREAM_BUSY');
+    }
 
     if (isExploratory()) {
+      const startSeq = ++configSeq;
       const reserved = await postWorkbench('trial/start', {
         'X-D4-Action': action,
         'X-D4-Module': 'A_POSE_CAPTURE',
       }, { signal: controller.signal });
-      if (healthCall !== controller || token !== activeTrialToken || disposed) return;
-      if (!reserved?.workbench?.activeTrial?.trialId || reserved.workbench.status !== 'ACTIVE') {
+      const reservedTrialId = reserved?.workbench?.activeTrial?.trialId ?? null;
+      // R03-5: If user cancelled before start acknowledgement arrived, explicitly release the orphaned Bridge trial.
+      if (healthCall !== controller || token !== activeTrialToken || disposed) {
+        if (reservedTrialId && !disposed) {
+          void postWorkbench('trial/abort', {
+            'X-D4-Trial-Id': reservedTrialId,
+            'X-D4-Stop-Reason': 'OPERATOR_STOPPED',
+            'X-D4-Stop-Phase': 'STARTING',
+          }, { keepalive: true }).catch(() => {});
+        }
+        return;
+      }
+      if (!reservedTrialId || reserved.workbench.status !== 'ACTIVE') {
         throw new Error('DIAG_CAPTURE_NOT_RESERVED');
       }
-      applyConfig(reserved);
-      activeTrialId = reserved.workbench.activeTrial.trialId;
+      applyConfig(reserved, startSeq);
+      activeTrialId = reservedTrialId;
     } else if (mode === 'camera') {
+      const startSeq = ++configSeq;
       const reserved = await postCalibration('start', { 'X-D4-Action': action }, { signal: controller.signal });
       if (healthCall !== controller || token !== activeTrialToken || calibration?.stopped || disposed) return;
       if (!reserved?.calibration?.captureInProgress || reserved.calibration.stopped) throw new Error('DIAG_CAPTURE_NOT_RESERVED');
-      applyConfig(reserved);
+      applyConfig(reserved, startSeq);
     }
 
     healthCall = null;
@@ -797,16 +931,20 @@ async function startSession(mode) {
       },
       serverTimestamp: wall,
     });
-  } catch {
+  } catch (err) {
     if (controller.signal.aborted || token !== activeTrialToken) return;
     healthCall = null;
     activeTrialId = null;
     trialPhase = 'IDLE';
     if (!isExploratory()) $('approval').checked = false;
-    state = { ...state, status: 'ERROR', hint: 'DIAGNOSTIC_UNAVAILABLE' };
+    state = {
+      ...state,
+      status: 'ERROR',
+      hint: err?.message === 'DIAG_UPSTREAM_BUSY' ? 'UPSTREAM_BUSY' : 'DIAGNOSTIC_UNAVAILABLE',
+    };
     paint();
     if (!isExploratory() && mode === 'camera') stopCalibration('CLIENT_INTERRUPTED');
-    else await refreshConfig(false);
+    else await refreshConfig(false, token);
   }
 }
 
@@ -829,10 +967,22 @@ function leave(type) {
   paint();
 }
 
-function applyConfig(value) {
-  if (disposed) return;
+function applyConfig(value, seq = ++configSeq) {
+  if (disposed || seq < lastAppliedConfigSeq) return;
   const incomingMode = value?.mode === 'EXPLORATORY' ? 'EXPLORATORY' : 'PREREGISTERED';
   if (incomingMode === 'PREREGISTERED' && calibration?.stopped) return;
+  if (value?.upstreamGate) upstreamGate = value.upstreamGate;
+  if (incomingMode === 'EXPLORATORY') {
+    const incomingStatus = value?.workbench?.status;
+    // R03-2: One-way terminal ratchet — a late ACTIVE response can never unlock a locally LOCKED/CLOSED/EXPIRED session.
+    if (TERMINAL_WORKBENCH_STATUSES.has(workbench?.status) && incomingStatus === 'ACTIVE') return;
+    workbench = value?.workbench ?? workbench;
+    if (workbench?.status !== 'ACTIVE') activeTrialId = null;
+  } else {
+    calibration = value?.calibration ?? null;
+    if (value?.history) preregHistory = value.history;
+  }
+  lastAppliedConfigSeq = seq;
   runMode = incomingMode;
   allowCamera = value?.allowCamera === true;
   if (value?.clientAssets) {
@@ -840,13 +990,6 @@ function applyConfig(value) {
   }
   if (value?.serverModels) {
     $('meta-server-model').textContent = `${value.serverModels.modelBundleVersion} / ${value.serverModels.policyVersion}`;
-  }
-  if (isExploratory()) {
-    workbench = value?.workbench ?? workbench;
-    if (workbench?.status !== 'ACTIVE') activeTrialId = null;
-  } else {
-    calibration = value?.calibration ?? null;
-    if (value?.history) preregHistory = value.history;
   }
   evidenceId = value?.evidenceId ?? null;
   paint();
@@ -870,20 +1013,24 @@ async function postWorkbench(operation, headers = {}, options = {}) {
   return r.ok ? r.json() : null;
 }
 
-async function refreshConfig(initial = false) {
+async function refreshConfig(initial = false, expectedToken = null) {
+  const reqSeq = ++configSeq;
   try {
     const r = await fetch('/bridge/config', { cache: 'no-store', redirect: 'error' });
     if (!r.ok || disposed) return;
     const config = await r.json();
     if (disposed) return;
+    if (expectedToken !== null && expectedToken !== activeTrialToken && !TERMINAL_WORKBENCH_STATUSES.has(config?.workbench?.status)) {
+      return;
+    }
     if (config.mode === 'EXPLORATORY') {
       const value = initial ? await postWorkbench('page') : config;
-      if (value) applyConfig(value);
+      if (value) applyConfig(value, reqSeq);
       return;
     }
     if (calibration?.stopped) return;
     const value = initial && config.allowCamera ? await postCalibration('page') : config;
-    if (value) applyConfig(value);
+    if (value) applyConfig(value, reqSeq);
   } catch { /* No live camera can start without the initial Bridge plan. */ }
 }
 
@@ -896,39 +1043,62 @@ function stopCalibration(reason, at = state) {
   void postCalibration('stop', { 'X-D4-Stop-Reason': reason, 'X-D4-Stop-Phase': phase }, { keepalive: true }).catch(() => {});
 }
 
-async function abortExploratoryTrial(reason, at = state, { keepalive = false } = {}) {
+async function abortExploratoryTrial(reason, at = state, {
+  keepalive = false, phaseOverride = null, reviewDurationMs = null, explicitTrialId = null,
+} = {}) {
   if (!isExploratory()) return;
-  const phase = derivePhase(at);
-  const trialId = activeTrialId;
+  const phase = phaseOverride ?? derivePhase(at);
+  const trialId = explicitTrialId ?? activeTrialId;
   const elapsedCapture = captureDurationMs ?? (captureStartedAt !== null ? Math.max(0, Math.round(now() - captureStartedAt)) : null);
+  const isSecurityLock = SECURITY_LOCK_REASONS.has(reason);
+
   activeTrialId = null;
   trialPhase = 'ABORTED';
+  if (isSecurityLock) {
+    workbench = { ...(workbench ?? {}), status: 'LOCKED', lockReason: reason, activeTrial: null };
+  }
   leave('CANCEL');
+  const abortToken = activeTrialToken;
+  const reqSeq = ++configSeq;
+
   const headers = {
     'X-D4-Stop-Reason': reason,
     'X-D4-Stop-Phase': phase,
     ...(trialId ? { 'X-D4-Trial-Id': trialId } : {}),
     ...(elapsedCapture !== null ? { 'X-D4-Capture-Ms': String(elapsedCapture) } : {}),
+    ...(reviewDurationMs !== null ? { 'X-D4-Review-Ms': String(reviewDurationMs) } : {}),
   };
-  try {
-    const updated = await postWorkbench('trial/abort', headers, { keepalive });
-    if (updated) {
-      applyConfig(updated);
-      const last = updated.workbench?.trials?.at(-1);
-      if (last && (!trialId || last.trialId === trialId)) latestTrialResult = last;
-      trialPhase = updated.workbench?.status === 'ACTIVE' ? 'IDLE' : 'ABORTED';
-      paint();
-    }
-  } catch { /* Bridge records disconnect/lock independently if unreachable */ }
+
+  const task = (async () => {
+    try {
+      const updated = await postWorkbench('trial/abort', headers, { keepalive });
+      if (!updated || disposed) return;
+      const incomingTerminal = TERMINAL_WORKBENCH_STATUSES.has(updated.workbench?.status);
+      // R03-2: If a newer trial has already started, never let a stale abort response overwrite its phase/result.
+      if (abortToken !== activeTrialToken && !incomingTerminal) return;
+      applyConfig(updated, reqSeq);
+      if (abortToken === activeTrialToken || incomingTerminal) {
+        const last = updated.workbench?.trials?.at(-1);
+        if (last && (!trialId || last.trialId === trialId)) latestTrialResult = last;
+        trialPhase = updated.workbench?.status === 'ACTIVE' ? 'IDLE' : 'ABORTED';
+        paint();
+      }
+    } catch { /* Bridge records disconnect/lock independently if unreachable */ }
+  })();
+  pendingAbort = task;
+  try { await task; }
+  finally { if (pendingAbort === task) pendingAbort = null; }
 }
 
 async function closeExploratorySession() {
   if (!isExploratory() || isSessionLocked()) return;
   activeTrialId = null;
   trialPhase = 'IDLE';
+  workbench = { ...(workbench ?? {}), status: 'CLOSED', lockReason: 'OPERATOR_CLOSED_SESSION', activeTrial: null };
   leave('CANCEL');
+  const reqSeq = ++configSeq;
   const updated = await postWorkbench('session/close');
-  if (updated) applyConfig(updated);
+  if (updated) applyConfig(updated, reqSeq);
 }
 
 async function exportSummary(format) {
@@ -1004,8 +1174,13 @@ $('security-lock').onclick = (event) => {
 $('close-session').onclick = () => void closeExploratorySession();
 $('check-health').onclick = async () => {
   $('upstream').textContent = '检测中...';
-  try { await checkUpstreamHealth(); }
-  catch { $('upstream').textContent = '不可用 (DISCONNECTED)'; }
+  try {
+    await checkUpstreamHealth();
+    paint();
+  } catch {
+    $('upstream').textContent = '不可用 (DISCONNECTED)';
+    paint();
+  }
 };
 $('export-json').onclick = () => void exportSummary('json');
 $('export-csv').onclick = () => void exportSummary('csv');

@@ -107,17 +107,29 @@ async function collect(message, limit) {
   return Buffer.concat(chunks, size);
 }
 
-async function getValidatedAction(body, contentType) {
+function isProtocolForwardError(error) {
+  return error?.message === 'D4_UNEXPECTED_RESPONSE' || error?.message === 'D4_UNSAFE_SUMMARY';
+}
+
+async function parseValidatedUpload(body, contentType) {
   let parts;
   try { parts = await new Response(body, { headers: { 'Content-Type': contentType } }).formData(); }
   catch { throw new BridgeError(400, 'INVALID_REQUEST'); }
   const action = parts.get('expectedAction');
+  const clientSummaryRaw = parts.get('clientSummary');
   const frames = parts.getAll('frames');
   if ([...parts.keys()].length !== 8 || parts.getAll('expectedAction').length !== 1 ||
-    parts.getAll('clientSummary').length !== 1 || typeof parts.get('clientSummary') !== 'string' ||
+    parts.getAll('clientSummary').length !== 1 || typeof clientSummaryRaw !== 'string' ||
     !ACTIONS.includes(action) || frames.length !== 6 || frames.some((f) => typeof f === 'string' ||
       f.type !== 'image/jpeg' || f.size < 1 || f.size > 204800)) throw new BridgeError(400, 'INVALID_REQUEST');
-  return action;
+  let multiFaceDetected = false;
+  try {
+    const rows = JSON.parse(clientSummaryRaw);
+    if (Array.isArray(rows) && rows.some((row) => typeof row?.faceCount === 'number' && row.faceCount > 1)) {
+      multiFaceDetected = true;
+    }
+  } catch { /* Leave detailed summary schema validation to the diagnostic server. */ }
+  return { action, multiFaceDetected };
 }
 
 /** The diagnostic service only returns bounded summaries. Recheck at the browser boundary as well. */
@@ -220,6 +232,21 @@ export async function startDiagnosticsBridge({
     preprocessVersion: 'r02-bgr112-sface-minifas80-v1',
   };
 
+  // Decoupled upstream occupancy & post-interruption recovery gate (R02).
+  // Trial locks may release on disconnect/abort/reload, but Bridge never forwards another
+  // analyze call while an old upstream request is still in flight or unrecovered.
+  const upstreamState = {
+    inFlight: 0,
+    recoveryRequired: false,
+    lastFaultCode: null,
+  };
+  const upstreamGateView = () => ({
+    inFlight: upstreamState.inFlight,
+    busy: upstreamState.inFlight > 0,
+    recoveryRequired: upstreamState.recoveryRequired,
+    lastFaultCode: upstreamState.lastFaultCode,
+  });
+
   const config = () => ({
     mode: runMode,
     spec: isExploratory ? EXPLORATORY_SPEC : CALIBRATION_SPEC,
@@ -240,6 +267,7 @@ export async function startDiagnosticsBridge({
       clientYawConvention: 'IMAGE_RIGHT_POSITIVE',
     },
     evidenceDirHint: isExploratory ? '%LOCALAPPDATA%\\yixun\\p2-d4-evidence\\exploratory' : '%LOCALAPPDATA%\\yixun\\p2-d4-evidence',
+    upstreamGate: upstreamGateView(),
     ...(calibrationEvidence ? { calibration: calibrationEvidence.run.view(), evidenceId: calibrationEvidence.evidenceId } : {}),
     ...(exploratoryEvidence ? { workbench: exploratoryEvidence.run.view(), evidenceId: exploratoryEvidence.evidenceId } : {}),
     ...(!isExploratory ? {
@@ -286,11 +314,15 @@ export async function startDiagnosticsBridge({
       const parsedUrl = new URL(req.url ?? '/', origin);
       const path = parsedUrl.pathname;
 
-      if (req.method === 'GET' && path === '/bridge/config') return send(200, config());
+      if (req.method === 'GET' && path === '/bridge/config') {
+        if (exploratoryEvidence) await exploratoryEvidence.run.ensureExpiryRecorded();
+        return send(200, config());
+      }
       if (req.method === 'GET' && path === '/favicon.ico') return res.writeHead(204, headers).end();
 
       // Sanitized history & export routes (read-only allowlisted summary).
       if (req.method === 'GET' && path === '/bridge/workbench/history') {
+        if (exploratoryEvidence) await exploratoryEvidence.run.ensureExpiryRecorded();
         const view = exploratoryEvidence
           ? { stats: exploratoryEvidence.run.view().stats, trials: exploratoryEvidence.run.view().trials }
           : { stats: computeWorkbenchStats(preregTrials), trials: preregTrials.map((r) => ({ ...r })) };
@@ -339,13 +371,37 @@ export async function startDiagnosticsBridge({
         const page = req.headers['x-d4-page'];
         if (!UUID_RE.test(page ?? '')) throw new BridgeError(400, 'INVALID_REQUEST');
         if ((await collect(req, 32)).length) throw new BridgeError(400, 'INVALID_REQUEST');
+        let startedTrial = null;
+        let clientDisconnected = false;
+        const onStartClose = () => {
+          if (!res.writableEnded) {
+            clientDisconnected = true;
+            if (startedTrial) {
+              void exploratoryEvidence.run.interruptTrial(startedTrial, {
+                reason: 'BRIDGE_INTERRUPTED',
+                phase: 'STARTING',
+              }).catch(() => {});
+            }
+          }
+        };
+        if (path === '/bridge/workbench/trial/start') res.once('close', onStartClose);
         try {
           if (path === '/bridge/workbench/page') {
             await exploratoryEvidence.run.attach(page);
           } else if (path === '/bridge/workbench/trial/start') {
+            await exploratoryEvidence.run.ensureExpiryRecorded();
+            if (upstreamState.inFlight > 0) throw new BridgeError(409, 'D4_UPSTREAM_BUSY');
+            if (upstreamState.recoveryRequired) throw new BridgeError(409, 'D4_UPSTREAM_RECOVERY_REQUIRED');
             const action = req.headers['x-d4-action'];
             const mod = req.headers['x-d4-module'] ?? CONSOLE_MODULES.POSE_CAPTURE;
-            await exploratoryEvidence.run.startTrial(page, action, mod);
+            startedTrial = await exploratoryEvidence.run.startTrial(page, action, mod);
+            if (clientDisconnected || res.destroyed) {
+              await exploratoryEvidence.run.interruptTrial(startedTrial, {
+                reason: 'BRIDGE_INTERRUPTED',
+                phase: 'STARTING',
+              }).catch(() => {});
+              return;
+            }
           } else if (path === '/bridge/workbench/trial/abort') {
             const trialIdHeader = req.headers['x-d4-trial-id'];
             if (trialIdHeader !== undefined && !UUID_RE.test(trialIdHeader)) throw new BridgeError(400, 'INVALID_REQUEST');
@@ -365,6 +421,8 @@ export async function startDiagnosticsBridge({
         } catch (error) {
           if (error instanceof BridgeError) throw error;
           throw runError(error);
+        } finally {
+          if (path === '/bridge/workbench/trial/start') res.off('close', onStartClose);
         }
         return send(200, config());
       }
@@ -374,6 +432,7 @@ export async function startDiagnosticsBridge({
       if (route) {
         let body;
         let action;
+        let multiFaceDetected = false;
         let calibrationCapture;
         let exploratoryReservation;
         const page = req.headers['x-d4-page'];
@@ -388,11 +447,16 @@ export async function startDiagnosticsBridge({
             !/^multipart\/form-data;\s*boundary=(?:"[\w-]{12,70}"|[\w-]{12,70})$/iu.test(contentType ?? '')) {
             throw new BridgeError(400, 'INVALID_REQUEST');
           }
+          if (isExploratory) {
+            if (upstreamState.inFlight > 0) throw new BridgeError(409, 'D4_UPSTREAM_BUSY');
+            if (upstreamState.recoveryRequired) throw new BridgeError(409, 'D4_UPSTREAM_RECOVERY_REQUIRED');
+          }
           let reservationError;
           if (calibrationEvidence) {
             try { calibrationCapture = calibrationEvidence.run.pendingCapture(page); }
             catch (error) { reservationError = runError(error); }
           } else if (exploratoryEvidence) {
+            await exploratoryEvidence.run.ensureExpiryRecorded();
             if (!UUID_RE.test(page ?? '') || !UUID_RE.test(trialId ?? '')) {
               reservationError = new BridgeError(400, 'INVALID_REQUEST');
             } else {
@@ -412,9 +476,15 @@ export async function startDiagnosticsBridge({
           }
           if (reservationError) throw reservationError;
           if (calibrationEvidence || exploratoryEvidence) {
-            action = await getValidatedAction(body, contentType);
+            ({ action, multiFaceDetected } = await parseValidatedUpload(body, contentType));
           } else {
-            try { action = await getValidatedAction(body, contentType); } catch { action = null; }
+            try { ({ action, multiFaceDetected } = await parseValidatedUpload(body, contentType)); }
+            catch { action = null; }
+          }
+          // R01 defense-in-depth: refuse forwarding and lock session if reviewed summary contains >1 face.
+          if (exploratoryEvidence && multiFaceDetected) {
+            await exploratoryEvidence.run.securityLock('BYSTANDER_OR_UNAUTHORIZED_SUBJECT', 'REVIEWING', exploratoryReservation);
+            throw new BridgeError(409, 'BYSTANDER_OR_UNAUTHORIZED_SUBJECT');
           }
         }
 
@@ -445,6 +515,8 @@ export async function startDiagnosticsBridge({
               return;
             }
           } else if (exploratoryEvidence && action) {
+            if (upstreamState.inFlight > 0) throw new BridgeError(409, 'D4_UPSTREAM_BUSY');
+            if (upstreamState.recoveryRequired) throw new BridgeError(409, 'D4_UPSTREAM_RECOVERY_REQUIRED');
             try { exploratoryAttempt = await exploratoryEvidence.run.beginSubmit(page, exploratoryReservation, action); }
             catch (error) { throw runError(error); }
             if (cancel.signal.aborted) {
@@ -456,24 +528,51 @@ export async function startDiagnosticsBridge({
           }
 
           let result;
+          const trackAnalyzeOccupancy = req.method === 'POST' && isExploratory;
+          if (trackAnalyzeOccupancy) {
+            if (upstreamState.inFlight > 0) throw new BridgeError(409, 'D4_UPSTREAM_BUSY');
+            upstreamState.inFlight++;
+          }
           try {
             result = await forward(target, route, token, body, contentType, cancel.signal);
-          } catch {
+          } catch (error) {
             const elapsed = performance.now() - t0;
+            const protocolErr = isProtocolForwardError(error);
+            if (trackAnalyzeOccupancy) {
+              upstreamState.recoveryRequired = true;
+              upstreamState.lastFaultCode = protocolErr ? 'UPSTREAM_PROTOCOL_ERROR' : 'UPSTREAM_UNREACHABLE';
+            }
             if (calibrationAttempt) {
               await calibrationEvidence.run.complete(calibrationAttempt, 502, { publicErrorCode: 'D4_DIAGNOSTIC_UNAVAILABLE' }, elapsed);
             } else if (exploratoryAttempt) {
               await exploratoryEvidence.run.interruptTrial(exploratoryAttempt, {
-                reason: cancel.signal.aborted ? 'BRIDGE_INTERRUPTED' : 'UPSTREAM_UNREACHABLE',
+                reason: protocolErr
+                  ? 'UPSTREAM_PROTOCOL_ERROR'
+                  : (cancel.signal.aborted ? 'BRIDGE_INTERRUPTED' : 'UPSTREAM_UNREACHABLE'),
+                outcome: protocolErr ? 'PROTOCOL_ERROR' : (cancel.signal.aborted ? 'UNKNOWN_RESULT' : 'UPSTREAM_UNAVAILABLE'),
                 phase: 'SUBMIT',
                 transportDurationMs: elapsed,
                 publicErrorCode: 'D4_DIAGNOSTIC_UNAVAILABLE',
               }).catch(() => {});
             }
-            throw new BridgeError(502, 'D4_DIAGNOSTIC_UNAVAILABLE');
+            throw new BridgeError(502, protocolErr ? 'UPSTREAM_PROTOCOL_ERROR' : 'D4_DIAGNOSTIC_UNAVAILABLE');
+          } finally {
+            if (trackAnalyzeOccupancy) upstreamState.inFlight = Math.max(0, upstreamState.inFlight - 1);
           }
 
           const elapsed = performance.now() - t0;
+
+          // Health check clears recoveryRequired only when no analyze call is in flight and upstream reports 200 UP.
+          if (req.method === 'GET' && route === '/diag/v1/health') {
+            if (upstreamState.inFlight === 0 && result[0] === 200 && result[1]?.status === 'UP') {
+              upstreamState.recoveryRequired = false;
+              upstreamState.lastFaultCode = null;
+            }
+            if (isExploratory) {
+              result[1] = { ...result[1], upstreamBusy: upstreamState.inFlight > 0, recoveryRequired: upstreamState.recoveryRequired };
+            }
+          }
+
           if (calibrationAttempt) {
             const sanitized = await calibrationEvidence.run.complete(calibrationAttempt, ...result, elapsed);
             result[1].calibrationOutcome = sanitized.outcome;
@@ -486,9 +585,18 @@ export async function startDiagnosticsBridge({
               reviewDurationMs,
             }));
           } else if (exploratoryAttempt) {
+            const wasInterruptedInFlight = exploratoryAttempt.finalized === true;
             const sanitized = await exploratoryEvidence.run.completeTrial(exploratoryAttempt, ...result, {
               captureDurationMs, reviewDurationMs, transportDurationMs: elapsed,
             });
+            const isUpstreamAbnormal = wasInterruptedInFlight
+              || result[0] >= 500
+              || sanitized?.outcome === 'UPSTREAM_UNAVAILABLE'
+              || sanitized?.outcome === 'PROTOCOL_ERROR';
+            if (isUpstreamAbnormal) {
+              upstreamState.recoveryRequired = true;
+              upstreamState.lastFaultCode = sanitized?.stopReason ?? 'BRIDGE_INTERRUPTED';
+            }
             if (sanitized) result[1].workbenchTrial = sanitized;
           } else if (req.method === 'POST' && !isExploratory && action) {
             const projected = projectSanitizedTrial(summarizeExploratoryTrial({

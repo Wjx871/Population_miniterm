@@ -26,10 +26,12 @@ const STOP_SOURCES = new Map([
   ['OPERATOR_CLOSED_SESSION', 'OPERATOR'],
   ['CLIENT_AUTO_DIRECTION_CONTRADICTION', 'CLIENT_AUTOMATIC'],
   ['CLIENT_GATE_FAILED', 'CLIENT_AUTOMATIC'],
+  ['CLIENT_REVIEW_FAILED', 'CLIENT_AUTOMATIC'],
   ['CLIENT_TIMEOUT', 'CLIENT_AUTOMATIC'],
   ['CLIENT_INTERRUPTED', 'CLIENT_AUTOMATIC'],
   ['BRIDGE_INTERRUPTED', 'BRIDGE'],
   ['UPSTREAM_UNREACHABLE', 'UPSTREAM'],
+  ['UPSTREAM_PROTOCOL_ERROR', 'UPSTREAM'],
   ['BYSTANDER_OR_UNAUTHORIZED_SUBJECT', 'SECURITY'],
   ['SECURITY_BOUNDARY_VIOLATION', 'SECURITY'],
   ['ASSET_INTEGRITY_MISMATCH', 'SECURITY'],
@@ -129,31 +131,90 @@ export function summarizeCalibrationTrial(action, number, httpStatus, receipt, d
   };
 }
 
+const UPSTREAM_FAULT_ERROR_CODES = new Set([
+  'SERVICE_NOT_READY',
+  'INTERNAL_ERROR',
+  'D4_DIAGNOSTIC_UNAVAILABLE',
+]);
+
+const PROTOCOL_ERROR_CODES = new Set([
+  'INVALID_REQUEST',
+  'PAYLOAD_TOO_LARGE',
+  'VERSION_MISMATCH',
+]);
+
 /**
  * Project a completed exploratory trial response onto the strict allowlist.
- * Keeps PASS / REJECT / UNKNOWN_RESULT strictly distinct.
+ * Strictly distinguishes:
+ * - PASS (200, all 5 gates PASS, 6/6 same-frame match)
+ * - REJECT / GATE_FAILED (real model/gate rejection, e.g. 422 NO_FACE/LOW_QUALITY/LIVENESS_FAILED)
+ * - REJECT / SAME_FRAME_DISAGREEMENT (200 all 5 gates PASS, but same-frame comparison disagrees)
+ * - UNKNOWN_RESULT / UPSTREAM_UNAVAILABLE (500/502/503 or SERVICE_NOT_READY/INTERNAL_ERROR/network loss)
+ * - UNKNOWN_RESULT / PROTOCOL_ERROR (400/401/413/429 or malformed/unsafe summary)
  */
 export function summarizeExploratoryTrial({
   trialId, number, module = CONSOLE_MODULES.POSE_CAPTURE, action, httpStatus, receipt,
-  captureDurationMs = null, reviewDurationMs = null, transportDurationMs = null,
+  captureDurationMs = null, reviewDurationMs = null, transportDurationMs = null, protocolError = false,
 }) {
-  const hasExplicitDecision = receipt && ['PASS', 'REJECT'].includes(receipt.overallStatus)
-    && receipt.gates && typeof receipt.gates === 'object';
-  const base = summarizeCalibrationTrial(action, number, httpStatus, hasExplicitDecision ? receipt : null, transportDurationMs);
-  const overallResult = !hasExplicitDecision ? 'UNKNOWN_RESULT' : (base.outcome === 'PASS' ? 'PASS' : 'REJECT');
-  const outcome = !hasExplicitDecision ? 'UNKNOWN_RESULT' : base.outcome;
-  const stopReason = overallResult === 'PASS' ? null
-    : overallResult === 'UNKNOWN_RESULT' ? 'UPSTREAM_UNREACHABLE'
-    : outcome;
-  const stopSource = overallResult === 'PASS' ? null : 'UPSTREAM';
+  const hasStructuredReceipt = !!receipt && ['PASS', 'REJECT'].includes(receipt.overallStatus)
+    && !!receipt.gates && typeof receipt.gates === 'object';
+  const publicCode = ALLOWED_ERROR_CODES.has(receipt?.publicErrorCode) ? receipt.publicErrorCode : null;
+  const isUpstreamUnavailable = !protocolError && (
+    httpStatus === null || httpStatus === undefined || httpStatus === 0 || httpStatus >= 500
+    || UPSTREAM_FAULT_ERROR_CODES.has(publicCode)
+  );
+  const isProtocolError = protocolError || !hasStructuredReceipt || (
+    !isUpstreamUnavailable && (
+      [400, 401, 403, 413, 429].includes(httpStatus)
+      || PROTOCOL_ERROR_CODES.has(publicCode)
+    )
+  );
+  const base = summarizeCalibrationTrial(
+    action,
+    number,
+    httpStatus,
+    hasStructuredReceipt && !isUpstreamUnavailable && !isProtocolError ? receipt : null,
+    transportDurationMs,
+  );
+  let overallResult;
+  let outcome;
+  let stopReason;
+  let stopSource;
+  let kind;
+  if (isProtocolError) {
+    kind = 'TRIAL_INTERRUPTED';
+    overallResult = 'UNKNOWN_RESULT';
+    outcome = 'PROTOCOL_ERROR';
+    stopReason = 'UPSTREAM_PROTOCOL_ERROR';
+    stopSource = 'UPSTREAM';
+  } else if (isUpstreamUnavailable) {
+    kind = 'TRIAL_INTERRUPTED';
+    overallResult = 'UNKNOWN_RESULT';
+    outcome = 'UPSTREAM_UNAVAILABLE';
+    stopReason = 'UPSTREAM_UNREACHABLE';
+    stopSource = 'UPSTREAM';
+  } else if (base.outcome === 'PASS') {
+    kind = 'TRIAL';
+    overallResult = 'PASS';
+    outcome = 'PASS';
+    stopReason = null;
+    stopSource = null;
+  } else {
+    kind = 'TRIAL';
+    overallResult = 'REJECT';
+    outcome = base.outcome; // 'GATE_FAILED' or 'SAME_FRAME_DISAGREEMENT'
+    stopReason = base.outcome;
+    stopSource = 'UPSTREAM';
+  }
   return {
-    kind: overallResult === 'UNKNOWN_RESULT' ? 'TRIAL_INTERRUPTED' : 'TRIAL',
+    ...base,
+    kind,
     schemaVersion: EVIDENCE_SCHEMA_VERSION,
     mode: RUN_MODES.EXPLORATORY,
     spec: EXPLORATORY_SPEC,
     trialId,
     module,
-    ...base,
+    publicErrorCode: publicCode,
     submitted: true,
     overallResult,
     outcome,
@@ -294,6 +355,8 @@ export function createExploratoryRun(append, {
   let owner = null;
   let sessionStatus = 'ACTIVE'; // 'ACTIVE' | 'LOCKED' | 'CLOSED' | 'EXPIRED'
   let lockReason = null;
+  let sessionClosedLogged = false;
+  let expiryClosePromise = null;
   let nextTrialNumber = 0;
   let activeTrial = null; // { trialId, number, action, module, stage: 'STARTING'|'CAPTURING'|'SUBMITTING', submitted: boolean, finalized: boolean, owner }
   const trials = [];
@@ -303,6 +366,46 @@ export function createExploratoryRun(append, {
       sessionStatus = 'EXPIRED';
       lockReason = 'SESSION_EXPIRED';
     }
+  }
+
+  async function ensureExpiryRecorded() {
+    checkExpiry();
+    if (sessionStatus !== 'EXPIRED' || sessionClosedLogged) return;
+    if (expiryClosePromise) {
+      await expiryClosePromise;
+      return;
+    }
+    expiryClosePromise = (async () => {
+      if (activeTrial && !activeTrial.finalized) {
+        const current = activeTrial;
+        const wasSubmitting = current.stage === 'SUBMITTING' || current.submitted;
+        await finalizeNonDecision(current, {
+          kind: 'TRIAL_INTERRUPTED',
+          overallResult: wasSubmitting ? 'UNKNOWN_RESULT' : 'INTERRUPTED',
+          outcome: wasSubmitting ? 'UNKNOWN_RESULT' : 'INTERRUPTED',
+          reason: 'SESSION_EXPIRED',
+          phase: wasSubmitting ? 'SUBMIT' : 'CAPTURE',
+        });
+      }
+      if (!sessionClosedLogged) {
+        sessionClosedLogged = true;
+        await writeOrLock({
+          kind: 'SESSION_CLOSED',
+          schemaVersion: EVIDENCE_SCHEMA_VERSION,
+          mode: RUN_MODES.EXPLORATORY,
+          spec: EXPLORATORY_SPEC,
+          timeUtc: date(),
+          sessionId,
+          status: 'EXPIRED',
+          source: 'BRIDGE',
+          reason: 'SESSION_EXPIRED',
+          phase: 'SESSION',
+          trialCount: trials.length,
+        });
+      }
+    })();
+    try { await expiryClosePromise; }
+    finally { expiryClosePromise = null; }
   }
 
   function view() {
@@ -349,7 +452,10 @@ export function createExploratoryRun(append, {
     }
   }
 
-  async function finalizeNonDecision(trial, { kind, overallResult, reason, phase, captureDurationMs = null, reviewDurationMs = null, transportDurationMs = null, publicErrorCode = null }) {
+  async function finalizeNonDecision(trial, {
+    kind, overallResult, outcome = overallResult, reason, phase,
+    captureDurationMs = null, reviewDurationMs = null, transportDurationMs = null, publicErrorCode = null,
+  }) {
     if (!trial || trial.finalized) return null;
     const source = STOP_SOURCES.get(reason);
     if (!source || !STOP_PHASES.has(phase)) throw sessionError('INVALID_REQUEST');
@@ -366,7 +472,7 @@ export function createExploratoryRun(append, {
       physicalAction: trial.action,
       submitted: trial.submitted,
       overallResult,
-      outcome: overallResult,
+      outcome,
       httpStatus: null,
       publicErrorCode: ALLOWED_ERROR_CODES.has(publicErrorCode) ? publicErrorCode : null,
       captureDurationMs: safeDuration(captureDurationMs),
@@ -401,11 +507,12 @@ export function createExploratoryRun(append, {
   return {
     meta,
     view,
+    ensureExpiryRecorded,
     exportSummary(format) {
       return formatSanitizedExport(meta, trials, format);
     },
     async attach(page) {
-      checkExpiry();
+      await ensureExpiryRecorded();
       if (owner !== null && owner !== page && activeTrial && !activeTrial.finalized) {
         const previous = activeTrial;
         const wasSubmitting = previous.stage === 'SUBMITTING' || previous.submitted;
@@ -420,6 +527,7 @@ export function createExploratoryRun(append, {
       return view();
     },
     async startTrial(page, action, module = CONSOLE_MODULES.POSE_CAPTURE) {
+      await ensureExpiryRecorded();
       requireActiveSession();
       if (owner === null) owner = page;
       requireOwner(page);
@@ -430,6 +538,22 @@ export function createExploratoryRun(append, {
       if (nextTrialNumber >= maxTrials) {
         sessionStatus = 'LOCKED';
         lockReason = 'MAX_TRIALS_REACHED';
+        if (!sessionClosedLogged) {
+          sessionClosedLogged = true;
+          await writeOrLock({
+            kind: 'SESSION_CLOSED',
+            schemaVersion: EVIDENCE_SCHEMA_VERSION,
+            mode: RUN_MODES.EXPLORATORY,
+            spec: EXPLORATORY_SPEC,
+            timeUtc: date(),
+            sessionId,
+            status: 'LOCKED',
+            source: 'BRIDGE',
+            reason: 'SESSION_EXPIRED',
+            phase: 'SESSION',
+            trialCount: trials.length,
+          });
+        }
         throw sessionError('D4_SESSION_NOT_ACTIVE');
       }
       const trial = {
@@ -465,7 +589,7 @@ export function createExploratoryRun(append, {
         throw sessionError('D4_SESSION_NOT_ACTIVE');
       }
       trial.stage = 'CAPTURING';
-      return { trialId: trial.trialId, number: trial.number, action: trial.action, module: trial.module };
+      return trial;
     },
     pendingTrial(page, trialId) {
       requireActiveSession();
@@ -476,6 +600,7 @@ export function createExploratoryRun(append, {
       return activeTrial;
     },
     async beginSubmit(page, reservation, action) {
+      await ensureExpiryRecorded();
       if (this.pendingTrial(page, reservation.trialId) !== reservation) {
         throw sessionError('D4_TRIAL_NOT_READY');
       }
@@ -506,7 +631,9 @@ export function createExploratoryRun(append, {
       }
       return reservation;
     },
-    async completeTrial(reservation, httpStatus, receipt, { captureDurationMs = null, reviewDurationMs = null, transportDurationMs = null } = {}) {
+    async completeTrial(reservation, httpStatus, receipt, {
+      captureDurationMs = null, reviewDurationMs = null, transportDurationMs = null, protocolError = false,
+    } = {}) {
       if (!reservation || reservation.finalized) return null;
       reservation.finalized = true;
       const row = summarizeExploratoryTrial({
@@ -519,6 +646,7 @@ export function createExploratoryRun(append, {
         captureDurationMs,
         reviewDurationMs,
         transportDurationMs,
+        protocolError,
       });
       const projected = projectSanitizedTrial(row);
       try {
@@ -529,20 +657,62 @@ export function createExploratoryRun(append, {
       }
       return projected;
     },
-    async interruptTrial(reservation, { reason = 'BRIDGE_INTERRUPTED', phase = null, transportDurationMs = null, publicErrorCode = null } = {}) {
+    async interruptTrial(reservation, {
+      reason = 'BRIDGE_INTERRUPTED', phase = null, outcome = null, transportDurationMs = null, publicErrorCode = null,
+    } = {}) {
       if (!reservation || reservation.finalized) return null;
       const wasSubmitting = reservation.stage === 'SUBMITTING' || reservation.submitted;
+      const overallResult = wasSubmitting ? 'UNKNOWN_RESULT' : 'INTERRUPTED';
+      const resolvedOutcome = outcome ?? (
+        reason === 'UPSTREAM_PROTOCOL_ERROR' ? 'PROTOCOL_ERROR'
+          : reason === 'UPSTREAM_UNREACHABLE' ? 'UPSTREAM_UNAVAILABLE'
+          : overallResult
+      );
       return finalizeNonDecision(reservation, {
         kind: 'TRIAL_INTERRUPTED',
-        overallResult: wasSubmitting ? 'UNKNOWN_RESULT' : 'INTERRUPTED',
+        overallResult,
+        outcome: resolvedOutcome,
         reason,
         phase: phase ?? (wasSubmitting ? 'SUBMIT' : 'CAPTURE'),
         transportDurationMs,
         publicErrorCode,
       });
     },
+    async securityLock(reason, phase, reservation = null) {
+      await ensureExpiryRecorded();
+      if (!SECURITY_LOCK_REASONS.has(reason) || !STOP_PHASES.has(phase)) throw sessionError('INVALID_REQUEST');
+      const target = reservation && !reservation.finalized ? reservation : (activeTrial && !activeTrial.finalized ? activeTrial : null);
+      if (target) {
+        const wasSubmitting = target.stage === 'SUBMITTING' || target.submitted;
+        await finalizeNonDecision(target, {
+          kind: wasSubmitting ? 'TRIAL_INTERRUPTED' : 'TRIAL_ABORTED',
+          overallResult: wasSubmitting ? 'UNKNOWN_RESULT' : 'ABORTED',
+          reason,
+          phase,
+        });
+      }
+      if (sessionStatus === 'ACTIVE' && !sessionClosedLogged) {
+        sessionStatus = 'LOCKED';
+        lockReason = reason;
+        sessionClosedLogged = true;
+        await writeOrLock({
+          kind: 'SESSION_CLOSED',
+          schemaVersion: EVIDENCE_SCHEMA_VERSION,
+          mode: RUN_MODES.EXPLORATORY,
+          spec: EXPLORATORY_SPEC,
+          timeUtc: date(),
+          sessionId,
+          status: 'LOCKED',
+          source: 'SECURITY',
+          reason,
+          phase,
+          trialCount: trials.length,
+        });
+      }
+      return view();
+    },
     async abortTrial(page, trialId, reason, phase, { captureDurationMs = null, reviewDurationMs = null } = {}) {
-      checkExpiry();
+      await ensureExpiryRecorded();
       requireOwner(page);
       const source = STOP_SOURCES.get(reason);
       if (!source || source === 'BRIDGE' || !STOP_PHASES.has(phase)) throw sessionError('INVALID_REQUEST');
@@ -560,9 +730,10 @@ export function createExploratoryRun(append, {
           reviewDurationMs,
         });
       }
-      if (isSecurityLock && sessionStatus === 'ACTIVE') {
+      if (isSecurityLock && sessionStatus === 'ACTIVE' && !sessionClosedLogged) {
         sessionStatus = 'LOCKED';
         lockReason = reason;
+        sessionClosedLogged = true;
         await writeOrLock({
           kind: 'SESSION_CLOSED',
           schemaVersion: EVIDENCE_SCHEMA_VERSION,
@@ -580,7 +751,7 @@ export function createExploratoryRun(append, {
       return view();
     },
     async closeSession(page, reason = 'OPERATOR_CLOSED_SESSION') {
-      checkExpiry();
+      await ensureExpiryRecorded();
       if (owner !== null && page !== null && page !== owner) throw sessionError('D4_WRONG_PAGE');
       if (activeTrial && !activeTrial.finalized) {
         const wasSubmitting = activeTrial.stage === 'SUBMITTING' || activeTrial.submitted;
@@ -591,9 +762,10 @@ export function createExploratoryRun(append, {
           phase: wasSubmitting ? 'SUBMIT' : 'CAPTURE',
         });
       }
-      if (sessionStatus === 'ACTIVE') {
+      if (sessionStatus === 'ACTIVE' && !sessionClosedLogged) {
         sessionStatus = 'CLOSED';
         lockReason = reason;
+        sessionClosedLogged = true;
         await writeOrLock({
           kind: 'SESSION_CLOSED',
           schemaVersion: EVIDENCE_SCHEMA_VERSION,
