@@ -1,0 +1,221 @@
+{
+  "schemaVersion": 1,
+  "purpose": "P2-D.2 isolated procedural synthetic guidance only; no camera and no authentication decision",
+  "reviewedOn": "2026-12-07",
+  "assetStatus": "LOCAL_ISOLATED_VERIFICATION_ONLY",
+  "siteDirectory": "site-0.10.35",
+  "packageName": "@mediapipe/tasks-vision",
+  "packageVersion": "0.10.35",
+  "tarball": {
+    "url": "https://registry.npmjs.org/@mediapipe/tasks-vision/-/tasks-vision-0.10.35.tgz",
+    "path": "sources/tasks-vision-0.10.35.tgz",
+    "bytes": 10231005,
+    "sha256": "84597a25e13d123b5f4cbe768bb72e97a2c28c7a465f0ace287d8cbe5246bff0",
+    "integrity": "sha512-HOvadwVRE6JC+45nyYhmnywnr5h/J8KZvOeUNVOG9q/0875pZgItznFB9bRTvLc264YSJqiZ1NsIpCStJw/egg==",
+    "npmSha1": "ae1ff52d68550e0a4dd971ac6f67ef9aad7f946f",
+    "registryMetadataUrl": "https://registry.npmjs.org/@mediapipe%2ftasks-vision/0.10.35",
+    "etag": "\"f1ac9e7d5f9219379d5c3bc14dce1662\"",
+    "lastModified": "Mon, 27 Apr 2026 18:20:31 GMT",
+    "registryFileCount": 13,
+    "registryUnpackedBytes": 34845367
+  },
+  "model": {
+    "url": "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
+    "path": "sources/face_landmarker.task",
+    "deployPath": "/assets/mediapipe/face_landmarker.task",
+    "bytes": 3758596,
+    "sha256": "64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff",
+    "gcsGeneration": "1683136941916318",
+    "gcsCrc32c": "2FSEdQ==",
+    "gcsMd5": "sOcnSQehZEQE/vZrKN1thQ==",
+    "etag": "\"b0e7274907a1644404fef66b28dd6d85\"",
+    "lastModified": "Wed, 03 May 2023 18:02:21 GMT",
+    "zipMembers": [
+      {
+        "name": "face_detector.tflite",
+        "storedBytes": 229746,
+        "bytes": 229746,
+        "sha256": "b4578f35940bf5a1a655214a1cce5cab13eba73c1297cd78e1a04c2380b0152f"
+      },
+      {
+        "name": "face_landmarks_detector.tflite",
+        "storedBytes": 2553590,
+        "bytes": 2553590,
+        "sha256": "c7d54204ce0448474c7f3fa9af494787c0965cbdd6f20fc72867e43046bd43d5"
+      },
+      {
+        "name": "geometry_pipeline_metadata_landmarks.binarypb",
+        "storedBytes": 19376,
+        "bytes": 19376,
+        "sha256": "bdbcda96dfcb7da883da124aaa2c55dee49770d934f0fcc71747f8c21bdc75b4"
+      },
+      {
+        "name": "face_blendshapes.tflite",
+        "storedBytes": 955312,
+        "bytes": 955312,
+        "sha256": "4f36dded049db18d76048567439b2a7f58f1daabc00d78bfe8f3ad396a2d2082"
+      }
+    ]
+  },
+  "files": [
+    {
+      "archivePath": "package/package.json",
+      "path": "sources/stable-0.10.35/package/package.json",
+      "deployPath": null,
+      "role": "evidence-only",
+      "bytes": 1084,
+      "sha256": "5c96247445e57a2d087758114b116fed7d46eb401342aee19b1acc56d36fe707"
+    },
+    {
+      "archivePath": "package/README.md",
+      "path": "sources/stable-0.10.35/package/README.md",
+      "deployPath": null,
+      "role": "evidence-only",
+      "bytes": 8403,
+      "sha256": "aadce68d35bfc0dc75fd191bbf9e6285816e907eb43a6301b43bd9a29768f7c5"
+    },
+    {
+      "archivePath": "package/vision.d.ts",
+      "path": "sources/stable-0.10.35/package/vision.d.ts",
+      "deployPath": null,
+      "role": "evidence-only",
+      "bytes": 116918,
+      "sha256": "3825dba564fc06720dc0934b72a22711ac6b7491ae8662e573ac205699ea016b"
+    },
+    {
+      "archivePath": "package/vision_bundle.cjs",
+      "path": "sources/stable-0.10.35/package/vision_bundle.cjs",
+      "deployPath": "/assets/mediapipe/vision_bundle.cjs",
+      "role": "classic-worker-entry",
+      "bytes": 137566,
+      "sha256": "7fba4f9807297e229371318df577e96fc9f1b3d93e79075e3798ade2fc790c9e"
+    },
+    {
+      "archivePath": "package/vision_bundle.cjs.map",
+      "path": "sources/stable-0.10.35/package/vision_bundle.cjs.map",
+      "deployPath": null,
+      "role": "evidence-only",
+      "bytes": 344934,
+      "sha256": "5e452f1e3892a00f0e1088e59da4a2ae22de349519fc05adad7125653ce50168"
+    },
+    {
+      "archivePath": "package/vision_bundle.mjs",
+      "path": "sources/stable-0.10.35/package/vision_bundle.mjs",
+      "deployPath": "/assets/mediapipe/vision_bundle.mjs",
+      "role": "esm-entry",
+      "bytes": 136993,
+      "sha256": "55d7ab624fbb70dcc5adc4ae6d7ea9cfcb569139d3dbfbf2b1deafcb966bc0fe"
+    },
+    {
+      "archivePath": "package/vision_bundle.mjs.map",
+      "path": "sources/stable-0.10.35/package/vision_bundle.mjs.map",
+      "deployPath": null,
+      "role": "evidence-only",
+      "bytes": 344840,
+      "sha256": "6dd23c35b608c11952cee3bcfea74cadd24291ba3126abd9f297a146097dda02"
+    },
+    {
+      "archivePath": "package/wasm/vision_wasm_internal.js",
+      "path": "sources/stable-0.10.35/package/wasm/vision_wasm_internal.js",
+      "deployPath": "/assets/mediapipe/wasm/vision_wasm_internal.js",
+      "role": "classic-simd",
+      "bytes": 322044,
+      "sha256": "e7fd9858e8e8f221d9b96eddc11f8e077f263e0b7bbd79d3cbe882b134274f8c"
+    },
+    {
+      "archivePath": "package/wasm/vision_wasm_internal.wasm",
+      "path": "sources/stable-0.10.35/package/wasm/vision_wasm_internal.wasm",
+      "deployPath": "/assets/mediapipe/wasm/vision_wasm_internal.wasm",
+      "role": "classic-simd",
+      "bytes": 11153617,
+      "sha256": "6a5c64584c2ab61c763b6e204afbdbc7ce1caf7f5216187322bca8df94f646bc"
+    },
+    {
+      "archivePath": "package/wasm/vision_wasm_module_internal.js",
+      "path": "sources/stable-0.10.35/package/wasm/vision_wasm_module_internal.js",
+      "deployPath": "/assets/mediapipe/wasm/vision_wasm_module_internal.js",
+      "role": "module-simd",
+      "bytes": 322082,
+      "sha256": "1f1d6215324a1fe62f6742d49a3db911170987ca18ad8c1b75f1a1c82acf2b44"
+    },
+    {
+      "archivePath": "package/wasm/vision_wasm_module_internal.wasm",
+      "path": "sources/stable-0.10.35/package/wasm/vision_wasm_module_internal.wasm",
+      "deployPath": "/assets/mediapipe/wasm/vision_wasm_module_internal.wasm",
+      "role": "module-simd",
+      "bytes": 11153641,
+      "sha256": "617b8e0248dbd27e9d7ece4218004eae4cefb499196d1bb4fa0e3fef21708756"
+    },
+    {
+      "archivePath": "package/wasm/vision_wasm_nosimd_internal.js",
+      "path": "sources/stable-0.10.35/package/wasm/vision_wasm_nosimd_internal.js",
+      "deployPath": "/assets/mediapipe/wasm/vision_wasm_nosimd_internal.js",
+      "role": "classic-scalar",
+      "bytes": 321847,
+      "sha256": "438d1fe8ff7f4d946025bc211c291543c037d8a3785ed4eee60f1f521b236296"
+    },
+    {
+      "archivePath": "package/wasm/vision_wasm_nosimd_internal.wasm",
+      "path": "sources/stable-0.10.35/package/wasm/vision_wasm_nosimd_internal.wasm",
+      "deployPath": "/assets/mediapipe/wasm/vision_wasm_nosimd_internal.wasm",
+      "role": "classic-scalar",
+      "bytes": 10481398,
+      "sha256": "8a3092d34c79d3f57e6ba8592105e8a90f6b07c27891ffecd14cca428bfd3e31"
+    }
+  ],
+  "runtimeSelection": {
+    "classicSimdMinimum": [
+      "/assets/mediapipe/vision_bundle.cjs",
+      "/assets/mediapipe/wasm/vision_wasm_internal.js",
+      "/assets/mediapipe/wasm/vision_wasm_internal.wasm",
+      "/assets/mediapipe/face_landmarker.task"
+    ],
+    "classicScalarCompatibility": [
+      "/assets/mediapipe/wasm/vision_wasm_nosimd_internal.js",
+      "/assets/mediapipe/wasm/vision_wasm_nosimd_internal.wasm"
+    ],
+    "moduleSimdTest": [
+      "/assets/mediapipe/vision_bundle.mjs",
+      "/assets/mediapipe/wasm/vision_wasm_module_internal.js",
+      "/assets/mediapipe/wasm/vision_wasm_module_internal.wasm",
+      "/assets/mediapipe/face_landmarker.task"
+    ],
+    "moduleScalarArtifactPublished": false
+  },
+  "rejectedCandidate": {
+    "packageVersion": "1.3.0",
+    "assetStatus": "EXCLUDED_FROM_ALLOWLIST",
+    "reason": "The bundle implements a Google usage-log POST; the pinned npm artifact is retained for offline comparison only.",
+    "upstreamIssue": "https://github.com/google-ai-edge/mediapipe/issues/6407",
+    "url": "https://registry.npmjs.org/@mediapipe/tasks-vision/-/tasks-vision-1.3.0.tgz",
+    "path": "sources/tasks-vision-1.3.0.tgz",
+    "bytes": 9198884,
+    "sha256": "3cd0ef3e0e24d772580eb79c021c971d6efa0f8406bd72ae0c5b46acc9209e7a",
+    "integrity": "sha512-o6WLaHNBATRfbPJxK/gtsE8qpl4FWyyXNnDBERwRWymZ7Ep+/IcDdvj9hq0OYxotTgW1g8c2HCPRJwkFRVD1qA==",
+    "npmSha1": "b93058b2614054ca74ea2cae3539704e1a2dc866",
+    "etag": "\"1e0d1854dc20f6a1f90fd035ae205336\"",
+    "lastModified": "Thu, 03 Dec 2026 20:05:36 GMT"
+  },
+  "licensing": {
+    "npmPackageJsonLicense": "Apache-2.0",
+    "npmTarballHasLicenseFile": false,
+    "npmTarballHasNoticeFile": false,
+    "sourceRelease": "https://github.com/google-ai-edge/mediapipe/releases/tag/v0.10.35",
+    "sourceCommit": "f8ef212d5c962c0e853db7e59d217056b187084b",
+    "sourceLicense": {
+      "url": "https://raw.githubusercontent.com/google-ai-edge/mediapipe/f8ef212d5c962c0e853db7e59d217056b187084b/LICENSE",
+      "path": "sources/legal/mediapipe-v0.10.35.LICENSE.txt",
+      "bytes": 12331,
+      "sha256": "8707eef0533987efc5b155d64761eeb6e20793f50b9bd1a68dad1cf4719d0ed8"
+    },
+    "faceLandmarkerDocs": "https://developers.google.com/edge/mediapipe/solutions/vision/face_landmarker",
+    "bundleModelCard": "https://huggingface.co/litert-community/MediaPipe-FaceLandmarker",
+    "modelLicenseEvidence": "Exact SHA-256 is listed as Apache-2.0 in documentation-linked bundle card; three component cards give Apache-2.0. No standalone archive license/NOTICE.",
+    "terms": "https://developers.google.com/edge/mediapipe/legal/tos",
+    "riskSummary": "Cannot infer exact third-party WASM notices or a complete checkpoint training provenance chain from the source license. The Terms disclose usage metrics; offline browser evidence is version/scope bounded.",
+    "localIsolatedPrototype": "ALLOWED_FOR_SYNTHETIC_VALIDATION",
+    "closedCourseSelfHosting": "CONDITIONAL_ON_NOTICE_AND_REVIEW",
+    "publicRedistribution": "BLOCKED_PENDING_ARTIFACT_SPECIFIC_REVIEW",
+    "productionUse": "BLOCKED_PENDING_ARTIFACT_SPECIFIC_REVIEW"
+  }
+}
