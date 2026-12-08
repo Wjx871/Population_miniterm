@@ -21,17 +21,41 @@ export const OVERALL_RESULTS = Object.freeze([
 
 export const ACTIONS = Object.freeze(['TURN_LEFT', 'TURN_RIGHT']);
 
-export const TEST_TYPES = Object.freeze(['A_POSE_CAPTURE', 'B1_FULL_LIVENESS', 'B2_PASSIVE_PAD_ONLY', 'B3_ACTIVE_CONTINUITY']);
+export const IDENTITY_TEST_TYPES = Object.freeze(['C1_TEMPORARY_ENROLL', 'C2_IDENTITY_VERIFY']);
+export const TEST_TYPES = Object.freeze(['A_POSE_CAPTURE', 'B1_FULL_LIVENESS', 'B2_PASSIVE_PAD_ONLY', 'B3_ACTIVE_CONTINUITY', ...IDENTITY_TEST_TYPES]);
+export const IDENTITY_OUTCOMES = Object.freeze([
+  'ENROLL_SUCCESS', 'MATCH', 'NO_MATCH', 'NO_TEMPLATE', 'TEMPLATE_EXPIRED', 'VERSION_MISMATCH',
+  'LIVENESS_REJECTED', 'ABORTED', 'UNKNOWN_RESULT', 'SERVICE_UNAVAILABLE', 'TEMPLATE_ALREADY_EXISTS',
+]);
+export const COMPARED_OUTCOMES = Object.freeze(['MATCH', 'NO_MATCH']);
+const runtimeVersions = (bundle) => Object.freeze({
+  modelVersion: bundle, modelBundleVersion: bundle,
+  preprocessVersion: 'r02-bgr112-sface-minifas80-v1', policyVersion: 'r02-policy-v1',
+});
+export const EXPECTED_VERSIONS = Object.freeze({
+  SYNTHETIC_FIXTURE: runtimeVersions('fixture-bundle-1'),
+  ISOLATED_MODELS: runtimeVersions('r02-bundle-v1'),
+});
+export function validLivenessVersions(versions, mode) {
+  const expected = Object.hasOwn(EXPECTED_VERSIONS, mode) ? EXPECTED_VERSIONS[mode] : null;
+  return Boolean(expected && versions && typeof versions === 'object' && Object.keys(versions).length === 4
+    && Object.entries(expected).every(([key, value]) => Object.hasOwn(versions, key) && versions[key] === value));
+}
+export const sampleModeForCategory = (category) => category === 'SYNTHETIC_FIXTURE' ? 'SYNTHETIC_FIXTURE' : 'ISOLATED_MODELS';
+export const opaqueTemplateId = (value) => typeof value === 'string' && /^[a-f0-9]{32}$/u.test(value) ? value : null;
 export const SAMPLE_CATEGORIES = Object.freeze(['SYNTHETIC_FIXTURE', 'LIVE_HUMAN', 'APPROVED_NON_LIVE_SAMPLE']);
 export const RESULT_SCOPE_BY_TEST_TYPE = Object.freeze({
   A_POSE_CAPTURE: 'POSE_CAPTURE_DIAGNOSTIC',
   B1_FULL_LIVENESS: 'FULL_LIVENESS_DIAGNOSTIC',
   B2_PASSIVE_PAD_ONLY: 'PAD_ONLY_DIAGNOSTIC',
   B3_ACTIVE_CONTINUITY: 'ACTIVE_CONTINUITY_ONLY_DIAGNOSTIC',
+  C1_TEMPORARY_ENROLL: 'TEMPORARY_ENROLL_DIAGNOSTIC',
+  C2_IDENTITY_VERIFY: 'IDENTITY_VERIFY_1TO1_DIAGNOSTIC',
 });
 export const FAILURE_CATEGORIES = Object.freeze([
   'NONE', 'MULTI_FACE', 'NO_FACE', 'LOW_QUALITY', 'REVERSE_TURN', 'ACTION_NOT_COMPLETED',
   'IDENTITY_CONTINUITY_FAILED', 'GEOMETRY_CONTINUITY_FAILED', 'PASSIVE_PAD_FAILED', 'EMBEDDING_INVALID', 'INTERNAL_ERROR',
+  'TEMPLATE_INVALIDATED_DURING_VERIFY', 'SAME_FRAME_DISAGREEMENT', ...IDENTITY_OUTCOMES,
 ]);
 export const PAD_MODEL_STATUSES = Object.freeze(['PASS', 'FAIL', 'NOT_RUN', 'NOT_OBSERVABLE']);
 export const expectedFramesForTestType = (type) => type === 'B2_PASSIVE_PAD_ONLY' ? 3 : 6;
@@ -91,7 +115,7 @@ const STOP_PHASE_ALLOWLIST = new Set([
 ]);
 const OUTCOME_ALLOWLIST = new Set([
   'PASS', 'GATE_FAILED', 'SAME_FRAME_DISAGREEMENT', 'ABORTED', 'INTERRUPTED',
-  'UNKNOWN_RESULT', 'UPSTREAM_UNAVAILABLE', 'PROTOCOL_ERROR',
+  'UNKNOWN_RESULT', 'UPSTREAM_UNAVAILABLE', 'PROTOCOL_ERROR', ...IDENTITY_OUTCOMES,
 ]);
 const MODULE_ALLOWLIST = new Set(Object.values(CONSOLE_MODULES));
 
@@ -143,6 +167,10 @@ export function projectSanitizedTrial(item) {
   const sampleCategory = SAMPLE_CATEGORIES.includes(item?.sampleCategory) ? item.sampleCategory : 'SYNTHETIC_FIXTURE';
   const expectedFrames = expectedFramesForTestType(testType);
   const padOnly = testType === 'B2_PASSIVE_PAD_ONLY';
+  const identity = IDENTITY_TEST_TYPES.includes(testType);
+  const identityOutcome = identity && IDENTITY_OUTCOMES.includes(item?.identityOutcome) ? item.identityOutcome
+    : identity ? overallResult === 'ABORTED' ? 'ABORTED' : 'UNKNOWN_RESULT' : null;
+  const sampleMode = sampleModeForCategory(sampleCategory);
   return {
     trialId: safeUuid(item?.trialId),
     number: Number.isInteger(item?.number) && item.number >= 1 ? item.number : null,
@@ -151,9 +179,14 @@ export function projectSanitizedTrial(item) {
     testType,
     sampleCategory,
     resultScope: RESULT_SCOPE_BY_TEST_TYPE[testType],
-    fullLivenessChainCompleted: (testType === 'A_POSE_CAPTURE' || testType === 'B1_FULL_LIVENESS')
-      && overallResult === 'PASS' && item?.fullLivenessChainCompleted === true,
+    fullLivenessChainCompleted: (identity || ((testType === 'A_POSE_CAPTURE' || testType === 'B1_FULL_LIVENESS')
+      && overallResult === 'PASS')) && item?.fullLivenessChainCompleted === true,
     failureCategory: FAILURE_CATEGORIES.includes(item?.failureCategory) ? item.failureCategory : 'NONE',
+    versions: validLivenessVersions(item?.versions, sampleMode) ? { ...item.versions } : null,
+    identityOutcome,
+    identityComparisonStatus: identity ? (testType === 'C2_IDENTITY_VERIFY' && COMPARED_OUTCOMES.includes(identityOutcome)
+      && item?.identityComparisonStatus === 'RAN' ? 'RAN' : 'NOT_RUN') : null,
+    templateId: identity ? opaqueTemplateId(item?.templateId) : null,
     physicalAction: padOnly ? 'NONE' : ACTIONS.includes(item?.physicalAction) ? item.physicalAction : null,
     submitted: item?.submitted === true,
     overallResult,
@@ -208,7 +241,7 @@ function summarizeBucket(rows) {
     else if (row.overallResult === 'REJECT') {
       reject++;
       if (row.outcome === 'SAME_FRAME_DISAGREEMENT') sameFrameDisagreement++;
-      else gateFailed++;
+      else if (!IDENTITY_TEST_TYPES.includes(row.testType) || row.outcome === 'LIVENESS_REJECTED') gateFailed++;
     } else if (row.overallResult === 'ABORTED') aborted++;
     else if (row.overallResult === 'INTERRUPTED') interrupted++;
     else {
@@ -263,7 +296,7 @@ function summarizeBucket(rows) {
  * aborted, or unconfirmed trials.
  * @param {Array<Record<string, unknown>>} trials
  */
-export function computeWorkbenchStats(trials) {
+export function computeWorkbenchStats(trials, templateEvents = []) {
   const safeTrials = Array.isArray(trials) ? trials.map(projectSanitizedTrial) : [];
   const overall = summarizeBucket(safeTrials);
   const byAction = Object.fromEntries([...ACTIONS, 'NONE'].map((action) => [
@@ -277,13 +310,45 @@ export function computeWorkbenchStats(trials) {
     const rows = safeTrials.filter((row) => row.testType === testType);
     return [testType, { ...summarizeBucket(rows), bySampleCategory: sampleBreakdown(rows) }];
   }));
+  const enroll = safeTrials.filter((row) => row.testType === 'C1_TEMPORARY_ENROLL');
+  const verify = safeTrials.filter((row) => row.testType === 'C2_IDENTITY_VERIFY');
+  const compared = verify.filter((row) => row.identityComparisonStatus === 'RAN');
+  const count = (rows, outcome) => rows.filter((row) => row.identityOutcome === outcome).length;
+  const matchCount = count(compared, 'MATCH');
+  const enrollSuccessCount = count(enroll, 'ENROLL_SUCCESS');
+  const enrollLivenessRejectedCount = count(enroll, 'LIVENESS_REJECTED');
+  const interruptedCount = verify.filter((row) => row.overallResult === 'INTERRUPTED'
+    || (row.overallResult === 'UNKNOWN_RESULT' && row.stopReason === 'BRIDGE_INTERRUPTED')).length;
+  const identityStats = {
+    enrollTotal: enroll.length, enrollSuccessCount, enrollLivenessRejectedCount,
+    enrollOtherFailCount: enroll.length - enrollSuccessCount - enrollLivenessRejectedCount,
+    verifyTotal: verify.length, verifyComparedCount: compared.length,
+    matchCount, noMatchCount: count(compared, 'NO_MATCH'),
+    verifyMatchRate: compared.length && new Set(verify.map((row) => row.sampleCategory)).size === 1
+      ? Number((matchCount / compared.length).toFixed(4)) : null,
+    verifyNotRunCount: verify.length - compared.length,
+    livenessRejectedCount: count(verify, 'LIVENESS_REJECTED'), noTemplateCount: count(verify, 'NO_TEMPLATE'),
+    templateExpiredCount: count(verify, 'TEMPLATE_EXPIRED'), versionMismatchCount: count(verify, 'VERSION_MISMATCH'),
+    abortedCount: count(verify, 'ABORTED'), interruptedCount,
+    unknownResultCount: count(verify, 'UNKNOWN_RESULT') - interruptedCount,
+    serviceUnavailableCount: count(verify, 'SERVICE_UNAVAILABLE'),
+    templateClearCount: projectTemplateEvents(templateEvents).length,
+  };
   return {
     ...overall,
     byAction,
     byTestType,
     bySampleCategory: sampleBreakdown(safeTrials),
+    identityStats,
     disclaimer: '开发调试统计仅供工程排障，不代表模型真实准确率、FAR、FRR 或正式独立评测指标。',
   };
+}
+
+function projectTemplateEvents(events) {
+  return Array.isArray(events) ? events.filter((event) => event?.kind === 'TEMPLATE_CLEARED' && safeIso(event.timeUtc))
+    .map((event) => ({ kind: 'TEMPLATE_CLEARED', timeUtc: safeIso(event.timeUtc),
+      reason: ['OPERATOR', 'SESSION_CLOSED', 'SESSION_EXPIRED', 'SECURITY_LOCK', 'BRIDGE_SHUTDOWN'].includes(event.reason)
+        ? event.reason : null })) : [];
 }
 
 function projectSessionMeta(meta) {
@@ -323,16 +388,18 @@ function csvCell(value) {
  * @param {Array<Record<string, unknown>>} trials
  * @param {'json'|'csv'} format
  */
-export function formatSanitizedExport(sessionMeta, trials, format) {
+export function formatSanitizedExport(sessionMeta, trials, format, templateEvents = []) {
   const safeMeta = projectSessionMeta(sessionMeta);
   const safeTrials = Array.isArray(trials) ? trials.map(projectSanitizedTrial) : [];
-  const stats = computeWorkbenchStats(safeTrials);
+  const safeEvents = projectTemplateEvents(templateEvents);
+  const stats = computeWorkbenchStats(safeTrials, safeEvents);
   if (format === 'json') {
     return JSON.stringify({
       exportedAtUtc: new Date().toISOString(),
       session: safeMeta,
       stats,
       trials: safeTrials,
+      templateEvents: safeEvents,
     }, null, 2);
   }
   if (format === 'csv') {
@@ -346,6 +413,8 @@ export function formatSanitizedExport(sessionMeta, trials, format) {
       'testType', 'sampleCategory', 'resultScope', 'fullLivenessChainCompleted', 'failureCategory',
       'passivePadDetail_fusionStatus', 'passivePadDetail_v1seStatus', 'passivePadDetail_v2Status',
       'passivePadDetail_v1sePassedCount', 'passivePadDetail_v2PassedCount', 'passivePadDetail_evaluatedCount',
+      'identityOutcome', 'identityComparisonStatus', 'templateId', 'modelVersion', 'modelBundleVersion',
+      'preprocessVersion', 'policyVersion', 'eventKind', 'eventReason',
     ];
     const lines = [header.join(',')];
     for (const row of safeTrials) {
@@ -361,7 +430,13 @@ export function formatSanitizedExport(sessionMeta, trials, format) {
         row.testType, row.sampleCategory, row.resultScope, row.fullLivenessChainCompleted, row.failureCategory,
         row.passivePadDetail.fusionStatus, row.passivePadDetail.v1seStatus, row.passivePadDetail.v2Status,
         row.passivePadDetail.v1sePassedCount, row.passivePadDetail.v2PassedCount, row.passivePadDetail.evaluatedCount,
+        row.identityOutcome, row.identityComparisonStatus, row.templateId, row.versions?.modelVersion,
+        row.versions?.modelBundleVersion, row.versions?.preprocessVersion, row.versions?.policyVersion, null, null,
       ].map(csvCell).join(','));
+    }
+    for (const event of safeEvents) {
+      lines.push(header.map((key) => csvCell(({ timeUtc: event.timeUtc, mode: safeMeta.mode,
+        module: CONSOLE_MODULES.ENROLL_VERIFY, eventKind: event.kind, eventReason: event.reason })[key])).join(','));
     }
     return lines.join('\r\n') + '\r\n';
   }

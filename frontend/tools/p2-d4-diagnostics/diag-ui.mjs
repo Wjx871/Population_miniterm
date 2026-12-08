@@ -3,7 +3,7 @@
  * Uses textContent-only DOM construction (no unsafe innerHTML) and strict allowlist display.
  */
 
-import { GATE_KEYS, PAD_MODEL_STATUSES, SAMPLE_CATEGORIES, TEST_TYPES, expectedFramesForTestType } from './diag-stats.mjs';
+import { GATE_KEYS, IDENTITY_TEST_TYPES, PAD_MODEL_STATUSES, SAMPLE_CATEGORIES, TEST_TYPES, expectedFramesForTestType } from './diag-stats.mjs';
 
 const GATE_LABELS = Object.freeze({
   quality: '质量检查',
@@ -31,6 +31,8 @@ const TEST_LABELS = Object.freeze({
   B1_FULL_LIVENESS: 'B1 完整活体',
   B2_PASSIVE_PAD_ONLY: 'B2 仅被动活体',
   B3_ACTIVE_CONTINUITY: 'B3 主动动作与连续性',
+  C1_TEMPORARY_ENROLL: 'C1 临时登记',
+  C2_IDENTITY_VERIFY: 'C2 1:1 身份核验',
 });
 
 const SAMPLE_LABELS = Object.freeze({
@@ -43,6 +45,8 @@ const SCOPE_NOTES = Object.freeze({
   B1_FULL_LIVENESS: '覆盖完整活体推理诊断，结果不用于生产认证。',
   B2_PASSIVE_PAD_ONLY: '仅检查质量和被动活体。未执行主动动作、连续性与特征提取；专项通过不等于通过完整活体或业务认证。',
   B3_ACTIVE_CONTINUITY: '仅检查质量、主动动作与连续性。未执行被动 PAD 与最终特征验收；专项通过不等于通过完整活体或业务认证。',
+  C1_TEMPORARY_ENROLL: '通过完整活体门禁后仅在当前隔离进程内存登记临时模板，登记成功不绑定正式账号。',
+  C2_IDENTITY_VERIFY: '通过完整活体门禁后才可与当前临时模板执行 1:1 比较。MATCH ≠ 正式登录；门禁拒绝时不执行身份比较。',
 });
 
 const SKIPPED_GATES = Object.freeze({
@@ -75,25 +79,13 @@ export const PLACEHOLDER_MODULES = Object.freeze({
   },
   C_ENROLL_VERIFY: {
     title: '模块 C：人脸登记与 1:1 身份核验',
-    statusText: '待开发（本轮不新增模板接口、不持久化模板、不接入真实身份数据）',
-    scope: '验证真正的跨采集组 1:1 身份核验能力，明确区分“组内跨帧身份连续性”与“跨组 1:1 登记模板匹配”。',
-    plannedItems: [
-      '本人初始登记：通过完整推理门禁并提取 SFace 128 维特征，范数须在 [0.999, 1.001]',
-      '在本机隔离诊断进程内存建立短生命周期临时模板（禁止明文写入磁盘、日志或浏览器）',
-      '本人重新采集 1:1 核验及合理光照/距离变化回归',
-      '执行 float64 余弦相似度核验，候选阈值 0.40；modelBundleVersion、preprocessVersion、policyVersion 三个版本全部精确匹配',
-      '临时模板一键清除与重新登记后的状态验证',
-    ],
-    extensionPoints: [
-      '在独立诊断服务新增内存临时模板生命周期端点（enroll / verify / clear），不落盘明文向量',
-      '复用工作台试次隔离锁、同帧复核与脱敏历史统计，新增模块 C 登记状态栏',
-      '结果卡片新增 1:1 匹配结论与阈值比对状态，不向浏览器回传明文 128 维向量',
-      '核验行为和阈值配置参考 Java FaceLoginTxService / FaceAuthProperties',
-    ],
+    badgeText: '仅自由调试',
+    statusText: 'PREREGISTERED 模式仅开放模块 A；临时登记与身份核验只在 EXPLORATORY 模式下运行。',
+    scope: '本页只读。临时模板、身份核验和清除记录不会进入正式预注册验收。',
   },
   D_FULL_AUTH_FLOW: {
     title: '模块 D：完整认证业务链路测试',
-    statusText: '待开发（留待 P2-F 及 R07/R08 阶段，本轮不启动 Java / MySQL 或业务联调）',
+    statusText: '待开发（本轮不启动 Java / MySQL 或业务联调）',
     scope: '仅连接明确授权的隔离测试环境，覆盖冻结契约 FAPI-01～FAPI-07 完整认证链路验证，严禁接入真实人口库。',
     plannedItems: [
       'FAPI-01 本人绑定状态 / FAPI-02 密码复验 / FAPI-03 登记 / FAPI-04 更新 / FAPI-05 撤销',
@@ -114,6 +106,50 @@ function el(tag, className, text) {
   if (className) node.className = className;
   if (text !== undefined && text !== null) node.textContent = String(text);
   return node;
+}
+
+const VERSION_FIELDS = Object.freeze([
+  ['modelVersion', '模型响应版本'],
+  ['modelBundleVersion', '运行模型包版本'],
+  ['preprocessVersion', '预处理版本'],
+  ['policyVersion', '策略版本'],
+]);
+
+function renderKeyValues(items) {
+  const grid = el('div', 'kv-grid');
+  for (const [label, value] of items) {
+    const box = el('div', 'kv-item');
+    box.append(el('span', 'kv-label', label), el('span', 'kv-value', value ?? '—'));
+    grid.append(box);
+  }
+  return grid;
+}
+
+function renderVersions(versions) {
+  const section = el('section', 'result-versions');
+  section.append(el('h3', null, '服务端实际版本'),
+    renderKeyValues(VERSION_FIELDS.map(([field, label]) => [`${label} · ${field}`, versions[field]])));
+  return section;
+}
+
+export function renderIdentityTemplate(statusNode, metadataNode, template, pending, unavailable) {
+  const status = pending ? 'CHECKING' : unavailable ? 'SERVICE_UNAVAILABLE' : (template?.status ?? 'NOT_CHECKED');
+  statusNode.dataset.status = status;
+  statusNode.className = `badge ${status === 'TEMPLATE_ACTIVE' ? 'badge-pass' : status === 'TEMPLATE_EXPIRED' ? 'badge-reject' : 'badge-neutral'}`;
+  statusNode.textContent = ({
+    TEMPLATE_ACTIVE: '有效模板', TEMPLATE_EXPIRED: '模板已过期', NO_TEMPLATE: '无临时模板',
+    CHECKING: '正在查询或清除', SERVICE_UNAVAILABLE: '模板状态暂不可用', NOT_CHECKED: '尚未查询',
+  })[status] ?? '模板状态暂不可用';
+  metadataNode.replaceChildren();
+  metadataNode.hidden = status !== 'TEMPLATE_ACTIVE';
+  if (metadataNode.hidden) return;
+  const grid = renderKeyValues([
+    ['不透明临时 ID', template.templateId], ['样本模式', template.sampleMode],
+    ['创建时间 (UTC)', template.createdAtUtc], ['过期时间 (UTC)', template.expiresAtUtc],
+    ['查询时剩余有效期', Number.isFinite(template.remainingTtlSec) ? `${template.remainingTtlSec} 秒` : '—'],
+    ...VERSION_FIELDS.map(([field, label]) => [`${label} · ${field}`, template.versions?.[field]]),
+  ]);
+  metadataNode.replaceChildren(...grid.children);
 }
 
 export function formatMs(value) {
@@ -143,13 +179,33 @@ function renderLivenessDetails(trial, latest) {
   if (latest) scope.id = 'result-scope';
   const sample = el('p', 'sample-notice', trial.sampleCategory === 'SYNTHETIC_FIXTURE'
     ? 'SYNTHETIC_FIXTURE · 合成数据只用于验证流程，不构成真人或非活体拒绝证据。'
-    : `${trial.sampleCategory} · ${SAMPLE_LABELS[trial.sampleCategory]}`);
+    : `${trial.sampleCategory} · ${SAMPLE_LABELS[trial.sampleCategory]}（仅统计分类，不代表运行授权）`);
   if (latest) sample.id = 'result-sample-category';
   sample.dataset.category = trial.sampleCategory;
   const failure = el('p', 'failure-note', `失败类别：${trial.failureCategory ?? '—'}`);
   if (latest) failure.id = 'result-failure-category';
   frag.append(scope, sample, failure);
   return frag;
+}
+
+function renderIdentityOutcome(trial, latest) {
+  const result = el('div', 'identity-outcome-grid');
+  const outcome = trial.identityOutcome ?? 'UNKNOWN_RESULT';
+  const comparison = trial.identityComparisonStatus === 'RAN' ? 'RAN' : 'NOT_RUN';
+  const outcomeNode = el('strong', null, outcome);
+  const comparisonNode = el('strong', null, comparison);
+  if (latest) {
+    outcomeNode.id = 'identity-outcome';
+    comparisonNode.id = 'identity-comparison-status';
+  }
+  const identity = el('p', 'diagnostic-scope', '身份结果：');
+  identity.append(outcomeNode);
+  const ran = el('p', 'diagnostic-scope', '身份比较：');
+  ran.append(comparisonNode);
+  if (comparison === 'NOT_RUN') ran.append(' · 未执行 1:1 比较');
+  result.append(identity, ran);
+  if (trial.templateId) result.append(el('p', 'failure-note', `不透明临时 ID：${trial.templateId}`));
+  return result;
 }
 
 function renderPadModels(trial, latest) {
@@ -181,6 +237,9 @@ function buildTrialDetailFragment(trial, latest = false) {
   const frameTarget = expectedFramesForTestType(testType);
   const matches = (key) => `${trial.comparison?.[key]?.match ?? 0}/${frameTarget}`;
   if (SCOPE_NOTES[testType]) frag.append(renderLivenessDetails(trial, latest));
+  const identityTrial = IDENTITY_TEST_TYPES.includes(testType);
+  if (identityTrial) frag.append(renderIdentityOutcome(trial, latest));
+  if (trial.versions && SCOPE_NOTES[testType]) frag.append(renderVersions(trial.versions));
 
   const kvGrid = el('div', 'kv-grid');
   const stopText = trial.stopReason
@@ -224,7 +283,7 @@ function buildTrialDetailFragment(trial, latest = false) {
     gatesGrid.append(card);
   }
   frag.append(gatesGrid);
-  if (testType === 'B1_FULL_LIVENESS' || padOnly) frag.append(renderPadModels(trial, latest));
+  if (testType === 'B1_FULL_LIVENESS' || padOnly || identityTrial) frag.append(renderPadModels(trial, latest));
 
   frag.append(el(
     'p',
@@ -299,7 +358,7 @@ export function renderStatsCard(container, stats, includeBreakdown = false) {
     const mixed = el('p', 'stats-disclaimer', '不同专项或样本类别不计算混合通过率；请按专项与样本类别查看。');
     mixed.id = 'stats-mixed-scopes';
     container.append(mixed);
-  } else {
+  } else if (!stats.identityStats?.enrollTotal && !stats.identityStats?.verifyTotal) {
     const decidedBox = el('div', 'kv-item');
     decidedBox.append(
       el('span', 'kv-label', '已判定试次通过率 = PASS / (PASS + REJECT)'),
@@ -349,7 +408,7 @@ export function renderStatsCard(container, stats, includeBreakdown = false) {
   container.append(table);
 
   if (includeBreakdown) {
-    const testRows = TEST_TYPES.flatMap((type) => {
+    const testRows = TEST_TYPES.filter((type) => !IDENTITY_TEST_TYPES.includes(type)).flatMap((type) => {
       const bucket = stats.byTestType?.[type];
       return [[TEST_LABELS[type], bucket], ...(bucket?.mixedSampleCategories
         ? SAMPLE_CATEGORIES.filter((cat) => bucket.bySampleCategory?.[cat]?.totalTrials)
@@ -361,6 +420,7 @@ export function renderStatsCard(container, stats, includeBreakdown = false) {
       SAMPLE_CATEGORIES.map((category) => [SAMPLE_LABELS[category], stats.bySampleCategory?.[category]]));
     bySample.id = 'stats-by-sample-category';
     container.append(byType, bySample);
+    if (stats.identityStats) container.append(renderIdentityStats(stats.identityStats));
   }
 
   container.append(el(
@@ -368,6 +428,27 @@ export function renderStatsCard(container, stats, includeBreakdown = false) {
     'stats-disclaimer',
     stats.disclaimer ?? '开发调试统计仅供工程排障，不代表模型真实准确率、FAR、FRR 或正式独立评测指标。',
   ));
+}
+
+function renderIdentityStats(stats) {
+  const section = el('section', 'stats-breakdown');
+  section.id = 'stats-identity';
+  section.append(el('h3', null, '模块 C · 临时登记与 1:1 核验统计'));
+  section.append(renderKeyValues([
+    ['登记总数 / 成功', `${stats.enrollTotal} / ${stats.enrollSuccessCount}`],
+    ['登记门禁拒绝 / 其他未成功', `${stats.enrollLivenessRejectedCount} / ${stats.enrollOtherFailCount}`],
+    ['核验总数 / 已比较', `${stats.verifyTotal} / ${stats.verifyComparedCount}`],
+    ['匹配 / 不匹配', `${stats.matchCount} / ${stats.noMatchCount}`],
+    ['匹配比例（仅已比较）', stats.verifyMatchRate == null && stats.verifyComparedCount > 0
+      ? '样本类别混合，不计算' : formatRatio(stats.matchCount, stats.verifyComparedCount)],
+    ['未执行比较', stats.verifyNotRunCount],
+    ['门禁拒绝 / 无模板 / 已过期 / 版本不一致',
+      [stats.livenessRejectedCount, stats.noTemplateCount, stats.templateExpiredCount, stats.versionMismatchCount].join(' / ')],
+    ['中止 / 中断 / 未确认 / 服务不可用',
+      [stats.abortedCount, stats.interruptedCount, stats.unknownResultCount, stats.serviceUnavailableCount].join(' / ')],
+    ['模板清除记录', stats.templateClearCount],
+  ]));
+  return section;
 }
 
 export function filterHistoryTrials(trials, filter) {
@@ -380,10 +461,11 @@ export function filterHistoryTrials(trials, filter) {
   return trials;
 }
 
-export function renderHistoryTable(tbody, detailBox, trials, filter, selectedKey, onSelect, testFilter = 'ALL') {
+export function renderHistoryTable(tbody, detailBox, trials, filter, selectedKey, onSelect, testFilter = 'ALL', identityFilter = 'ALL') {
   tbody.replaceChildren();
   const visible = filterHistoryTrials(trials, filter).filter((trial) =>
-    testFilter === 'ALL' || (trial.testType ?? 'A_POSE_CAPTURE') === testFilter);
+    (testFilter === 'ALL' || (trial.testType ?? 'A_POSE_CAPTURE') === testFilter)
+    && (identityFilter === 'ALL' || trial.identityOutcome === identityFilter));
   if (!visible.length) {
     const tr = document.createElement('tr');
     const td = el('td', 'empty-cell', trials.length ? '当前筛选条件下无匹配试次。' : '本次会话尚无试次记录。');
@@ -407,6 +489,10 @@ export function renderHistoryTable(tbody, detailBox, trials, filter, selectedKey
     const badgeSpec = RESULT_BADGE[trial.overallResult] ?? { text: trial.overallResult ?? '—', cls: 'badge badge-neutral' };
     const badgeCell = document.createElement('td');
     badgeCell.append(el('span', badgeSpec.cls, badgeSpec.text));
+    if (trial.identityOutcome) {
+      tr.dataset.identityOutcome = trial.identityOutcome;
+      badgeCell.append(el('span', 'identity-history-outcome', trial.identityOutcome));
+    }
 
     const category = trial.overallResult === 'PASS' ? '—' : (
       trial.failureCategory && trial.failureCategory !== 'NONE' ? trial.failureCategory
@@ -446,6 +532,20 @@ export function renderHistoryTable(tbody, detailBox, trials, filter, selectedKey
     detailBox.hidden = true;
     detailBox.replaceChildren();
   }
+}
+
+export function renderTemplateEvents(container, events) {
+  container.hidden = events.length === 0;
+  container.replaceChildren();
+  if (container.hidden) return;
+  const details = el('details', 'details-drawer');
+  details.append(el('summary', null, `模板清除记录（${events.length}）`));
+  const list = el('ul', 'template-events-list');
+  for (const event of [...events].reverse()) {
+    list.append(el('li', null, `${event.timeUtc ?? '—'} · TEMPLATE_CLEARED${event.reason ? ` · ${event.reason}` : ''}`));
+  }
+  details.append(list);
+  container.append(details);
 }
 
 export function renderPlaceholderModule(container, moduleKey) {

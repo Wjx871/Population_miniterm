@@ -277,6 +277,12 @@ async function verify() {
     await expect(page.locator('#module-placeholder-panel')).toBeVisible();
     await expect(page.locator('#module-placeholder-panel')).toContainText('EXPLORATORY');
     await expect(page.locator('#start')).toBeHidden();
+    await page.locator('.nav-tab[data-module="C_ENROLL_VERIFY"]').click();
+    await expect(page.locator('#module-placeholder-panel')).toBeVisible();
+    await expect(page.locator('#module-placeholder-panel')).toContainText(/自由调试|EXPLORATORY/u);
+    await expect(page.locator('#start')).toBeHidden();
+    const strictIdentity = await page.evaluate(() => fetch('/bridge/diag/identity/template/status').then((r) => r.status));
+    assert.equal(strictIdentity, 404);
     await page.locator('.nav-tab[data-module="A_POSE_CAPTURE"]').click();
 
     const cases = [await verifySubmission(page, 'TURN_LEFT', 'PASS', requests),

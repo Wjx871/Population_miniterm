@@ -14,14 +14,16 @@ import {
 } from '/core/index.js';
 import { renderYawFrame } from '/d2/render-yaw.mjs';
 import { imageYawForSyntheticAction, toImageAxisObservation } from './diag-direction.mjs';
-import { computeWorkbenchStats, expectedFramesForTestType, RESULT_SCOPE_BY_TEST_TYPE, TEST_TYPES } from './diag-stats.mjs';
+import { computeWorkbenchStats, expectedFramesForTestType, IDENTITY_TEST_TYPES, RESULT_SCOPE_BY_TEST_TYPE } from './diag-stats.mjs';
 import { createPadCaptureReducer } from './pad-capture-machine.mjs';
 import {
   formatAction,
   renderHistoryTable,
+  renderIdentityTemplate,
   renderPlaceholderModule,
   renderResultCard,
   renderStatsCard,
+  renderTemplateEvents,
 } from './diag-ui.mjs';
 
 const $ = (id) => document.getElementById(id);
@@ -45,6 +47,7 @@ const TEST_SCOPE_NOTE = Object.freeze({
   B2_PASSIVE_PAD_ONLY: '不需要转头；保持居中正脸，稳定采集 3 帧（间隔至少 500 ms）。本专项只查质量与被动活体。',
   B3_ACTIVE_CONTINUITY: '采集 6 帧，检查质量、指定动作、身份与几何连续性。本专项不运行被动活体或最终对齐特征门禁。',
 });
+const IDENTITY_API = '/bridge/diag/identity/template/';
 
 const LIVE = ['LOAD_CAMERA', 'WAIT_SINGLE', 'FRONT_STABLE', 'TURN_GUIDE', 'TURN_HOLD', 'RETURN_STABLE', 'READY', 'CONFIRM', 'SUBMIT'];
 
@@ -141,6 +144,10 @@ let state = createCaptureState();
 let runMode = 'PREREGISTERED';
 let activeModule = 'A_POSE_CAPTURE';
 let livenessTestType = 'B1_FULL_LIVENESS';
+let identityTestType = 'C1_TEMPORARY_ENROLL';
+let identityTemplate = null;
+let identityRequest = null;
+let identityStatusUnavailable = false;
 let displayedPlaceholder = null;
 let session = null;
 let cameraArmed = false;
@@ -175,6 +182,7 @@ let lastObservationSummary = { faceCount: null, qualityCode: null, yaw: null };
 let latestTrialResult = null;
 let historyFilter = 'ALL';
 let historyTestFilter = 'ALL';
+let historyIdentityFilter = 'ALL';
 let selectedHistoryKey = null;
 
 function isExploratory() {
@@ -182,15 +190,26 @@ function isExploratory() {
 }
 
 function testTypeSelected() {
-  return isExploratory() && activeModule === 'B_LIVENESS' ? livenessTestType : 'A_POSE_CAPTURE';
+  if (isExploratory()) {
+    if (activeModule === 'B_LIVENESS') return livenessTestType;
+    if (activeModule === 'C_ENROLL_VERIFY') return identityTestType;
+  }
+  return 'A_POSE_CAPTURE';
 }
 
 function hasCapturePanel() {
-  return activeModule === 'A_POSE_CAPTURE' || (isExploratory() && activeModule === 'B_LIVENESS');
+  return activeModule === 'A_POSE_CAPTURE'
+    || (isExploratory() && ['B_LIVENESS', 'C_ENROLL_VERIFY'].includes(activeModule));
 }
 
 function trialBusy() {
-  return !!healthCall || !!activeTrialId || LIVE.includes(state.status);
+  return !!identityRequest || !!healthCall || !!activeTrialId || LIVE.includes(state.status);
+}
+
+function canStartIdentityTrial(testType) {
+  if (testType !== 'C1_TEMPORARY_ENROLL') return true;
+  if (!identityTemplate || identityStatusUnavailable) return false;
+  return identityTemplate.status !== 'TEMPLATE_ACTIVE' || $('identity-replace').checked;
 }
 
 function isSessionLocked() {
@@ -284,7 +303,8 @@ function paint() {
   const locked = isSessionLocked();
   const upstreamBusy = isExploratory() && upstreamGate?.busy === true;
   const testType = testTypeSelected();
-  const moduleB = testType !== 'A_POSE_CAPTURE';
+  const moduleB = isExploratory() && activeModule === 'B_LIVENESS';
+  const moduleC = isExploratory() && activeModule === 'C_ENROLL_VERIFY';
   const padOnly = testType === 'B2_PASSIVE_PAD_ONLY';
   const frameTarget = expectedFramesForTestType(testType);
   const capturePanelVisible = hasCapturePanel();
@@ -295,15 +315,29 @@ function paint() {
     renderPlaceholderModule($('module-placeholder-panel'), activeModule);
     displayedPlaceholder = activeModule;
   }
-  $('module-b-tag').className = `nav-tag ${isExploratory() ? 'tag-ready' : 'tag-pending'}`;
-  $('module-b-tag').textContent = isExploratory() ? '已启用' : '仅自由调试';
+  for (const name of ['module-b-tag', 'module-c-tag']) {
+    $(name).className = `nav-tag ${isExploratory() ? 'tag-ready' : 'tag-pending'}`;
+    $(name).textContent = isExploratory() ? '已启用' : '仅自由调试';
+  }
   $('module-b-controls').hidden = !moduleB;
   $('test-type').disabled = !moduleB || busy || disposed || locked;
   $('test-scope-note').textContent = TEST_SCOPE_NOTE[testType] ?? '';
   $('b-sample-notice').textContent = allowCamera
-    ? 'LIVE_HUMAN · 仅使用已书面放行的本人样本。'
-    : 'SYNTHETIC_FIXTURE · 合成数据仅供流程验证，不构成真人或非活体拒绝证据。';
-  $('capture-title').textContent = moduleB ? '模块 B：活体诊断专项' : '模块 A：实时姿态检测与自适应采集';
+    ? 'LIVE_HUMAN · 样本类别仅用于统计。真人运行还须启用 --allow-camera、上游为 ISOLATED_MODELS 并获得书面授权。'
+    : 'SYNTHETIC_FIXTURE · 离线仅允许合成样本，结果仅供流程验证。样本类别不代表运行授权。';
+  $('module-c-controls').hidden = !moduleC;
+  $('c-sample-notice').textContent = $('b-sample-notice').textContent;
+  $('identity-test-type').disabled = !moduleC || busy || disposed || locked;
+  $('identity-template-refresh').disabled = !moduleC || busy || disposed || locked;
+  $('identity-template-clear').disabled = $('identity-template-refresh').disabled
+    || upstreamBusy || identityTemplate?.status !== 'TEMPLATE_ACTIVE';
+  $('identity-replace-wrap').hidden = !moduleC || testType !== 'C1_TEMPORARY_ENROLL' || locked
+    || identityTemplate?.status !== 'TEMPLATE_ACTIVE';
+  $('identity-replace').disabled = busy || disposed || $('identity-replace-wrap').hidden;
+  renderIdentityTemplate($('identity-template-status'), $('identity-template-meta'), locked ? null : identityTemplate,
+    !locked && !!identityRequest, !locked && identityStatusUnavailable);
+  $('capture-title').textContent = moduleB ? '模块 B：活体诊断专项' : moduleC
+    ? '模块 C：临时登记与 1:1 身份核验' : '模块 A：实时姿态检测与自适应采集';
   $('state').textContent = healthCall ? 'CHECKING_DIAGNOSTIC' : state.status;
   Object.assign($('state').dataset, {
     epoch: String(state.epoch),
@@ -325,12 +359,14 @@ function paint() {
   $('direction-controls').hidden = padOnly;
   $('action').disabled = !canChangeDirection;
   syncDirectionButtons(!canChangeDirection);
+  const defaultScenario = moduleC ? 'identity-a' : padOnly ? 'frontal-normal' : 'normal';
   for (const option of $('scenario').options) {
-    const allowed = option.value === 'multi-face' || (padOnly ? option.value === 'frontal-normal' : option.value !== 'frontal-normal');
+    const allowed = option.value === 'multi-face' || option.value === defaultScenario
+      || (moduleC ? option.value === 'identity-b' : !padOnly && option.value === 'track-break');
     option.hidden = option.disabled = !allowed;
   }
   if (!$('scenario').value || $('scenario').selectedOptions[0]?.disabled) {
-    $('scenario').value = padOnly ? 'frontal-normal' : 'normal';
+    $('scenario').value = defaultScenario;
   }
   $('scenario').disabled = busy || disposed || allowCamera || locked;
   $('scenario-row').hidden = allowCamera;
@@ -341,12 +377,13 @@ function paint() {
   }
 
   $('start').hidden = allowCamera;
-  $('start').disabled = !capturePanelVisible || busy || disposed || allowCamera || locked || upstreamBusy;
+  const identityReady = !moduleC || (awaitingCamera && !!activeTrialId) || canStartIdentityTrial(testType);
+  $('start').disabled = !capturePanelVisible || busy || disposed || allowCamera || locked || upstreamBusy || !identityReady;
 
   $('camera-controls').hidden = !allowCamera;
   $('camera').hidden = !allowCamera;
   const cameraAllowedNow = capturePanelVisible && allowCamera && $('approval').checked && (!busy || awaitingCamera) && !disposed && !locked && !upstreamBusy
-    && (isExploratory() || !!calibration?.nextAction);
+    && identityReady && (isExploratory() || !!calibration?.nextAction);
   $('camera').disabled = !cameraAllowedNow;
   $('approval').disabled = busy && !awaitingCamera;
 
@@ -403,6 +440,7 @@ function paint() {
   updateHud(padOnly);
   paintModeAndSession();
   $('history-test-filter-wrap').hidden = !isExploratory();
+  $('history-identity-filter-wrap').hidden = !isExploratory();
   const resultForTest = (latestTrialResult?.testType ?? 'A_POSE_CAPTURE') === testType ? latestTrialResult : null;
   renderResultCard($('result-card'), $('result-overall-badge'), resultForTest);
   renderStatsCard($('stats-card'), currentStats(), isExploratory());
@@ -417,7 +455,9 @@ function paint() {
       paint();
     },
     historyTestFilter,
+    historyIdentityFilter,
   );
+  renderTemplateEvents($('history-template-events'), isExploratory() ? (workbench?.templateEvents ?? []) : []);
 }
 
 function clearPreview() {
@@ -579,10 +619,12 @@ async function generate(job) {
     if (resources !== job) return;
     if (epoch === state.epoch) {
       const canvas = new OffscreenCanvas(image.width, image.height);
-      const ctx = canvas.getContext('2d');
+      const identityTint = session.scenario === 'identity-a' ? 1 : session.scenario === 'identity-b' ? -1 : 0;
+      const ctx = canvas.getContext('2d', { willReadFrequently: identityTint !== 0 });
       ctx.fillStyle = '#7c8589';
       ctx.fillRect(0, 0, canvas.width, canvas.height);
       ctx.drawImage(image, shift, 0);
+      if (identityTint) tintSyntheticIdentity(ctx, canvas.width, canvas.height, identityTint);
       draw.drawImage(canvas, 0, 0, draw.canvas.width, draw.canvas.height);
       const ts = now();
       job.source.push({ source: canvas, mediaTimeMs: ts, timestampMs: ts });
@@ -594,6 +636,21 @@ async function generate(job) {
       Math.max(0, 1000 / GUIDE.analysisHz - (now() - start)),
     );
   }
+}
+
+function tintSyntheticIdentity(ctx, width, height, direction) {
+  const image = ctx.getImageData(0, 0, width, height);
+  const pixels = image.data;
+  for (let i = 0; i < pixels.length; i += 4) {
+    // Opposite low-intensity RGB tints with essentially unchanged BT.601 luma.
+    // Start from a common luma so the original procedural skin colour is not a hidden identity input.
+    const y = 0.299 * pixels[i] + 0.587 * pixels[i + 1] + 0.114 * pixels[i + 2];
+    const k = direction * Math.min(1, y / 9, (255 - y) / 9);
+    pixels[i] = y + 9 * k;
+    pixels[i + 1] = y - 3 * k;
+    pixels[i + 2] = y - 8 * k;
+  }
+  ctx.putImageData(image, 0, 0);
 }
 
 function startCapture() {
@@ -692,6 +749,7 @@ function buildFallbackResultCard(action, receipt, httpStatus, reviewMs, transpor
     ...scope,
     fullLivenessChainCompleted: receipt?.fullLivenessChainCompleted === true,
     failureCategory: receipt?.failureCategory ?? null,
+    versions: receipt?.versions ?? null,
     passivePassedCount: pad?.fusion?.passedCount ?? pad?.passedCount,
     passivePadDetail: {
       fusionStatus: pad?.fusion?.status ?? pad?.status,
@@ -725,8 +783,10 @@ function buildFallbackResultCard(action, receipt, httpStatus, reviewMs, transpor
 }
 
 async function reviewAndSubmit({ epoch, frames, policy }, token) {
-  const { action, testType, module, mode: sourceMode } = session;
+  const { action, testType, module, replaceExisting, mode: sourceMode } = session;
   const isLiveness = module === 'B_LIVENESS';
+  const isIdentity = module === 'C_ENROLL_VERIFY';
+  const enroll = testType === 'C1_TEMPORARY_ENROLL';
   const padOnly = testType === 'B2_PASSIVE_PAD_ONLY';
   const frameTarget = expectedFramesForTestType(testType);
   const scope = activeTrialScope();
@@ -814,10 +874,13 @@ async function reviewAndSubmit({ epoch, frames, policy }, token) {
     if (isExploratory() && trialIdForSubmit) reqHeaders['X-D4-Trial-Id'] = trialIdForSubmit;
     if (captureDurationMs !== null) reqHeaders['X-D4-Capture-Ms'] = String(captureDurationMs);
     if (reviewDurationMs !== null) reqHeaders['X-D4-Review-Ms'] = String(reviewDurationMs);
+    if (isIdentity && enroll) reqHeaders['X-D4-Replace-Existing'] = String(replaceExisting);
 
     uploadStarted = true;
     const netStart = now();
-    const response = await fetch(isLiveness ? '/bridge/diag/liveness/analyze' : '/bridge/diag/analyze', {
+    const endpoint = isIdentity ? IDENTITY_API + (enroll ? 'enroll' : 'verify')
+      : isLiveness ? '/bridge/diag/liveness/analyze' : '/bridge/diag/analyze';
+    const response = await fetch(endpoint, {
       method: 'POST',
       body,
       cache: 'no-store',
@@ -828,7 +891,8 @@ async function reviewAndSubmit({ epoch, frames, policy }, token) {
     const transportMs = Math.max(0, Math.round(now() - netStart));
     const receipt = await response.json();
     if (!live()) return;
-    if (!['PASS', 'REJECT'].includes(receipt.overallStatus) || !receipt.gates) throw new Error('DIAG_RESPONSE_INVALID');
+    if (isIdentity ? (receipt.workbenchTrial?.trialId !== trialIdForSubmit || receipt.workbenchTrial?.testType !== testType)
+      : (!['PASS', 'REJECT'].includes(receipt.overallStatus) || !receipt.gates)) throw new Error('DIAG_RESPONSE_INVALID');
 
     $('client-summary').textContent = JSON.stringify(rows, null, 2);
     $('result').textContent = JSON.stringify(receipt, null, 2);
@@ -836,12 +900,16 @@ async function reviewAndSubmit({ epoch, frames, policy }, token) {
     latestTrialResult = receipt.workbenchTrial ?? buildFallbackResultCard(action, receipt, response.status, reviewDurationMs, transportMs);
     trialPhase = latestTrialResult.overallResult === 'UNKNOWN_RESULT' ? 'UNKNOWN_RESULT' : 'RESULT';
     activeTrialId = null;
+    // An enroll may have changed the template. Do not enable another enroll from cached status
+    // while the response and asynchronous status refresh are being applied.
+    if (isIdentity && enroll) identityTemplate = null;
 
     if (!isExploratory() && session?.mode === 'camera') {
       calibration = { ...calibration, nextAction: null };
     }
     dispatch('SUBMIT_RESULT', { epoch, result: { httpStatus: response.status, code: receipt.publicErrorCode } });
     await refreshConfig(false, token);
+    if (isIdentity && token === activeTrialToken) void runIdentityTemplateOperation('status');
   } catch {
     if (!live()) return;
     if (!uploadStarted) {
@@ -899,6 +967,7 @@ async function reviewAndSubmit({ epoch, frames, policy }, token) {
       physicalAction: action,
       overallResult: 'UNKNOWN_RESULT',
       outcome: 'UPSTREAM_UNAVAILABLE',
+      ...(isIdentity ? { identityOutcome: 'SERVICE_UNAVAILABLE', identityComparisonStatus: 'NOT_RUN' } : {}),
       httpStatus: 0,
       publicErrorCode: 'D4_DIAGNOSTIC_UNAVAILABLE',
       captureDurationMs,
@@ -921,9 +990,18 @@ async function reviewAndSubmit({ epoch, frames, policy }, token) {
     };
     trialPhase = 'UNKNOWN_RESULT';
     activeTrialId = null;
+    if (isIdentity && enroll) identityTemplate = null;
     dispatch('SUBMIT_RESULT', { epoch, result: { httpStatus: 0, code: 'DIAGNOSTIC_UNAVAILABLE' } });
     if (!isExploratory() && session?.mode === 'camera') stopCalibration('CLIENT_INTERRUPTED');
-    else await refreshConfig(false, token);
+    else {
+      await refreshConfig(false, token);
+      if (isIdentity && token === activeTrialToken) {
+        const recorded = currentTrials().find((trial) => trial.trialId === trialIdForSubmit);
+        if (recorded) latestTrialResult = recorded;
+        paint();
+        void runIdentityTemplateOperation('status');
+      }
+    }
   } finally {
     if (activeReview === r) activeReview = null;
     await r.adapter?.dispose();
@@ -955,6 +1033,10 @@ async function startSession(mode) {
   if (isExploratory() && upstreamGate?.busy) return;
   if (mode === 'camera' && (!allowCamera || !$('approval').checked || (!isExploratory() && !calibration?.nextAction))) return;
   if (mode === 'synthetic' && allowCamera) return;
+  const testType = testTypeSelected();
+  if (!canStartIdentityTrial(testType)) return;
+  const replaceExisting = testType === 'C1_TEMPORARY_ENROLL' && !$('identity-replace').disabled && $('identity-replace').checked;
+  $('identity-replace').checked = false;
 
   const token = ++activeTrialToken;
   const controller = new AbortController();
@@ -962,13 +1044,13 @@ async function startSession(mode) {
   trialPhase = 'STARTING';
   clearReports();
   clearPreview();
-  const testType = testTypeSelected();
   const padOnly = testType === 'B2_PASSIVE_PAD_ONLY';
   const module = activeModule;
   const sampleCategory = mode === 'camera' ? 'LIVE_HUMAN' : 'SYNTHETIC_FIXTURE';
   const action = padOnly ? 'NONE'
     : !isExploratory() && mode === 'camera' ? calibration.nextAction : $('action').value;
-  session = { action, mode, module, testType, sampleCategory, scenario: mode === 'camera' ? 'normal' : $('scenario').value, shifted: false };
+  session = { action, mode, module, testType, sampleCategory, replaceExisting,
+    scenario: mode === 'camera' ? 'normal' : $('scenario').value, shifted: false };
   trackResets = lastResetRetained = lastResetFrames = 0;
   captureStartedAt = null;
   captureDurationMs = null;
@@ -998,7 +1080,7 @@ async function startSession(mode) {
       const reserved = await postWorkbench('trial/start', {
         'X-D4-Action': action,
         'X-D4-Module': module,
-        ...(module === 'B_LIVENESS' ? { 'X-D4-Test-Type': testType, 'X-D4-Sample-Category': sampleCategory } : {}),
+        ...(module === 'A_POSE_CAPTURE' ? {} : { 'X-D4-Test-Type': testType, 'X-D4-Sample-Category': sampleCategory }),
       }, { signal: controller.signal });
       const reservedTrialId = reserved?.workbench?.activeTrial?.trialId ?? null;
       // R03-5: If user cancelled before start acknowledgement arrived, explicitly release the orphaned Bridge trial.
@@ -1085,7 +1167,11 @@ function applyConfig(value, seq = ++configSeq) {
     // R03-2: One-way terminal ratchet — a late ACTIVE response can never unlock a locally LOCKED/CLOSED/EXPIRED session.
     if (TERMINAL_WORKBENCH_STATUSES.has(workbench?.status) && incomingStatus === 'ACTIVE') return;
     workbench = value?.workbench ?? workbench;
-    if (workbench?.status !== 'ACTIVE') activeTrialId = null;
+    if (workbench?.status !== 'ACTIVE') {
+      activeTrialId = null;
+      identityTemplate = null;
+      $('identity-replace').checked = false;
+    }
   } else {
     calibration = value?.calibration ?? null;
     if (value?.history) preregHistory = value.history;
@@ -1119,6 +1205,42 @@ async function postWorkbench(operation, headers = {}, options = {}) {
     headers: { ...headers, 'X-D4-Page': pageId },
   });
   return r.ok ? r.json() : null;
+}
+
+async function runIdentityTemplateOperation(operation) {
+  if (disposed || trialBusy() || isSessionLocked() || workbench?.status !== 'ACTIVE'
+    || !isExploratory() || activeModule !== 'C_ENROLL_VERIFY') return;
+  const clear = operation === 'clear';
+  if (clear && $('identity-template-clear').disabled) return;
+
+  const request = new AbortController();
+  identityRequest = request;
+  identityStatusUnavailable = false;
+  $('identity-replace').checked = false;
+  paint();
+  try {
+    const response = await fetch(IDENTITY_API + operation, {
+      method: clear ? 'POST' : 'GET',
+      headers: { 'X-D4-Page': pageId },
+      cache: 'no-store',
+      redirect: 'error',
+      signal: request.signal,
+    });
+    if (!response.ok) throw new Error('D4_TEMPLATE_STATUS_UNAVAILABLE');
+    const value = await response.json();
+    if (!['TEMPLATE_ACTIVE', 'NO_TEMPLATE', 'TEMPLATE_EXPIRED'].includes(value?.status)) {
+      throw new Error('D4_TEMPLATE_STATUS_UNAVAILABLE');
+    }
+    if (!disposed && !isSessionLocked() && activeModule === 'C_ENROLL_VERIFY') identityTemplate = value;
+    if (clear) await refreshConfig();
+  } catch {
+    identityTemplate = null;
+    identityStatusUnavailable = true;
+    await refreshConfig();
+  } finally {
+    if (identityRequest === request) identityRequest = null;
+    if (!disposed) paint();
+  }
 }
 
 async function refreshConfig(initial = false, expectedToken = null) {
@@ -1235,6 +1357,7 @@ function resetCaptureSelection() {
   session = null;
   trialPhase = 'IDLE';
   latestTrialResult = null;
+  $('identity-replace').checked = false;
   trackResets = lastResetRetained = lastResetFrames = 0;
   clearPreview();
   clearReports();
@@ -1246,18 +1369,31 @@ function switchModule(moduleKey) {
   activeModule = moduleKey;
   if (testTypeSelected() !== previousTest) resetCaptureSelection();
   paint();
+  if (activeModule === 'C_ENROLL_VERIFY') void runIdentityTemplateOperation('status');
 }
 
 // Wire controls
 $('test-type').onchange = (event) => {
   const selected = event.target.value;
-  if (!event.target.disabled && !trialBusy() && TEST_TYPES.slice(1).includes(selected) && selected !== livenessTestType) {
+  if (!event.target.disabled && !trialBusy() && Object.hasOwn(TEST_SCOPE_NOTE, selected) && selected !== livenessTestType) {
     livenessTestType = selected;
     resetCaptureSelection();
   }
   event.target.value = livenessTestType;
   paint();
 };
+$('identity-test-type').onchange = (event) => {
+  const selected = event.target.value;
+  if (!event.target.disabled && !trialBusy() && IDENTITY_TEST_TYPES.includes(selected) && selected !== identityTestType) {
+    identityTestType = selected;
+    resetCaptureSelection();
+  }
+  event.target.value = identityTestType;
+  paint();
+};
+$('identity-replace').onchange = paint;
+$('identity-template-refresh').onclick = () => void runIdentityTemplateOperation('status');
+$('identity-template-clear').onclick = () => void runIdentityTemplateOperation('clear');
 $('dir-left').onclick = () => selectAction('TURN_LEFT');
 $('dir-right').onclick = () => selectAction('TURN_RIGHT');
 $('action').onchange = paint;
@@ -1327,6 +1463,11 @@ $('history-test-filter').onchange = (event) => {
   selectedHistoryKey = null;
   paint();
 };
+$('history-identity-filter').onchange = (event) => {
+  historyIdentityFilter = event.target.value;
+  selectedHistoryKey = null;
+  paint();
+};
 
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) return;
@@ -1343,6 +1484,7 @@ const ticker = setInterval(() => { if (LIVE.includes(state.status)) dispatch('TI
 
 window.addEventListener('pagehide', () => {
   disposed = true;
+  identityRequest?.abort();
   clearInterval(ticker);
   if (isExploratory() && activeTrialId) {
     void abortExploratoryTrial('CLIENT_INTERRUPTED', state, { keepalive: true });

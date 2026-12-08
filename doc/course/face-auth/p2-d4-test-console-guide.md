@@ -14,7 +14,7 @@
 | **模块 A：姿态与采集测试** | **已实现（离线合成验收通过；真人待独立授权）** | 实时预览（非镜像、自身肩侧方向）、椭圆取景与三阶段进度、自由选择左/右转、6 帧 JPEG 自动采集、编码后同帧复核、五项推理子门禁卡片、三类耗时区分、连续独立试次、全量历史筛选与汇总统计、白名单 JSON/CSV 脱敏导出。 |
 | **双模式隔离（EXPLORATORY / PREREGISTERED）** | **已实现** | 通过 Bridge 启动参数 `--mode exploratory` / `--mode preregistered` 固定；测试开始后不可在界面切换。默认 `preregistered` 100% 保持原 v3 捕获锁行为。 |
 | **模块 B：主动与被动活体检测** | **已实现（仅自由模式；本轮只跑合成夹具）** | B1 完整活体诊断、B2 独立被动 PAD、B3 主动与连续性。显示失败类别、未执行门禁、分模型与融合计数，按专项和样本类别保留脱敏统计。 |
-| **模块 C：人脸登记与 1:1 身份核验** | **预留（待开发）** | 已提供导航入口与只读规划说明；待后续在独立诊断进程内存增加短生命周期测试模板（禁明文落盘）并复用冻结匹配阈值实现跨组 1:1 核验。 |
+| **模块 C：人脸登记与 1:1 身份核验** | **已实现（仅自由模式；本轮只跑合成夹具）** | 独立登记、模板状态、显式替换与清除，同一会话内的 1:1 核验。测试结果不签发 JWT、不接入数据库、不构成正式登录。 |
 | **模块 D：完整认证业务链路测试** | **预留（待开发）** | 已提供导航入口与只读规划说明；待 P2-F / R07 / R08 仅连接授权隔离测试环境验证 FAPI-01～FAPI-07、JWT/RBAC、密码回退与脱敏审计。 |
 | **真实相机 + 香港隔离诊断环境联调** | **尚未进行** | 新 `EXPLORATORY` 模式的真人多试次运行须另行获 walker 书面授权登记，不得将旧预注册最多两组授权直接外推为多试次授权。 |
 
@@ -68,7 +68,7 @@ try {
 
 特点：
 - 不传 `--mode` 或显式传 `--mode preregistered` 时启用，**完整保留既有 v3-capture-lock 严格规则**：固定先左后右、每组 6 帧、最多两组、左转五项门禁与同帧对照全过才开放右转、页面绑定与采集锁、换页/中断硬停、迟到响应不可覆盖已停状态。
-- 模块 B 在此模式只显示锁定说明；Bridge 拒绝活体专项路径。
+- 模块 B、C 在此模式只显示锁定说明；Bridge 拒绝活体专项和临时模板路径。
 - 脱敏日志路径保持不变：`%LOCALAPPDATA%\yixun\p2-d4-evidence\p2-d4-<utc>-<rand>.jsonl`。
 
 ```powershell
@@ -109,13 +109,27 @@ try {
 
 双模型可观察时，V1SE 和 V2 每有效帧各推理一次，沿用冻结预处理与融合判定。结果只显示模型/融合离散状态与计数；仅有融合布尔结果时，单模型显示 `NOT_OBSERVABLE`。专项结果均为 `notProductionAuth: true` 和 `fullAuthEligible: false`。测试输入、逐帧姿态、概率、明文向量和令牌不进入脱敏历史与导出。历史可按专项、方向或结果查看；多专项或多样本类别不显示合并通过率。
 
-当前只使用 `SYNTHETIC_FIXTURE`。真人和获准非活体样本需另行授权及登记。本页合成通过不能用来推断真人活体能力、攻击拦截率或正式认证通过率。
+当前只使用 `SYNTHETIC_FIXTURE`。样本类别仅为统计标签：不能代替 `--allow-camera`、匹配的上游运行模式或操作者授权。离线模式拒绝真人和获准非活体样本标签；使用这些样本仍需另行授权及登记。合成结果不能推断真人活体能力、攻击拦截率或正式认证通过率。Bridge 对 B/C 回执按 `sampleMode` 精确核验四个版本字段，并在历史、JSONL、JSON/CSV 中记录实际通过核验的版本。
+
+### 3.2 模块 C：临时登记、核验与清除
+
+1. 切到模块 C，查看临时模板状态。选择 C1 临时登记，使用合成身份 A 或 B 完成六帧采集及同帧复核，再手动确认提交。已有有效模板时，必须显式勾选替换；登记失败保留旧模板。
+2. 选择 C2 1:1 身份核验，独立采集新的一组。R02 五项门禁与六帧同帧对照均通过后，才写入模板或进行比较。`MATCH` / `NO_MATCH` 表示比较已执行；`LIVENESS_REJECTED`、无模板、已过期、版本不一致和同帧不一致都标记 `NOT_RUN`。只将 `MATCH + NO_MATCH` 计入比较分母，不将未比较的试次记成异人。
+3. 空闲时可单独刷新或清除模板。清除写入独立的 `TEMPLATE_CLEARED` 脱敏事件，不增加核验分母。不同专项与不同样本类别不显示混合通过率。
+
+Bridge 仅在自由模式代理四条隔离路径：`GET /bridge/diag/identity/template/status`、`POST /bridge/diag/identity/template/{enroll,verify,clear}`，对应上游 `/diag/v1/identity/template/*`。浏览器提供六帧 JPEG、左右动作、同帧摘要及登记替换选择；Bridge 保留原令牌，注入会话 ID 与有界剩余时长。上游可接受 3–8 帧，并用同一个推理槽运行一遍完整 R02；B2/B3 的局部通过不可用于登记或核验。只有合成模式使用像素通道差生成 A/B 两个正交向量，没有控制识别结果的 HTTP 字段。
+
+模板只存在于独立诊断进程中，一个会话只拥有一个有效模板。有效期从请求进入时计，最多 30 分钟，且不晚于会话授权剩余时间。过期、清除、替换、进程结束均释放模板；会话关闭、安全锁定或 Bridge 停机也会尝试通知上游清除，通知失败时仍受上游有效期限制。清除不等待慢推理槽；核验在推理后再次持锁检查模板 ID、会话、代际和期限。清除或换代期间的在途核验不会比对失效旧模板。覆盖 NumPy 缓冲及释放引用是生命周期清理，不保证擦除 CPython、原生库或操作系统留下的所有内存副本。
+
+匹配复用 `FaceLoginTxService` / `FaceAuthProperties` 的语义。128 维单位向量以小端 IEEE-754 float32 存储，传入 float64 与存储转换后的范数均须在 `[0.999, 1.001]`。比较将 float32 逐项提升为 float64，按 Java 顺序计算余弦，不截断，有限结果大于等于候选阈值 `0.40` 才匹配。结果只输出离散结论、比较是否执行、实际版本及不透明模板 ID；不记录向量、相似度或距离。
+
+`modelBundleVersion` 是资产清单和请求侧运行版本；私有推理响应与 Java 模板绑定使用 `modelVersion`。本隔离服务把可验证的运行 bundle 映射为响应版本，分别记录二者。合成为 `fixture-bundle-1`，真实隔离模式预期为 `r02-bundle-v1`；另精确绑定 `r02-bgr112-sface-minifas80-v1` 和 `r02-policy-v1`。Java 核验 `modelVersion / preprocessVersion / policyVersion`，隔离工作台同时核验显式 bundle 字段；不能把 Java 配置候选占位当成已加载模型。[跨语言合成向量夹具](fixtures/identity-matcher-equivalence-vectors.json) 同时测试阈值相等、阈值两侧、原始与 float32 范数边界、非有限值和版本失配。
 
 ---
 
 ## 4. 离线验证结果与合成界面截图
 
-以下为本轮模块 B 施工的离线证据。Python 命令从 `services/face-auth/` 执行；其余测试和构建从 `frontend/` 执行。未重复全仓回归。
+以下保留模块 B 施工时的离线证据。Python 命令从 `services/face-auth/` 执行；其余测试和构建从 `frontend/` 执行。未重复全仓回归。
 
 | 验证项 | 命令 | 结果 |
 | --- | --- | --- |
@@ -138,8 +152,26 @@ Chrome `158.0.8127.108` 两个入口均为 `SYNTHETIC_FIXTURE`：页面与 Worke
 
 ---
 
-## 5. 模块 C / D 后续接入最小扩展点
+## 5. 模块 D 后续接入最小扩展点
 
 1. **共享层复用**：新模块直接复用 `frontend/src/modules/face-capture/`（采集 FSM、平滑、JPEG 预算）、`diag-stats.mjs`（白名单投影、统计与导出）、`diag-evidence.mjs`（试次锁与追加式 JSONL 写入）、`diag-bridge-server.mjs`（同源/CSP/令牌隔离/SSRF 防护）与 `diag-ui.mjs`（状态卡片与历史表格）。
-2. **模块 C（登记与 1:1 身份核验）**：只记录接入约定，本轮没有存储或路由。后续在隔离进程内以短生命周期的 `enroll / verify / clear` 处理临时模板，复用 `FaceLoginTxService` / `FaceAuthProperties` 的 128 维向量边界（范数 `[0.999, 1.001]`）、双精度余弦候选阈值 `>= 0.40`，要求 `modelVersion / preprocessVersion / policyVersion` 三项严格一致。不得返回或落盘明文向量。
-3. **模块 D（完整认证业务链路）**：为隔离 Bridge 增加显式受控业务后端地址校验（仅授权隔离环境），封装 FAPI-01～FAPI-07 步骤面板（复用局部 401 处理且不向浏览器存储持久化 JWT），沿用显式白名单审计日志。
+2. **模块 D（完整认证业务链路）**：后续为隔离 Bridge 增加显式受控业务后端地址校验（仅授权隔离环境），封装 FAPI-01～FAPI-07 步骤面板（复用局部 401 处理且不向浏览器存储持久化 JWT），沿用显式白名单审计日志。模块 C 没有接通上述流程。
+
+## 6. 模块 C 离线证据
+
+Java 从仓库根执行，Python 从 `services/face-auth/` 执行，Node 与构建从 `frontend/` 执行。全程使用程序生成的图像和向量。
+
+| 验证项 | 命令 | 实测 |
+| --- | --- | --- |
+| Java 生产匹配语义及相关回归 | `mvn -q '-Dtest=FaceIdentityMatcherEquivalenceTest,FaceLoginTxServiceTest,FaceAuthPropertiesTest' test` | 31 通过（新增 22）、0 失败、0 错误、0 跳过，退出 0。阈值相等样本的双精度位模式为 `0x1.999999999999ap-2`（十六进制浮点记法），恰好等于 `0.40`。 |
+| Python C、A/B 与 R02 回归 | `D:/CodexTemp/yixun-r01-a5a62e3/venv/Scripts/python.exe -B -m pytest -q -p no:cacheprovider tests/test_p2_f_identity_console.py tests/test_p2_e_liveness_console.py tests/test_p2_d4_diagnostics.py tests/test_liveness_r02.py tests/test_pad_r02.py tests/test_http_contract.py` | 228 通过（新增 48）、0 失败、0 跳过，退出 0。包含共享夹具、上传 TTL、清除及替换竞态、同帧不一致不登记或核验。 |
+| Node 证据、Bridge 与 B2 采集回归 | `node --test tools/p2-d4-diagnostics/diag-evidence.test.mjs tools/p2-d4-diagnostics/workbench.test.mjs tools/p2-d4-diagnostics/pad-capture-machine.test.mjs` | 45 通过（新增 7）、0 失败、0 跳过，退出 0。覆盖版本、脱敏导出、授权、清除和会话关闭后抑制迟到登记回执。 |
+| 严格模式 Chrome | `node tools/p2-d4-diagnostics/verify_d4_diagnostics.mjs` | PASS，退出 0。A 原体验回归通过；B/C 锁定，C 状态路由 404。 |
+| 自由模式 Chrome 与截图 | `node tools/p2-d4-diagnostics/verify_workbench.mjs --screenshot-dir ..\doc\course\face-auth\evidence` | PASS，退出 0。A 4 试次、B 5 试次、C 10 试次；另验证 A/B/C 多脸锁定及零上传。 |
+| 生产构建隔离 | `npm.cmd run build -- --outDir D:/CodexTemp/p2-f-workbench-dist-check` | 2,501 模块，退出 0。扫描未发现工作台/模块 C 路由、`.wasm` 或 `.task`；临时构建目录已移入回收站。 |
+
+Chrome `158.0.8127.108`：模块 C 三次登记中两次成功、一次活体拒绝；七次核验中两次匹配、两次不匹配、一次活体拒绝和两次无模板。有效模板的替换需显式确认，失败后原模板 ID 未变。清除单独记录一次。两条浏览器验证均无相机调用、页面外联、令牌泄露或页面异常。截图使用合成夹具：[模块 C 临时登记与 1:1 核验](evidence/p2-f-workbench-module-c-synthetic.png)。
+
+中间验证发现旧测试夹具沿用 B 的三字段版本，以及缺失 B3 门禁的测试结论被误归协议错误；已更新版本数据并保留原门禁分类。浏览器首跑对模板 ID 用了状态徽章选择器，改为同时校验状态徽章和模板元数据。并发复核另外补齐了上传途中清除、关会话后的上游复清与迟到回执拦截。
+
+本轮是 E0 静态核对和 E1 合成验证。未连接 Azure、未启用真实摄像头、未下载或加载 ONNX、未接入数据库，未验证真人识别或认证效果。正式检查点仍为 `12/28 PASS`，`G0`–`G3` 为 `BLOCKED`；模块 D 仍待开发。

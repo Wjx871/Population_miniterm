@@ -1,0 +1,284 @@
+{
+  "format": "sparse-zero-tail-float32-v1",
+  "versions": {
+    "modelVersion": "fixture-bundle-1",
+    "modelBundleVersion": "fixture-bundle-1",
+    "preprocessVersion": "r02-bgr112-sface-minifas80-v1",
+    "policyVersion": "r02-policy-v1"
+  },
+  "vectors": {
+    "axisA": {
+      "length": 128,
+      "head": [
+        1
+      ]
+    },
+    "axisB": {
+      "length": 128,
+      "head": [
+        0,
+        1
+      ]
+    },
+    "negativeA": {
+      "length": 128,
+      "head": [
+        -1
+      ]
+    },
+    "threshold": {
+      "length": 128,
+      "head": [
+        0.39990234375,
+        0.7998046875,
+        0.39990234375,
+        0.199951171875
+      ]
+    },
+    "above": {
+      "length": 128,
+      "head": [
+        0.3999032974243164,
+        0.7998046875,
+        0.39990234375,
+        0.199951171875
+      ]
+    },
+    "below": {
+      "length": 128,
+      "head": [
+        0.3999013900756836,
+        0.7998046875,
+        0.39990234375,
+        0.199951171875
+      ]
+    },
+    "nearA": {
+      "length": 128,
+      "head": [
+        0.96,
+        0.28
+      ]
+    },
+    "lowerValid": {
+      "length": 128,
+      "head": [
+        0.99905
+      ]
+    },
+    "upperValid": {
+      "length": 128,
+      "head": [
+        1.00095
+      ]
+    },
+    "lowerInvalid": {
+      "length": 128,
+      "head": [
+        0.9989
+      ]
+    },
+    "upperInvalid": {
+      "length": 128,
+      "head": [
+        1.0011
+      ]
+    },
+    "invalidBeforeFloat32": {
+      "length": 128,
+      "head": [
+        0.9989999999
+      ]
+    },
+    "invalidAfterFloat32": {
+      "length": 128,
+      "head": [
+        1.001
+      ]
+    },
+    "short": {
+      "length": 127,
+      "head": [
+        1
+      ]
+    },
+    "long": {
+      "length": 129,
+      "head": [
+        1
+      ]
+    },
+    "nan": {
+      "length": 128,
+      "head": [
+        "NaN"
+      ]
+    },
+    "infinite": {
+      "length": 128,
+      "head": [
+        "Infinity"
+      ]
+    },
+    "negativeInfinite": {
+      "length": 128,
+      "head": [
+        "-Infinity"
+      ]
+    }
+  },
+  "cases": [
+    {
+      "id": "thresholdExactly",
+      "reference": "axisA",
+      "candidate": "threshold",
+      "outcome": "MATCH",
+      "cosineHex": "0x1.999999999999ap-2"
+    },
+    {
+      "id": "thresholdAbove",
+      "reference": "axisA",
+      "candidate": "above",
+      "outcome": "MATCH",
+      "cosineHex": "0x1.9999cf5f83503p-2"
+    },
+    {
+      "id": "thresholdBelow",
+      "reference": "axisA",
+      "candidate": "below",
+      "outcome": "NO_MATCH",
+      "cosineHex": "0x1.999963d3abda5p-2"
+    },
+    {
+      "id": "highSameIdentity",
+      "reference": "axisA",
+      "candidate": "nearA",
+      "outcome": "MATCH",
+      "cosineHex": "0x1.eb851ea71de69p-1"
+    },
+    {
+      "id": "orthogonal",
+      "reference": "axisA",
+      "candidate": "axisB",
+      "outcome": "NO_MATCH",
+      "cosineHex": "0x0.0p+0"
+    },
+    {
+      "id": "opposite",
+      "reference": "axisA",
+      "candidate": "negativeA",
+      "outcome": "NO_MATCH",
+      "cosineHex": "-0x1.0000000000000p+0"
+    },
+    {
+      "id": "lowerNormValid",
+      "reference": "axisA",
+      "candidate": "lowerValid",
+      "outcome": "MATCH",
+      "cosineHex": "0x1.0000000000000p+0"
+    },
+    {
+      "id": "upperNormValid",
+      "reference": "axisA",
+      "candidate": "upperValid",
+      "outcome": "MATCH",
+      "cosineHex": "0x1.0000000000000p+0"
+    },
+    {
+      "id": "lowerInvalid",
+      "reference": "axisA",
+      "candidate": "lowerInvalid",
+      "outcome": "INVALID_VECTOR"
+    },
+    {
+      "id": "upperInvalid",
+      "reference": "axisA",
+      "candidate": "upperInvalid",
+      "outcome": "INVALID_VECTOR"
+    },
+    {
+      "id": "invalidBeforeFloat32",
+      "reference": "axisA",
+      "candidate": "invalidBeforeFloat32",
+      "outcome": "INVALID_VECTOR"
+    },
+    {
+      "id": "invalidAfterFloat32",
+      "reference": "axisA",
+      "candidate": "invalidAfterFloat32",
+      "outcome": "INVALID_VECTOR"
+    },
+    {
+      "id": "short",
+      "reference": "axisA",
+      "candidate": "short",
+      "outcome": "INVALID_VECTOR"
+    },
+    {
+      "id": "long",
+      "reference": "axisA",
+      "candidate": "long",
+      "outcome": "INVALID_VECTOR"
+    },
+    {
+      "id": "nan",
+      "reference": "axisA",
+      "candidate": "nan",
+      "outcome": "INVALID_VECTOR"
+    },
+    {
+      "id": "infinite",
+      "reference": "axisA",
+      "candidate": "infinite",
+      "outcome": "INVALID_VECTOR"
+    },
+    {
+      "id": "negativeInfinite",
+      "reference": "axisA",
+      "candidate": "negativeInfinite",
+      "outcome": "INVALID_VECTOR"
+    },
+    {
+      "id": "invalidReference",
+      "reference": "short",
+      "candidate": "axisA",
+      "outcome": "INVALID_VECTOR"
+    },
+    {
+      "id": "modelVersionMismatch",
+      "reference": "axisA",
+      "candidate": "axisA",
+      "outcome": "VERSION_MISMATCH",
+      "versionOverride": {
+        "modelVersion": "wrong-modelVersion"
+      }
+    },
+    {
+      "id": "modelBundleVersionMismatch",
+      "reference": "axisA",
+      "candidate": "axisA",
+      "outcome": "VERSION_MISMATCH",
+      "versionOverride": {
+        "modelBundleVersion": "wrong-modelBundleVersion"
+      }
+    },
+    {
+      "id": "preprocessVersionMismatch",
+      "reference": "axisA",
+      "candidate": "axisA",
+      "outcome": "VERSION_MISMATCH",
+      "versionOverride": {
+        "preprocessVersion": "wrong-preprocessVersion"
+      }
+    },
+    {
+      "id": "policyVersionMismatch",
+      "reference": "axisA",
+      "candidate": "axisA",
+      "outcome": "VERSION_MISMATCH",
+      "versionOverride": {
+        "policyVersion": "wrong-policyVersion"
+      }
+    }
+  ]
+}

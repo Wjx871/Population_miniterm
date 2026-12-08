@@ -102,6 +102,7 @@ async function verify(screenshotDir) {
   let r01ReviewBridge;
   let r01CaptureBridge;
   let padSafetyBridge;
+  let identitySafetyBridge;
   let proxy;
   let browser;
   const screenshots = [];
@@ -112,8 +113,10 @@ async function verify(screenshotDir) {
     r01ReviewBridge = await startDiagnosticsBridge({ port: 0, upstream: fixture.url, token, mode: 'exploratory', allowCamera: false });
     r01CaptureBridge = await startDiagnosticsBridge({ port: 0, upstream: fixture.url, token, mode: 'exploratory', allowCamera: false });
     padSafetyBridge = await startDiagnosticsBridge({ port: 0, upstream: fixture.url, token, mode: 'exploratory', allowCamera: false });
+    identitySafetyBridge = await startDiagnosticsBridge({ port: 0, upstream: fixture.url, token, mode: 'exploratory', allowCamera: false });
     proxy = await rejectProxy();
-    const allowedHosts = [bridge, r03Bridge, r01ReviewBridge, r01CaptureBridge, padSafetyBridge].map((b) => new URL(b.origin).host);
+    const allowedHosts = [bridge, r03Bridge, r01ReviewBridge, r01CaptureBridge, padSafetyBridge, identitySafetyBridge]
+      .map((b) => new URL(b.origin).host);
     browser = await chromium.launch({
       channel: 'chrome',
       headless: true,
@@ -169,9 +172,8 @@ async function verify(screenshotDir) {
     await expect(page.locator('#evidence')).toContainText('exploratory/p2-d4-exploratory-');
     assert(await page.locator('#camera').isDisabled());
 
-    // 1. C and D remain placeholders; B is functional in this mode.
+    // 1. D remains a placeholder; B and C only open in exploratory mode.
     for (const [mod, expectedTitle] of [
-      ['C_ENROLL_VERIFY', '模块 C：人脸登记与 1:1 身份核验'],
       ['D_FULL_AUTH_FLOW', '模块 D：完整认证业务链路测试'],
     ]) {
       await page.locator(`.nav-tab[data-module="${mod}"]`).click();
@@ -296,9 +298,96 @@ async function verify(screenshotDir) {
     await expect(page.locator('#history-tbody tr.history-row')).toHaveCount(1);
     await page.locator('#history-tbody tr.history-row').click();
     await expect(page.locator('#history-detail')).toContainText('MiniFASNet V1SE');
-    if (screenshotDir) screenshot = await page.screenshot({ fullPage: true });
     await page.locator('#history-test-filter').selectOption('ALL');
     await expect(page.locator('#history-tbody tr.history-row')).toHaveCount(9);
+
+    const c1 = 'C1_TEMPORARY_ENROLL';
+    const c2 = 'C2_IDENTITY_VERIFY';
+    const cCases = [];
+    const cRequests = [];
+    page.on('request', (request) => {
+      if (request.method() === 'POST' && /\/identity\/template\/(enroll|verify)$/u.test(new URL(request.url()).pathname)) {
+        cRequests.push(request);
+      }
+    });
+    await page.locator('.nav-tab[data-module="C_ENROLL_VERIFY"]').click();
+    await expect(page.locator('#identity-test-type')).toBeVisible();
+    async function identityTrial(type, sample, action, outcome, replacement = false) {
+      await page.locator('#identity-test-type').selectOption(type);
+      await page.locator('#scenario').selectOption(sample);
+      if (replacement) {
+        await expect(page.locator('#start')).toBeDisabled();
+        await page.locator('#identity-replace').check();
+      }
+      await runSyntheticTrial(page, action, ['MATCH', 'ENROLL_SUCCESS'].includes(outcome) ? 'PASS' : 'REJECT');
+      const result = await getSummary();
+      const compared = ['MATCH', 'NO_MATCH'].includes(outcome);
+      assert.equal(result.testType, type);
+      assert.equal(result.identityOutcome, outcome);
+      assert.equal(result.identityComparisonStatus, compared ? 'RAN' : 'NOT_RUN');
+      assert.equal(result.fullAuthEligible, false);
+      assert.equal(result.notProductionAuth, true);
+      assert.equal(result.versions.modelVersion, 'fixture-bundle-1');
+      assert.equal(result.versions.modelBundleVersion, 'fixture-bundle-1');
+      assert.equal(result.workbenchTrial.identityOutcome, outcome);
+      await expect(page.locator('#identity-outcome')).toContainText(outcome);
+      await expect(page.locator('#identity-comparison-status')).toContainText(compared ? 'RAN' : 'NOT_RUN');
+      if (outcome === 'LIVENESS_REJECTED') {
+        assert.equal(result.fullLivenessChainCompleted, false);
+        assert.equal(result.failureCategory, 'REVERSE_TURN');
+      }
+      const request = cRequests.at(-1);
+      const parts = await new Request(request.url(), {
+        method: 'POST', headers: { 'content-type': request.headers()['content-type'] }, body: request.postDataBuffer(),
+      }).formData();
+      assert.equal(parts.getAll('frames').length, 6);
+      assert.equal(JSON.parse(parts.get('clientSummary')).length, 6);
+      assert.deepEqual(new Set(parts.keys()), new Set(['expectedAction', 'frames', 'clientSummary']));
+      assert.equal(parts.get('expectedAction'), action);
+      assert.equal(request.headers()['x-d4-replace-existing'], type === c1 ? String(replacement) : undefined);
+      cCases.push({ testType: type, outcome, comparisonStatus: result.identityComparisonStatus });
+      return result;
+    }
+    await identityTrial(c2, 'identity-a', 'TURN_LEFT', 'NO_TEMPLATE');
+    const a = await identityTrial(c1, 'identity-a', 'TURN_LEFT', 'ENROLL_SUCCESS');
+    assert.match(a.templateId, /^[a-f0-9]{32}$/u);
+    assert.equal((await identityTrial(c2, 'identity-a', 'TURN_LEFT', 'MATCH')).templateId, a.templateId);
+    await identityTrial(c2, 'identity-b', 'TURN_LEFT', 'NO_MATCH');
+    await identityTrial(c2, 'identity-a', 'TURN_RIGHT', 'LIVENESS_REJECTED');
+    await identityTrial(c1, 'identity-b', 'TURN_RIGHT', 'LIVENESS_REJECTED', true);
+    await expect(page.locator('#identity-template-status')).toHaveAttribute('data-status', 'TEMPLATE_ACTIVE');
+    await expect(page.locator('#identity-template-meta')).toContainText(a.templateId);
+    const b = await identityTrial(c1, 'identity-b', 'TURN_LEFT', 'ENROLL_SUCCESS', true);
+    assert.notEqual(b.templateId, a.templateId);
+    assert.equal((await identityTrial(c2, 'identity-b', 'TURN_LEFT', 'MATCH')).templateId, b.templateId);
+    await identityTrial(c2, 'identity-a', 'TURN_LEFT', 'NO_MATCH');
+    await page.locator('#history-test-filter').selectOption(c2);
+    await page.locator('#history-identity-filter').selectOption('MATCH');
+    await expect(page.locator('#history-tbody tr.history-row')).toHaveCount(2);
+    if (screenshotDir) screenshot = await page.screenshot({ fullPage: true });
+    await page.locator('#history-identity-filter').selectOption('ALL');
+    await page.locator('#history-test-filter').selectOption('ALL');
+    const clearReceipt = page.waitForResponse((response) => response.request().method() === 'POST'
+      && new URL(response.url()).pathname === '/bridge/diag/identity/template/clear');
+    await page.locator('#identity-template-clear').click();
+    assert((await clearReceipt).ok());
+    await identityTrial(c2, 'identity-a', 'TURN_LEFT', 'NO_TEMPLATE');
+    assert.equal(cRequests.length, 10);
+    const history = await page.evaluate(() => fetch('/bridge/workbench/history').then((r) => r.json()));
+    assert.equal(history.stats.decidedPassRate, null);
+    const identity = history.stats.identityStats;
+    assert.equal(identity.enrollTotal, 3);
+    assert.equal(identity.enrollSuccessCount, 2);
+    assert.equal(identity.enrollLivenessRejectedCount, 1);
+    assert.equal(identity.verifyTotal, 7);
+    assert.equal(identity.verifyComparedCount, 4);
+    assert.equal(identity.verifyNotRunCount, 3);
+    assert.equal(identity.matchCount, 2);
+    assert.equal(identity.noMatchCount, 2);
+    assert.equal(identity.livenessRejectedCount, 1);
+    assert.equal(identity.noTemplateCount, 2);
+    assert.equal(identity.verifyMatchRate, 0.5);
+    assert.equal(identity.templateClearCount, 1);
 
     // 6. Verify explicit session close disables starting new trials
     const closeReceipt = waitWorkbenchReceipt(page, 'session/close');
@@ -421,19 +510,21 @@ async function verify(screenshotDir) {
     }
 
     // Same R01 capture safety path for both the original A and the new PAD-only machine.
-    for (const [captureBridge, padOnly] of [[r01CaptureBridge, false], [padSafetyBridge, true]]) {
+    for (const [captureBridge, specialty] of [[r01CaptureBridge, 'A'], [padSafetyBridge, 'B2'], [identitySafetyBridge, 'C']]) {
       const [ctx, p] = await openContext(captureBridge.origin);
       const uploadCalls = [];
       ctx.on('request', (req) => {
         const u = new URL(req.url());
         if (u.origin === captureBridge.origin && req.method() === 'POST' &&
-            ['/bridge/diag/analyze', '/bridge/diag/liveness/analyze'].includes(u.pathname)) uploadCalls.push(req.url());
+            ['/bridge/diag/analyze', '/bridge/diag/liveness/analyze', '/bridge/diag/identity/template/enroll',
+              '/bridge/diag/identity/template/verify'].includes(u.pathname)) uploadCalls.push(req.url());
       });
       await p.goto(captureBridge.origin);
-      if (padOnly) {
+      if (specialty === 'B2') {
         await p.locator('.nav-tab[data-module="B_LIVENESS"]').click();
         await p.locator('#test-type').selectOption(b2);
       }
+      if (specialty === 'C') await p.locator('.nav-tab[data-module="C_ENROLL_VERIFY"]').click();
       await p.locator('#scenario').selectOption('multi-face');
       const captureLockReceipt = waitWorkbenchReceipt(p, 'trial/abort', 20_000);
       await p.locator('#start').click();
@@ -473,12 +564,13 @@ async function verify(screenshotDir) {
     const ledgerRows = ledgerRaw.trim().split('\n').map((line) => JSON.parse(line));
     assert.equal(ledgerRows[0].kind, 'SESSION_OPENED');
     assert.equal(ledgerRows.at(-1).kind, 'SESSION_CLOSED');
-    assert.doesNotMatch(ledgerRaw, /rawPose|bbox|embedding|\/9j\//u);
+    assert.doesNotMatch(ledgerRaw, /rawPose|bbox|embedding|\/9j\/|"(?:score|similarity|distance|cosine|vector|plaintext|templateBytes)"/u);
+    assert.equal(ledgerRows.filter((row) => row.kind === 'TEMPLATE_CLEARED').length, 1);
     assert(!ledgerRaw.includes(token));
 
     if (screenshot) {
       await mkdir(screenshotDir, { recursive: true });
-      const path = join(screenshotDir, 'p2-e-workbench-module-b-synthetic.png');
+      const path = join(screenshotDir, 'p2-f-workbench-module-c-synthetic.png');
       await writeFile(path, screenshot);
       screenshots.push(path);
     }
@@ -495,6 +587,7 @@ async function verify(screenshotDir) {
       decidedPassRate: '2 / 3 (66.7%)',
       overallSuccessRatio: '2 / 4 (50.0%)',
       moduleB: { trialsRecorded: bCases.length, cases: bCases, pooledRateSuppressed: true, padOnlyMultiFaceLockedWithoutUpload: true },
+      moduleC: { trialsRecorded: cCases.length, cases: cCases, identityStats: identity, multiFaceLockedWithoutUpload: true },
       modulesChecked: ['A_POSE_CAPTURE', 'B_LIVENESS', 'C_ENROLL_VERIFY', 'D_FULL_AUTH_FLOW'],
       reloadVerified: true,
       sessionCloseVerified: true,
@@ -514,7 +607,8 @@ async function verify(screenshotDir) {
     else process.env.LOCALAPPDATA = previousLocalAppData;
     try { await browser?.close(); } finally {
       try { await proxy?.close(); } finally {
-        try { await Promise.allSettled([bridge?.close(), r03Bridge?.close(), r01ReviewBridge?.close(), r01CaptureBridge?.close(), padSafetyBridge?.close()]); } finally {
+        try { await Promise.allSettled([bridge?.close(), r03Bridge?.close(), r01ReviewBridge?.close(), r01CaptureBridge?.close(),
+          padSafetyBridge?.close(), identitySafetyBridge?.close()]); } finally {
           await fixture.close();
           await rm(tempEvidenceRoot, { recursive: true, force: true }).catch(() => {});
         }

@@ -16,7 +16,8 @@ import {
   normalizeRunMode,
   summarizeExploratoryTrial,
 } from './diag-evidence.mjs';
-import { TEST_TYPES, computeWorkbenchStats, expectedFramesForTestType, formatSanitizedExport, projectSanitizedTrial } from './diag-stats.mjs';
+import { IDENTITY_TEST_TYPES, TEST_TYPES, computeWorkbenchStats, expectedFramesForTestType, formatSanitizedExport,
+  opaqueTemplateId, projectSanitizedTrial, sampleModeForCategory, validLivenessVersions } from './diag-stats.mjs';
 
 const HERE = fileURLToPath(new URL('.', import.meta.url));
 const DEFAULT_UPSTREAM = 'http://127.0.0.1:8879';
@@ -25,6 +26,8 @@ const MAX_RESPONSE = 32 * 1024;
 const JSON_TYPE = 'application/json; charset=utf-8';
 const CSV_TYPE = 'text/csv; charset=utf-8';
 const UUID_RE = /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/u;
+const IDENTITY_PREFIX = '/diag/v1/identity/template/';
+const BRIDGE_IDENTITY_PREFIX = '/bridge/diag/identity/template/';
 const CONTENT_TYPES = {
   html: 'text/html; charset=utf-8', js: 'text/javascript; charset=utf-8', mjs: 'text/javascript; charset=utf-8',
   css: 'text/css; charset=utf-8', wasm: 'application/wasm', task: 'application/octet-stream',
@@ -112,34 +115,35 @@ function isProtocolForwardError(error) {
   return error?.message === 'D4_UNEXPECTED_RESPONSE' || error?.message === 'D4_UNSAFE_SUMMARY';
 }
 
-async function parseValidatedUpload(body, contentType, liveness = false) {
+async function parseValidatedUpload(body, contentType, liveness = false, identityType = null) {
   let parts;
   try { parts = await new Response(body, { headers: { 'Content-Type': contentType } }).formData(); }
   catch { throw new BridgeError(400, 'INVALID_REQUEST'); }
   const action = parts.get('expectedAction');
   const clientSummaryRaw = parts.get('clientSummary');
   const frames = parts.getAll('frames');
-  const testType = liveness ? parts.get('testType') : 'A_POSE_CAPTURE';
+  const testType = identityType ?? (liveness ? parts.get('testType') : 'A_POSE_CAPTURE');
   const expectedFrames = expectedFramesForTestType(testType);
   const actionValid = testType === 'B2_PASSIVE_PAD_ONLY' ? action === 'NONE' : ACTIONS.includes(action);
-  if ((liveness && (parts.getAll('testType').length !== 1 || testType === 'A_POSE_CAPTURE' || !TEST_TYPES.includes(testType))) ||
+  if ((liveness && (parts.getAll('testType').length !== 1 || testType === 'A_POSE_CAPTURE' ||
+    IDENTITY_TEST_TYPES.includes(testType) || !TEST_TYPES.includes(testType))) ||
     [...parts.keys()].length !== expectedFrames + (liveness ? 3 : 2) || parts.getAll('expectedAction').length !== 1 ||
     parts.getAll('clientSummary').length !== 1 || typeof clientSummaryRaw !== 'string' ||
     !actionValid || frames.length !== expectedFrames || frames.some((f) => typeof f === 'string' ||
       f.type !== 'image/jpeg' || f.size < 1 || f.size > 204800)) throw new BridgeError(400, 'INVALID_REQUEST');
   let multiFaceDetected = false;
-  let hasValidSummary = !liveness;
+  let hasValidSummary = !liveness && !identityType;
   try {
     const rows = JSON.parse(clientSummaryRaw);
     if (Array.isArray(rows) && rows.some((row) => typeof row?.faceCount === 'number' && row.faceCount > 1)) {
       multiFaceDetected = true;
     }
-    if (liveness) {
+    if (liveness || identityType) {
       hasValidSummary = Buffer.byteLength(clientSummaryRaw, 'utf8') <= 8192 && Array.isArray(rows)
         && rows.length === expectedFrames && rows.every((row, index) => row?.frameIndex === index);
     }
   } catch { /* Legacy A leaves detailed summary schema validation to the diagnostic server. */ }
-  return { action, testType, multiFaceDetected, hasValidSummary };
+  return { action, testType, multiFaceDetected, hasValidSummary, parts };
 }
 
 /** The diagnostic service only returns bounded summaries. Recheck at the browser boundary as well. */
@@ -155,7 +159,10 @@ function auditSummary(value, token, depth = 0, discreteOnly = false) {
   return !!value && typeof value === 'object' && Object.keys(value).length <= 24 && Object.entries(value).every(([key, item]) =>
     !key.includes(token) && /^[a-z][a-z0-9]{0,59}$/iu.test(key) &&
     !/^(token|authorization|image|images|rawFrame|frameBytes|embedding|embeddings|base64|exception|trace|stack|path)$/iu.test(key) &&
-    (!discreteOnly || !/score|probabilit|logit|vector/iu.test(key)) &&
+    (!discreteOnly || !/score|probabilit|logit|vector|similarity|distance|cosine|embedding|plaintext|templateBytes/iu.test(key)
+      || (['alignmentAndEmbedding', 'embeddingGenerated', 'embeddingContinuityPassed'].includes(key)
+        && (key === 'alignmentAndEmbedding' ? !!item && typeof item === 'object' && !Array.isArray(item)
+          : item === null || typeof item === 'boolean'))) &&
     auditSummary(item, token, depth + 1, discreteOnly));
 }
 
@@ -181,7 +188,7 @@ async function forward(upstream, route, token, body, contentType, signal) {
           const bytes = await collect(upstreamResponse, MAX_RESPONSE);
           const value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
           if (!value || Array.isArray(value) || typeof value !== 'object' ||
-            !auditSummary(value, token, 0, route === '/diag/v1/liveness/analyze')) {
+            !auditSummary(value, token, 0, route === '/diag/v1/liveness/analyze' || route.startsWith(IDENTITY_PREFIX))) {
             throw new Error('D4_UNSAFE_SUMMARY');
           }
           resolve([status, value]);
@@ -192,6 +199,19 @@ async function forward(upstream, route, token, body, contentType, signal) {
     outgoing.on('timeout', () => outgoing.destroy(new Error('D4_UPSTREAM_TIMEOUT')));
     outgoing.end(body);
   });
+}
+
+function validTemplateState(state, requiredMode) {
+  if (['NO_TEMPLATE', 'TEMPLATE_EXPIRED'].includes(state?.status)) return Object.keys(state).length === 1;
+  const timestamps = [state?.createdAtUtc, state?.expiresAtUtc];
+  return state?.status === 'TEMPLATE_ACTIVE' && Object.keys(state).length === 7
+    && opaqueTemplateId(state.templateId) !== null && state.sampleMode === requiredMode
+    && validLivenessVersions(state.versions, state.sampleMode)
+    && timestamps.every((stamp) => typeof stamp === 'string'
+      && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|\+00:00)$/u.test(stamp)
+      && Number.isFinite(Date.parse(stamp)))
+    && Date.parse(timestamps[0]) <= Date.parse(timestamps[1])
+    && Number.isInteger(state.remainingTtlSec) && state.remainingTtlSec >= 0 && state.remainingTtlSec <= 1800;
 }
 
 /**
@@ -258,6 +278,40 @@ export async function startDiagnosticsBridge({
     recoveryRequired: upstreamState.recoveryRequired,
     lastFaultCode: upstreamState.lastFaultCode,
   });
+  const workbenchRun = exploratoryEvidence?.run;
+  let identityMayHaveTemplate = false;
+  let enrollmentInFlight = false;
+  let clearPending = null;
+  const requiredMode = allowCamera ? 'ISOLATED_MODELS' : 'SYNTHETIC_FIXTURE';
+  function clearTemplate(reason, force = false) {
+    if (!workbenchRun || (!force && !identityMayHaveTemplate)) return Promise.resolve({ status: 'NO_TEMPLATE' });
+    if (clearPending) return clearPending;
+    const overlapsEnrollment = enrollmentInFlight;
+    clearPending = (async () => {
+      const [status, data] = await forward(target, IDENTITY_PREFIX + 'clear', token,
+        Buffer.from(JSON.stringify({ sessionId: workbenchRun.meta.sessionId })), 'application/json', AbortSignal.timeout(3500));
+      if (status !== 200 || !validTemplateState(data, requiredMode) || data.status !== 'NO_TEMPLATE') {
+        throw new BridgeError(502, 'UPSTREAM_PROTOCOL_ERROR');
+      }
+      // A close may beat an enrollment's request body to the upstream.
+      // Keep cleanup pending until that operation settles, and log it once.
+      identityMayHaveTemplate = overlapsEnrollment;
+      if (!overlapsEnrollment) await workbenchRun.recordTemplateCleared(reason);
+      return data;
+    })().finally(() => { clearPending = null; });
+    return clearPending;
+  }
+  async function closeTemplateIfTerminal() {
+    if (!workbenchRun || !identityMayHaveTemplate) return;
+    const state = workbenchRun.view().status;
+    if (state === 'ACTIVE') return;
+    const reason = state === 'EXPIRED' ? 'SESSION_EXPIRED' : state === 'LOCKED' ? 'SECURITY_LOCK' : 'SESSION_CLOSED';
+    try {
+      const joined = clearPending !== null;
+      await clearTemplate(reason);
+      if (joined && !enrollmentInFlight && identityMayHaveTemplate) await clearTemplate(reason);
+    } catch { /* Upstream TTL remains authoritative if cleanup cannot be confirmed. */ }
+  }
 
   const config = () => ({
     mode: runMode,
@@ -326,6 +380,29 @@ export async function startDiagnosticsBridge({
       const parsedUrl = new URL(req.url ?? '/', origin);
       const path = parsedUrl.pathname;
 
+      if (workbenchRun && ((req.method === 'GET' && path === BRIDGE_IDENTITY_PREFIX + 'status')
+        || (req.method === 'POST' && path === BRIDGE_IDENTITY_PREFIX + 'clear'))) {
+        const page = req.headers['x-d4-page'];
+        if (!UUID_RE.test(page ?? '') || parsedUrl.search || req.headers['x-face-diag-token']) {
+          throw new BridgeError(400, 'INVALID_REQUEST');
+        }
+        const clear = path.endsWith('/clear');
+        if (clear && (req.headers.origin !== origin || (await collect(req, 32)).length)) {
+          throw new BridgeError(403, 'D4_WRONG_ORIGIN');
+        }
+        await workbenchRun.ensureExpiryRecorded();
+        let sessionId;
+        try { ({ sessionId } = workbenchRun.templateAuthority(page, clear)); }
+        catch (error) { throw runError(error); }
+        if (clear) return send(200, await clearTemplate('OPERATOR', true));
+        const [status, info] = await forward(target, IDENTITY_PREFIX + 'status?sessionId=' + sessionId,
+          token, null, null, AbortSignal.timeout(3500));
+        if (status !== 200 || !validTemplateState(info, requiredMode)) throw new BridgeError(502, 'UPSTREAM_PROTOCOL_ERROR');
+        try { workbenchRun.templateAuthority(page); }
+        catch (error) { throw runError(error); }
+        return send(200, info);
+      }
+
       if (req.method === 'GET' && path === '/bridge/config') {
         if (exploratoryEvidence) await exploratoryEvidence.run.ensureExpiryRecorded();
         return send(200, config());
@@ -335,10 +412,10 @@ export async function startDiagnosticsBridge({
       // Sanitized history & export routes (read-only allowlisted summary).
       if (req.method === 'GET' && path === '/bridge/workbench/history') {
         if (exploratoryEvidence) await exploratoryEvidence.run.ensureExpiryRecorded();
-        const view = exploratoryEvidence
-          ? { stats: exploratoryEvidence.run.view().stats, trials: exploratoryEvidence.run.view().trials }
-          : { stats: computeWorkbenchStats(preregTrials), trials: preregTrials.map((r) => ({ ...r })) };
-        return send(200, { mode: runMode, spec: isExploratory ? EXPLORATORY_SPEC : CALIBRATION_SPEC, ...view });
+        const { stats, trials, templateEvents = [] } = workbenchRun?.view()
+          ?? { stats: computeWorkbenchStats(preregTrials), trials: preregTrials.map((r) => ({ ...r })) };
+        return send(200, { mode: runMode, spec: isExploratory ? EXPLORATORY_SPEC : CALIBRATION_SPEC, stats, trials,
+          ...(isExploratory ? { templateEvents } : {}) });
       }
       if (req.method === 'GET' && path === '/bridge/workbench/export') {
         const format = parsedUrl.searchParams.get('format');
@@ -402,7 +479,7 @@ export async function startDiagnosticsBridge({
             await exploratoryEvidence.run.attach(page);
           } else if (path === '/bridge/workbench/trial/start') {
             await exploratoryEvidence.run.ensureExpiryRecorded();
-            if (upstreamState.inFlight > 0) throw new BridgeError(409, 'D4_UPSTREAM_BUSY');
+            if (upstreamState.inFlight > 0 || clearPending) throw new BridgeError(409, 'D4_UPSTREAM_BUSY');
             if (upstreamState.recoveryRequired) throw new BridgeError(409, 'D4_UPSTREAM_RECOVERY_REQUIRED');
             const action = req.headers['x-d4-action'];
             const mod = req.headers['x-d4-module'] ?? CONSOLE_MODULES.POSE_CAPTURE;
@@ -437,12 +514,16 @@ export async function startDiagnosticsBridge({
           throw runError(error);
         } finally {
           if (path === '/bridge/workbench/trial/start') res.off('close', onStartClose);
+          await closeTemplateIfTerminal();
         }
         return send(200, config());
       }
 
       const isLivenessAnalyze = path === '/bridge/diag/liveness/analyze' && req.method === 'POST' && isExploratory;
-      const route = isLivenessAnalyze ? '/diag/v1/liveness/analyze'
+      const identityOp = req.method === 'POST' && isExploratory &&
+        ['enroll', 'verify'].find((operation) => path === BRIDGE_IDENTITY_PREFIX + operation);
+      const identityType = identityOp ? IDENTITY_TEST_TYPES[identityOp === 'enroll' ? 0 : 1] : null;
+      const route = identityOp ? IDENTITY_PREFIX + identityOp : isLivenessAnalyze ? '/diag/v1/liveness/analyze'
         : path === '/bridge/diag/analyze' && req.method === 'POST' ? '/diag/v1/analyze'
         : path === '/bridge/diag/health' && req.method === 'GET' ? '/diag/v1/health' : null;
       if (route) {
@@ -457,7 +538,8 @@ export async function startDiagnosticsBridge({
         const trialId = req.headers['x-d4-trial-id'];
         const captureDurationMs = parseDurationHeader(req.headers['x-d4-capture-ms']);
         const reviewDurationMs = parseDurationHeader(req.headers['x-d4-review-ms']);
-        const contentType = req.headers['content-type'];
+        let contentType = req.headers['content-type'];
+        let parts;
 
         if (req.method === 'POST') {
           if (req.headers.origin !== origin || req.headers['x-face-diag-token']) throw new BridgeError(403, 'D4_WRONG_ORIGIN');
@@ -466,7 +548,7 @@ export async function startDiagnosticsBridge({
             throw new BridgeError(400, 'INVALID_REQUEST');
           }
           if (isExploratory) {
-            if (upstreamState.inFlight > 0) throw new BridgeError(409, 'D4_UPSTREAM_BUSY');
+            if (upstreamState.inFlight > 0 || clearPending) throw new BridgeError(409, 'D4_UPSTREAM_BUSY');
             if (upstreamState.recoveryRequired) throw new BridgeError(409, 'D4_UPSTREAM_RECOVERY_REQUIRED');
           }
           let reservationError;
@@ -494,7 +576,8 @@ export async function startDiagnosticsBridge({
           }
           if (reservationError) throw reservationError;
           if (calibrationEvidence || exploratoryEvidence) {
-            ({ action, testType, multiFaceDetected, hasValidSummary } = await parseValidatedUpload(body, contentType, isLivenessAnalyze));
+            ({ action, testType, multiFaceDetected, hasValidSummary, parts } =
+              await parseValidatedUpload(body, contentType, isLivenessAnalyze, identityType));
           } else {
             try { ({ action, multiFaceDetected } = await parseValidatedUpload(body, contentType)); }
             catch { action = null; }
@@ -502,11 +585,15 @@ export async function startDiagnosticsBridge({
           // R01 defense-in-depth: refuse forwarding and lock session if reviewed summary contains >1 face.
           if (exploratoryEvidence && multiFaceDetected) {
             await exploratoryEvidence.run.securityLock('BYSTANDER_OR_UNAUTHORIZED_SUBJECT', 'REVIEWING', exploratoryReservation, 'MULTI_FACE');
+            await closeTemplateIfTerminal();
             throw new BridgeError(409, 'BYSTANDER_OR_UNAUTHORIZED_SUBJECT');
           }
           if (!hasValidSummary || (exploratoryReservation && exploratoryReservation.testType !== testType)) {
             throw new BridgeError(400, 'INVALID_REQUEST');
           }
+          if (identityOp && (parsedUrl.search || (identityOp === 'enroll'
+            ? !['true', 'false'].includes(req.headers['x-d4-replace-existing'])
+            : req.headers['x-d4-replace-existing'] !== undefined))) throw new BridgeError(400, 'INVALID_REQUEST');
         }
 
         const cancel = new AbortController();
@@ -536,7 +623,7 @@ export async function startDiagnosticsBridge({
               return;
             }
           } else if (exploratoryEvidence && action) {
-            if (upstreamState.inFlight > 0) throw new BridgeError(409, 'D4_UPSTREAM_BUSY');
+            if (upstreamState.inFlight > 0 || clearPending) throw new BridgeError(409, 'D4_UPSTREAM_BUSY');
             if (upstreamState.recoveryRequired) throw new BridgeError(409, 'D4_UPSTREAM_RECOVERY_REQUIRED');
             try { exploratoryAttempt = await exploratoryEvidence.run.beginSubmit(page, exploratoryReservation, action, testType); }
             catch (error) { throw runError(error); }
@@ -555,11 +642,42 @@ export async function startDiagnosticsBridge({
             upstreamState.inFlight++;
           }
           try {
+            if (identityOp) {
+              const [status, info] = await forward(target, '/diag/v1/health', token, null, null, cancel.signal);
+              if (status !== 200 || info.status !== 'UP' || info.mode !== requiredMode
+                || info.mode !== sampleModeForCategory(exploratoryAttempt.sampleCategory)) {
+                throw new Error('D4_UNEXPECTED_RESPONSE');
+              }
+              const { sessionId, remainingTtlSec } = workbenchRun.templateAuthority(page);
+              if (exploratoryAttempt.finalized || cancel.signal.aborted) throw new Error('D4_UPSTREAM_TIMEOUT');
+              parts.set('sessionId', sessionId);
+              if (identityOp === 'enroll') {
+                // Reserve transport budget so the server-side relative TTL cannot extend the session.
+                const ttl = Math.min(1800, remainingTtlSec - 21);
+                if (ttl <= 0) throw new Error('D4_UPSTREAM_TIMEOUT');
+                parts.set('sessionRemainingTtlSec', String(ttl));
+                parts.set('replaceExisting', req.headers['x-d4-replace-existing']);
+              }
+              const payload = new Request(origin, { method: 'POST', body: parts });
+              contentType = payload.headers.get('content-type');
+              body = Buffer.from(await payload.arrayBuffer());
+              if (body.length > MAX_REQUEST) throw new Error('D4_UNEXPECTED_RESPONSE');
+              workbenchRun.templateAuthority(page);
+              if (exploratoryAttempt.finalized || cancel.signal.aborted) throw new Error('D4_UPSTREAM_TIMEOUT');
+              if (identityOp === 'enroll') {
+                identityMayHaveTemplate = true;
+                enrollmentInFlight = true;
+              }
+            }
             result = await forward(target, route, token, body, contentType, cancel.signal);
+            if (identityType && (result[1].identityOutcome === 'ENROLL_SUCCESS'
+              ? !validTemplateState(result[1].template, requiredMode) || result[1].template.status !== 'TEMPLATE_ACTIVE'
+                || result[1].template.templateId !== result[1].templateId
+              : result[1].template !== null)) throw new Error('D4_UNEXPECTED_RESPONSE');
           } catch (error) {
             const elapsed = performance.now() - t0;
             const protocolErr = isProtocolForwardError(error)
-              || (isLivenessAnalyze && (error instanceof SyntaxError || error instanceof TypeError));
+              || ((isLivenessAnalyze || identityType) && (error instanceof SyntaxError || error instanceof TypeError));
             if (trackAnalyzeOccupancy) {
               upstreamState.recoveryRequired = true;
               upstreamState.lastFaultCode = protocolErr ? 'UPSTREAM_PROTOCOL_ERROR' : 'UPSTREAM_UNREACHABLE';
@@ -579,6 +697,7 @@ export async function startDiagnosticsBridge({
             }
             throw new BridgeError(502, protocolErr ? 'UPSTREAM_PROTOCOL_ERROR' : 'D4_DIAGNOSTIC_UNAVAILABLE');
           } finally {
+            if (identityOp === 'enroll') enrollmentInFlight = false;
             if (trackAnalyzeOccupancy) upstreamState.inFlight = Math.max(0, upstreamState.inFlight - 1);
           }
 
@@ -621,9 +740,10 @@ export async function startDiagnosticsBridge({
               upstreamState.recoveryRequired = true;
               upstreamState.lastFaultCode = sanitized?.stopReason ?? 'BRIDGE_INTERRUPTED';
             }
-            if (isLivenessAnalyze && sanitized?.outcome === 'PROTOCOL_ERROR') {
+            if ((isLivenessAnalyze || identityType) && sanitized?.outcome === 'PROTOCOL_ERROR') {
               throw new BridgeError(502, 'UPSTREAM_PROTOCOL_ERROR');
             }
+            if (identityType && !sanitized) throw new BridgeError(409, 'D4_TRIAL_NOT_READY');
             if (sanitized) result[1].workbenchTrial = sanitized;
           } else if (req.method === 'POST' && !isExploratory && action) {
             const projected = projectSanitizedTrial(summarizeExploratoryTrial({
@@ -646,6 +766,7 @@ export async function startDiagnosticsBridge({
         } finally {
           clearTimeout(timer);
           res.off('close', abortIfClosed);
+          await closeTemplateIfTerminal();
         }
       }
 
@@ -675,6 +796,7 @@ export async function startDiagnosticsBridge({
   const closeEvidence = async () => {
     if (calibrationEvidence) await calibrationEvidence.close();
     if (exploratoryEvidence) {
+      await clearTemplate('BRIDGE_SHUTDOWN').catch(() => {});
       try { await exploratoryEvidence.run.closeSession(null, 'OPERATOR_CLOSED_SESSION'); } catch { /* best-effort shutdown */ }
       await exploratoryEvidence.close();
     }
@@ -690,6 +812,10 @@ export async function startDiagnosticsBridge({
     throw error;
   }
   origin = `http://127.0.0.1:${server.address().port}`;
+  const expiryTimer = workbenchRun && setTimeout(() => {
+    void workbenchRun.ensureExpiryRecorded().catch(() => {}).finally(closeTemplateIfTerminal);
+  }, Math.max(1, Date.parse(workbenchRun.view().expiresAtUtc) - Date.now()));
+  expiryTimer?.unref();
   let closing;
   return {
     origin,
@@ -698,6 +824,7 @@ export async function startDiagnosticsBridge({
     close: () => closing ??= new Promise((resolve, reject) => {
       server.close((error) => (error ? reject(error) : resolve()));
       server.closeAllConnections();
+      clearTimeout(expiryTimer);
     }).finally(closeEvidence),
   };
 }

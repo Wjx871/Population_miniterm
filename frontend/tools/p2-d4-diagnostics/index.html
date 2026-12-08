@@ -61,7 +61,7 @@
       <button type="button" class="nav-tab" data-module="C_ENROLL_VERIFY" aria-selected="false">
         <span class="nav-key">模块 C</span>
         <span class="nav-name">登记与 1:1 核验</span>
-        <span class="nav-tag tag-pending">待开发</span>
+        <span id="module-c-tag" class="nav-tag tag-pending">仅自由调试</span>
       </button>
       <button type="button" class="nav-tab" data-module="D_FULL_AUTH_FLOW" aria-selected="false">
         <span class="nav-key">模块 D</span>
@@ -95,6 +95,32 @@
               <p id="test-scope-note" class="rule-note"></p>
               <p id="b-sample-notice" class="sample-notice"></p>
             </div>
+
+            <section id="module-c-controls" class="diagnostic-options identity-options" aria-label="临时登记与核验设置" hidden>
+              <div class="identity-template-header">
+                <h3>进程内临时模板</h3>
+                <span id="identity-template-status" class="badge badge-neutral" data-status="NOT_CHECKED" aria-live="polite">尚未查询</span>
+              </div>
+              <div id="identity-template-meta" class="kv-grid" hidden></div>
+              <p class="rule-note">仅限当前隔离会话，模板不写入磁盘，不绑定正式账号。核验匹配不等于正式登录。</p>
+              <div class="action-buttons">
+                <button id="identity-template-refresh" type="button" class="btn btn-secondary btn-xs">刷新模板状态</button>
+                <button id="identity-template-clear" type="button" class="btn btn-danger-outline btn-xs">清除临时模板</button>
+              </div>
+              <label class="inline-select">
+                <span>操作</span>
+                <select id="identity-test-type">
+                  <option value="C1_TEMPORARY_ENROLL">C1 临时登记</option>
+                  <option value="C2_IDENTITY_VERIFY">C2 1:1 身份核验</option>
+                </select>
+              </label>
+              <label id="identity-replace-wrap" class="approval-label" hidden>
+                <input type="checkbox" id="identity-replace">
+                <span>确认显式重新登记并替换当前有效临时模板；登记失败时保留原模板</span>
+              </label>
+              <p class="rule-note">登记与核验均采集独立 6 帧并执行完整活体门禁。核验统计只计已执行的 1:1 比较。</p>
+              <p id="c-sample-notice" class="sample-notice"></p>
+            </section>
 
             <div class="stage-stepper" id="stage-stepper" aria-label="三阶段采集进度">
               <div class="stage-step" data-step="FRONT">1. 正脸稳定</div>
@@ -153,6 +179,8 @@
                     <option value="normal">正常三阶段</option>
                     <option value="frontal-normal" hidden disabled>正常正脸</option>
                     <option value="track-break">单脸瞬移后恢复</option>
+                    <option value="identity-a" hidden disabled>合成身份 A · 正常三阶段</option>
+                    <option value="identity-b" hidden disabled>合成身份 B · 异人正常三阶段</option>
                     <option value="multi-face">多人入镜（安全锁验证）</option>
                   </select>
                 </label>
@@ -221,6 +249,25 @@
                 <option value="B1_FULL_LIVENESS">B1 完整活体</option>
                 <option value="B2_PASSIVE_PAD_ONLY">B2 仅被动活体</option>
                 <option value="B3_ACTIVE_CONTINUITY">B3 主动动作与连续性</option>
+                <option value="C1_TEMPORARY_ENROLL">C1 临时登记</option>
+                <option value="C2_IDENTITY_VERIFY">C2 1:1 身份核验</option>
+              </select>
+            </label>
+            <label id="history-identity-filter-wrap" class="inline-select" hidden>
+              <span>登记 / 核验结果</span>
+              <select id="history-identity-filter">
+                <option value="ALL">所有结果</option>
+                <option value="ENROLL_SUCCESS">登记成功</option>
+                <option value="MATCH">身份匹配</option>
+                <option value="NO_MATCH">身份不匹配</option>
+                <option value="NO_TEMPLATE">无模板</option>
+                <option value="TEMPLATE_EXPIRED">模板过期</option>
+                <option value="TEMPLATE_ALREADY_EXISTS">需要替换确认</option>
+                <option value="VERSION_MISMATCH">版本不一致</option>
+                <option value="LIVENESS_REJECTED">门禁拒绝</option>
+                <option value="ABORTED">已中止</option>
+                <option value="UNKNOWN_RESULT">结果未确认</option>
+                <option value="SERVICE_UNAVAILABLE">服务暂不可用</option>
               </select>
             </label>
             <div class="filter-bar" id="history-filters" role="group" aria-label="历史筛选">
@@ -255,6 +302,7 @@
             </table>
           </div>
           <div id="history-detail" class="history-detail" hidden></div>
+          <div id="history-template-events" hidden></div>
         </section>
       </section>
 

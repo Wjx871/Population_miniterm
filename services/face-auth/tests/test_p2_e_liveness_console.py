@@ -62,7 +62,8 @@ def assert_liveness_envelope(result, *, test_type, scope, completed=False):
     assert result["fullAuthEligible"] is False
     assert result["notProductionAuth"] is True
     assert result["sampleMode"] == "SYNTHETIC_FIXTURE"
-    assert result["versions"] == {"modelBundleVersion": "fixture-bundle-1", "policyVersion": "r02-policy-v1",
+    assert result["versions"] == {"modelVersion": "fixture-bundle-1", "modelBundleVersion": "fixture-bundle-1",
+                                  "policyVersion": "r02-policy-v1",
                                   "preprocessVersion": "r02-bgr112-sface-minifas80-v1"}
 
 

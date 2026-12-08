@@ -37,6 +37,10 @@ RESULT_SCOPES = {
 }
 _SYNTHETIC_FIXTURE = "SYNTHETIC_FIXTURE"
 _ISOLATED_MODELS = "ISOLATED_MODELS"
+C1_TEMPORARY_ENROLL = "C1_TEMPORARY_ENROLL"
+C2_IDENTITY_VERIFY = "C2_IDENTITY_VERIFY"
+IDENTITY_SCOPES = {C1_TEMPORARY_ENROLL: "TEMPORARY_ENROLL_DIAGNOSTIC",
+                   C2_IDENTITY_VERIFY: "IDENTITY_VERIFY_1TO1_DIAGNOSTIC"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,19 +108,23 @@ def liveness_request_valid(test_type: str | None, expected_action: str | None, c
 
 
 def _liveness_report(test_type: str | None, sample_mode: str, policy_version: str) -> dict:
-    if test_type not in RESULT_SCOPES:
+    scopes = RESULT_SCOPES | IDENTITY_SCOPES
+    if test_type not in scopes:
         test_type = None
+    config = FaceAuthConfig()
+    bundle = "fixture-bundle-1" if sample_mode == _SYNTHETIC_FIXTURE else config.model_bundle_version
     report = _base_report()
     report.update(
         testType=test_type,
-        resultScope=RESULT_SCOPES.get(test_type),
+        resultScope=scopes.get(test_type),
         fullLivenessChainCompleted=False,
         fullAuthEligible=False,
         notProductionAuth=True,
         sampleMode=sample_mode,
         versions={
-            "modelBundleVersion": "fixture-bundle-1" if sample_mode == _SYNTHETIC_FIXTURE
-            else FaceAuthConfig().model_bundle_version,
+            # The private response maps the runtime bundle identifier to modelVersion.
+            "modelVersion": bundle,
+            "modelBundleVersion": bundle,
             "preprocessVersion": PREPROCESS_VERSION,
             "policyVersion": policy_version,
         },
@@ -226,7 +234,18 @@ class DiagnosticEvaluator:
             return report
         return self._evaluate(frames, expected_action, clients, report, test_type)
 
-    def _evaluate(self, frames, expected_action, clients, report, test_type):
+    def evaluate_identity_input(self, frames, expected_action, clients, *, enroll: bool, fixture: bool):
+        test_type = C1_TEMPORARY_ENROLL if enroll else C2_IDENTITY_VERIFY
+        report = _liveness_report(test_type, _SYNTHETIC_FIXTURE if fixture else _ISOLATED_MODELS, self.policy.version)
+        if (expected_action not in ACTION_NAMES or not 3 <= len(frames) <= 8 or clients is None
+                or tuple(row.frame_index for row in clients) != tuple(range(len(frames)))):
+            report["publicErrorCode"] = "INVALID_REQUEST"
+            return report, None
+        internal = []
+        self._evaluate(frames, expected_action, clients, report, test_type, internal)
+        return report, internal.pop() if internal else None
+
+    def _evaluate(self, frames, expected_action, clients, report, test_type, internal=None):
         passive_only = test_type == B2_PASSIVE_PAD_ONLY
         active_only = test_type == B3_ACTIVE_CONTINUITY
         gates = report["gates"]
@@ -350,6 +369,8 @@ class DiagnosticEvaluator:
                     raise
                 gates[phase] = {"status": "PASS", "embeddingGenerated": True, "unitNormValid": True}
             report.update(overallStatus="PASS", publicErrorCode=None)
+            if internal is not None:
+                internal.append(chosen)
             failure = "NONE"
         except FaceAnalyzeError as error:
             gates[phase]["status"] = "FAIL"
@@ -363,7 +384,8 @@ class DiagnosticEvaluator:
         report["sameFrameComparison"] = _comparison(observed, clients)
         if test_type is not None:
             report["failureCategory"] = failure
-            report["fullLivenessChainCompleted"] = test_type == B1_FULL_LIVENESS and report["overallStatus"] == "PASS"
+            report["fullLivenessChainCompleted"] = (
+                test_type in (B1_FULL_LIVENESS, *IDENTITY_SCOPES) and report["overallStatus"] == "PASS")
         return report
 
     def _run_pad(self, frames, eligible, pad, discrete: bool) -> bool:

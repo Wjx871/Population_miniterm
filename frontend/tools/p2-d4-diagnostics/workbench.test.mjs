@@ -14,7 +14,7 @@ import {
   normalizeRunMode,
   summarizeExploratoryTrial,
 } from './diag-evidence.mjs';
-import { computeWorkbenchStats, formatSanitizedExport } from './diag-stats.mjs';
+import { EXPECTED_VERSIONS, computeWorkbenchStats, formatSanitizedExport } from './diag-stats.mjs';
 import { startDiagnosticsBridge } from './diag-bridge-server.mjs';
 
 const REPO_ROOT = fileURLToPath(new URL('../../../', import.meta.url));
@@ -80,8 +80,77 @@ function makeBReceipt(testType, options) {
     notProductionAuth: true,
     failureCategory: receipt.overallStatus === 'PASS' ? 'NONE' : 'ACTION_NOT_COMPLETED',
     sampleMode: 'SYNTHETIC_FIXTURE',
-    versions: { modelBundleVersion: 'fixture-bundle-1', policyVersion: 'r02-policy-v1', preprocessVersion: 'r02-bgr112-sface-minifas80-v1' },
+    versions: { ...EXPECTED_VERSIONS.SYNTHETIC_FIXTURE },
   };
+}
+
+const C1 = 'C1_TEMPORARY_ENROLL';
+const C2 = 'C2_IDENTITY_VERIFY';
+const IDENTITY_UPSTREAM = '/diag/v1/identity/template';
+const IDENTITY_BRIDGE = '/bridge/diag/identity/template';
+const TEMPLATE_ID = '0123456789abcdef0123456789abcdef';
+const C_SCOPES = { [C1]: 'TEMPORARY_ENROLL_DIAGNOSTIC', [C2]: 'IDENTITY_VERIFY_1TO1_DIAGNOSTIC' };
+
+function activeTemplate() {
+  return {
+    status: 'TEMPLATE_ACTIVE', templateId: TEMPLATE_ID, sampleMode: 'SYNTHETIC_FIXTURE',
+    createdAtUtc: new Date().toISOString(), expiresAtUtc: new Date(Date.now() + 120_000).toISOString(),
+    remainingTtlSec: 120, versions: { ...EXPECTED_VERSIONS.SYNTHETIC_FIXTURE },
+  };
+}
+
+function makeCReceipt(type, outcome) {
+  const compared = ['MATCH', 'NO_MATCH'].includes(outcome);
+  const gatesPassed = compared || outcome === 'ENROLL_SUCCESS';
+  const livenessRejected = outcome === 'LIVENESS_REJECTED';
+  const receipt = makeReceipt({ pass: gatesPassed });
+  if (!gatesPassed && !livenessRejected) {
+    for (const key of Object.keys(receipt.gates)) receipt.gates[key] = { status: 'NOT_RUN' };
+    receipt.sameFrameComparison.frames = [];
+    receipt.publicErrorCode = null;
+  }
+  return {
+    ...receipt,
+    testType: type,
+    resultScope: C_SCOPES[type],
+    fullAuthEligible: false,
+    notProductionAuth: true,
+    fullLivenessChainCompleted: gatesPassed,
+    failureCategory: gatesPassed ? 'NONE' : livenessRejected ? 'REVERSE_TURN' : outcome,
+    versions: { ...EXPECTED_VERSIONS.SYNTHETIC_FIXTURE },
+    sampleMode: 'SYNTHETIC_FIXTURE',
+    identityOutcome: outcome,
+    identityComparisonStatus: compared ? 'RAN' : 'NOT_RUN',
+    templateId: gatesPassed ? TEMPLATE_ID : null,
+    template: outcome === 'ENROLL_SUCCESS' ? activeTemplate() : null,
+  };
+}
+
+function cStartHeaders(type, action = 'TURN_LEFT', sampleCategory = 'SYNTHETIC_FIXTURE') {
+  return {
+    'X-D4-Module': 'C_ENROLL_VERIFY', 'X-D4-Test-Type': type,
+    'X-D4-Action': action, 'X-D4-Sample-Category': sampleCategory,
+  };
+}
+
+function identityControl(bridge, page, operation, requestOptions = {}) {
+  const method = operation === 'status' ? 'GET' : 'POST';
+  return fetch(`${bridge.origin}${IDENTITY_BRIDGE}/${operation}${requestOptions.query ?? ''}`, {
+    ...requestOptions, method,
+    headers: { Origin: bridge.origin, 'X-D4-Page': page, ...requestOptions.headers },
+  });
+}
+
+function identitySubmit(bridge, page, trial, {
+  operation = trial.testType === C1 ? 'enroll' : 'verify', action = trial.action, replace, frameCount = 6,
+  summary = Array.from({ length: frameCount }, (_, frameIndex) => ({ frameIndex, faceCount: 1 })),
+  extra = {}, query = '',
+} = {}) {
+  const headers = { Origin: bridge.origin, 'X-D4-Page': page, 'X-D4-Trial-Id': trial.trialId };
+  if (replace !== undefined) headers['X-D4-Replace-Existing'] = replace;
+  const body = makeUploadBody(action, frameCount, { summary });
+  for (const [key, value] of Object.entries(extra)) body.append(key, value);
+  return fetch(`${bridge.origin}${IDENTITY_BRIDGE}/${operation}${query}`, { method: 'POST', body, headers });
 }
 
 function makeUploadBody(action, frameCount = 6, { testType = null, summary = null } = {}) {
@@ -546,6 +615,7 @@ test('Module B binds test type, action, sample and frame counts, writes a start 
       assert.equal(result.status, 200);
       const trial = (await result.json()).workbenchTrial;
       assert.equal(trial.overallResult, 'PASS');
+      assert.deepEqual(trial.versions, EXPECTED_VERSIONS.SYNTHETIC_FIXTURE);
       assert.equal(trial.fullLivenessChainCompleted, type === B1);
       assert.equal(trial.failureCategory, 'NONE');
       assert.equal(trial.comparison.faceCount.match, type === B2 ? 3 : 6);
@@ -569,8 +639,11 @@ test('Module B binds test type, action, sample and frame counts, writes a start 
 
     const exportedJson = await (await fetch(`${bridge.origin}/bridge/workbench/export?format=json`)).text();
     const exportedCsv = await (await fetch(`${bridge.origin}/bridge/workbench/export?format=csv`)).text();
-    const { raw } = await readLedger();
+    const { raw, rows } = await readLedger();
     assert.equal(JSON.parse(exportedJson).trials[0].resultScope, 'PAD_ONLY_DIAGNOSTIC');
+    assert.deepEqual(JSON.parse(exportedJson).trials[0].versions, EXPECTED_VERSIONS.SYNTHETIC_FIXTURE);
+    assert.deepEqual(rows.find((row) => row.kind === 'TRIAL').versions, EXPECTED_VERSIONS.SYNTHETIC_FIXTURE);
+    assert.match(exportedCsv, /fixture-bundle-1,fixture-bundle-1,r02-bgr112-sface-minifas80-v1,r02-policy-v1/u);
     assert.match(exportedCsv, /B2_PASSIVE_PAD_ONLY,SYNTHETIC_FIXTURE,PAD_ONLY_DIAGNOSTIC,false,NONE,PASS,PASS,NOT_OBSERVABLE,3,,3/u);
     for (const body of [raw, exportedJson, exportedCsv]) assert.doesNotMatch(body, /extraObservation|clientSummary|frame-000\.jpg/u);
   });
@@ -610,6 +683,7 @@ test('Module B scoped outcomes reject missing applicable gates or mismatched fra
   }
   const legitimateNonLive = makeBReceipt(B2);
   legitimateNonLive.sampleMode = 'ISOLATED_MODELS';
+  legitimateNonLive.versions = { ...EXPECTED_VERSIONS.ISOLATED_MODELS };
   assert.equal(summarize(B2, legitimateNonLive, 200, 'APPROVED_NON_LIVE_SAMPLE').outcome, 'PASS');
 });
 
@@ -1007,5 +1081,360 @@ test('R03-5: lost start acknowledgement releases orphaned trial when client disc
     assert.equal(nextStart.status, 200);
     const { rows } = await readLedger();
     assert(rows.every((r) => r.kind !== 'SESSION_CLOSED'));
+  });
+});
+
+test('Module B and C reject missing, swapped, or unknown versions against each exact runtime mode', () => {
+  for (const type of [B1, C2]) {
+    for (const mode of Object.keys(EXPECTED_VERSIONS)) {
+      const report = type === B1 ? makeBReceipt(type) : makeCReceipt(type, 'MATCH');
+      report.sampleMode = mode;
+      report.versions = { ...EXPECTED_VERSIONS[mode] };
+      const category = mode === 'SYNTHETIC_FIXTURE' ? mode : 'LIVE_HUMAN';
+      const summarize = (receipt, sampleCategory = category) => summarizeExploratoryTrial({
+        trialId: randomUUID(), number: 1, action: 'TURN_LEFT', httpStatus: 200,
+        testType: type, sampleCategory, module: type === B1 ? 'B_LIVENESS' : 'C_ENROLL_VERIFY', receipt,
+      });
+      assert.equal(summarize(report).overallResult, 'PASS');
+      assert.deepEqual(summarize(report).versions, EXPECTED_VERSIONS[mode]);
+      assert.equal(summarize(report, category === 'LIVE_HUMAN' ? 'SYNTHETIC_FIXTURE' : 'APPROVED_NON_LIVE_SAMPLE').outcome,
+        'PROTOCOL_ERROR');
+      for (const key of Object.keys(report.versions)) {
+        const wrong = { ...report.versions, [key]: 'syntactically-valid-but-not-pinned-v9' };
+        const omitted = { ...report.versions };
+        delete omitted[key];
+        for (const versions of [wrong, omitted]) {
+          const row = summarize({ ...report, versions });
+          assert.equal(row.outcome, 'PROTOCOL_ERROR', key);
+          assert.equal(row.versions ?? null, null);
+          if (type === C2) assert.equal(row.identityComparisonStatus, 'NOT_RUN');
+        }
+      }
+    }
+  }
+});
+
+test('Module C identity counts are independent of A/B and exclude comparisons that never ran', () => {
+  const row = (testType, identityOutcome, extra = {}) => ({
+    testType, module: 'C_ENROLL_VERIFY', identityOutcome,
+    identityComparisonStatus: ['MATCH', 'NO_MATCH'].includes(identityOutcome) ? 'RAN' : 'NOT_RUN',
+    overallResult: ['MATCH', 'ENROLL_SUCCESS'].includes(identityOutcome) ? 'PASS' : 'REJECT', ...extra,
+  });
+  const trials = [
+    { testType: 'A_POSE_CAPTURE', overallResult: 'PASS' },
+    { testType: B1, overallResult: 'PASS' },
+    ...['ENROLL_SUCCESS', 'LIVENESS_REJECTED', 'TEMPLATE_ALREADY_EXISTS'].map((outcome) => row(C1, outcome)),
+    ...['MATCH', 'NO_MATCH', 'LIVENESS_REJECTED', 'NO_TEMPLATE', 'TEMPLATE_EXPIRED', 'VERSION_MISMATCH',
+      'ABORTED', 'UNKNOWN_RESULT', 'SERVICE_UNAVAILABLE'].map((outcome) => row(C2, outcome,
+      outcome === 'LIVENESS_REJECTED' ? { identityComparisonStatus: 'RAN' } : {})),
+    row(C2, 'UNKNOWN_RESULT', { overallResult: 'INTERRUPTED', stopReason: 'BRIDGE_INTERRUPTED' }),
+  ];
+  const events = [{ kind: 'TEMPLATE_CLEARED', timeUtc: new Date().toISOString(), reason: 'OPERATOR',
+    plaintext: 'DO_NOT_LEAK' }];
+  const report = computeWorkbenchStats(trials, events);
+  assert.equal(report.decidedPassRate, null);
+  assert.equal(report.overallSuccessRatio, null);
+  assert.equal(report.byTestType[B1].decidedPassRate, 1);
+  assert.deepEqual(report.identityStats, {
+    enrollTotal: 3, enrollSuccessCount: 1, enrollLivenessRejectedCount: 1, enrollOtherFailCount: 1,
+    verifyTotal: 10, verifyComparedCount: 2, matchCount: 1, noMatchCount: 1, verifyMatchRate: 0.5,
+    verifyNotRunCount: 8, livenessRejectedCount: 1, noTemplateCount: 1, templateExpiredCount: 1,
+    versionMismatchCount: 1, abortedCount: 1, interruptedCount: 1, unknownResultCount: 1,
+    serviceUnavailableCount: 1, templateClearCount: 1,
+  });
+  const mixed = [...trials, row(C2, 'NO_MATCH', { sampleCategory: 'APPROVED_NON_LIVE_SAMPLE' })];
+  assert.equal(computeWorkbenchStats(mixed, events).identityStats.verifyMatchRate, null);
+  const json = formatSanitizedExport({}, [{ ...row(C2, 'MATCH'), similarity: 0.929, templateBytes: 'DO_NOT_LEAK' }], 'json', events);
+  const csv = formatSanitizedExport({}, [row(C2, 'MATCH')], 'csv', events);
+  assert.doesNotMatch(json, /similarity|0\.929|templateBytes|DO_NOT_LEAK|plaintext/u);
+  assert.equal(JSON.parse(json).templateEvents[0].kind, 'TEMPLATE_CLEARED');
+  const widths = csv.trimEnd().split('\r\n').map((line) => line.split(',').length);
+  assert.equal(new Set(widths).size, 1, `CSV header, trial and event row widths differ: ${widths}`);
+});
+
+test('Module C is locked in PREREGISTERED and browser requests cannot override session or category', async () => {
+  await withExploratoryBridge({ options: { mode: 'preregistered' } }, async ({ bridge, control, requests }) => {
+    const page = randomUUID();
+    assert.equal((await control('trial/start', page, cStartHeaders(C1))).status, 404);
+    for (const op of ['status', 'clear', 'enroll', 'verify']) {
+      assert.equal((await identityControl(bridge, page, op)).status, 404, op);
+    }
+    assert.equal(requests.length, 0);
+  });
+  await withExploratoryBridge({}, async ({ bridge, control, requests }) => {
+    const page = randomUUID();
+    assert.equal((await control('page', page)).status, 200);
+    for (const category of ['LIVE_HUMAN', 'APPROVED_NON_LIVE_SAMPLE']) {
+      assert.equal((await control('trial/start', page, cStartHeaders(C1, 'TURN_LEFT', category))).status, 400);
+      assert.equal((await control('trial/start', page, cStartHeaders(C2, 'TURN_LEFT', category))).status, 400);
+    }
+    assert.equal((await control('trial/start', page, cStartHeaders(C2, 'NONE'))).status, 400);
+    assert.equal((await identityControl(bridge, page, 'status', { query: `?sessionId=${randomUUID()}` })).status, 400);
+    assert.equal((await identityControl(bridge, page, 'clear', { body: JSON.stringify({ sessionId: randomUUID() }) })).status, 413);
+    const start = await control('trial/start', page, cStartHeaders(C1));
+    assert.equal(start.status, 200);
+    const { activeTrial } = (await start.json()).workbench;
+    for (const options of [
+      { replace: 'invalid' }, { replace: 'true', extra: { sessionId: randomUUID() } },
+      { replace: 'false', extra: { sessionRemainingTtlSec: '99999' } },
+      { replace: 'true', frameCount: 3 }, { replace: 'true', summary: [] },
+      { replace: 'true', query: `?sessionId=${randomUUID()}` },
+      { operation: 'verify' },
+    ]) {
+      assert((await identitySubmit(bridge, page, activeTrial, options)).status >= 400, JSON.stringify(options));
+    }
+    assert.equal(requests.length, 0);
+  });
+});
+
+test('Module C Bridge injects one authoritative session, preserves known outcomes, and records clear separately', async () => {
+  let authoritativeId;
+  let upstreamToken;
+  let generation = 0;
+  let readLedger;
+  const outcomes = ['NO_TEMPLATE', 'ENROLL_SUCCESS', 'MATCH', 'NO_MATCH', 'LIVENESS_REJECTED', 'TEMPLATE_ALREADY_EXISTS'];
+  const reply = (res, status, payload) => res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(payload));
+  await withExploratoryBridge({
+    options: { sessionTtlMs: 300_000 },
+    responder: async (req, res, buf) => {
+      assert.equal(req.headers['x-face-diag-token'], upstreamToken);
+      assert.equal(req.headers['x-d4-page'], undefined);
+      assert.equal(req.headers['x-d4-replace-existing'], undefined);
+      if (req.method === 'GET') {
+        assert.equal(req.url, `${IDENTITY_UPSTREAM}/status?sessionId=${authoritativeId}`);
+        reply(res, 200, generation ? activeTemplate() : { status: 'NO_TEMPLATE' });
+        return;
+      }
+      if (req.url === `${IDENTITY_UPSTREAM}/clear`) {
+        assert.deepEqual(JSON.parse(buf), { sessionId: authoritativeId });
+        generation = 0;
+        reply(res, 200, { status: 'NO_TEMPLATE' });
+        return;
+      }
+      const type = req.url === `${IDENTITY_UPSTREAM}/enroll` ? C1 : C2;
+      if (type === C2) assert.equal(req.url, `${IDENTITY_UPSTREAM}/verify`);
+      const parts = await new Response(buf, { headers: { 'content-type': req.headers['content-type'] } }).formData();
+      assert.equal(parts.getAll('frames').length, 6);
+      assert.deepEqual(parts.getAll('sessionId'), [authoritativeId]);
+      assert.equal(parts.get('testType'), null);
+      if (type === C1) {
+        assert.deepEqual(parts.getAll('replaceExisting'), ['false']);
+        const ttl = parts.get('sessionRemainingTtlSec');
+        assert.match(ttl, /^\d+$/u);
+        assert(Number(ttl) >= 1 && Number(ttl) <= 300);
+      } else {
+        assert.equal(parts.get('replaceExisting'), null);
+        assert.equal(parts.get('sessionRemainingTtlSec'), null);
+      }
+      const { rows } = await readLedger();
+      assert.equal(rows.at(-1).kind, 'TRIAL_STARTED');
+      assert.equal(rows.at(-1).testType, type);
+      const outcome = outcomes.shift();
+      if (outcome === 'ENROLL_SUCCESS') generation++;
+      reply(res, outcome === 'LIVENESS_REJECTED' ? 422 : 200, makeCReceipt(type, outcome));
+    },
+  }, async ({ bridge, config, control, readLedger: ledger, token }) => {
+    upstreamToken = token;
+    readLedger = ledger;
+    const page = randomUUID();
+    const attach = await control('page', page);
+    assert.equal(attach.status, 200);
+    authoritativeId = (await attach.json()).workbench.sessionId;
+    const status = await identityControl(bridge, page, 'status');
+    assert.equal(status.status, 200);
+    assert.deepEqual(await status.json(), { status: 'NO_TEMPLATE' });
+    const wrongPage = await identityControl(bridge, randomUUID(), 'status');
+    assert(wrongPage.status >= 400);
+    const trial = async (type, outcome, action = 'TURN_LEFT') => {
+      const start = await control('trial/start', page, cStartHeaders(type, action));
+      assert.equal(start.status, 200);
+      const { activeTrial } = (await start.json()).workbench;
+      const result = await identitySubmit(bridge, page, activeTrial, type === C1 ? { replace: 'false' } : {});
+      assert.equal(result.status, outcome === 'LIVENESS_REJECTED' ? 422 : 200);
+      assert.match(result.headers.get('cache-control'), /no-store/u);
+      const observed = await result.json();
+      assert.equal(observed.identityOutcome, outcome);
+      assert.equal(observed.workbenchTrial.identityOutcome, outcome);
+      assert.deepEqual(observed.workbenchTrial.versions, EXPECTED_VERSIONS.SYNTHETIC_FIXTURE);
+      assert.equal(observed.workbenchTrial.identityComparisonStatus, ['MATCH', 'NO_MATCH'].includes(outcome) ? 'RAN' : 'NOT_RUN');
+      assert.equal(observed.fullAuthEligible, false);
+      assert.equal(observed.notProductionAuth, true);
+    };
+    await trial(C2, 'NO_TEMPLATE');
+    await trial(C1, 'ENROLL_SUCCESS');
+    const active = await identityControl(bridge, page, 'status');
+    assert.equal(active.status, 200);
+    assert.equal((await active.json()).templateId, TEMPLATE_ID);
+    await trial(C2, 'MATCH');
+    await trial(C2, 'NO_MATCH');
+    await trial(C2, 'LIVENESS_REJECTED', 'TURN_RIGHT');
+    await trial(C1, 'TEMPLATE_ALREADY_EXISTS');
+    assert.equal(outcomes.length, 0);
+    const cleared = await identityControl(bridge, page, 'clear');
+    assert.equal(cleared.status, 200);
+    assert.equal((await cleared.json()).status, 'NO_TEMPLATE');
+    const { workbench } = await config();
+    assert.equal(workbench.trials.length, 6);
+    assert.equal(workbench.stats.identityStats.verifyMatchRate, 0.5);
+    assert.equal(workbench.stats.identityStats.verifyNotRunCount, 2);
+    assert.equal(workbench.stats.identityStats.templateClearCount, 1);
+    const { raw, rows } = await readLedger();
+    assert.equal(rows.filter((row) => row.kind === 'TRIAL').length, 6);
+    assert.equal(rows.filter((row) => row.kind === 'TEMPLATE_CLEARED').length, 1);
+    assert.doesNotMatch(raw, /sessionRemainingTtlSec|replaceExisting|"template":|"embedding":|"publicSimilarity":/u);
+    assert(!raw.includes(upstreamToken));
+  });
+});
+
+test('Module C Bridge refuses sensitive upstream fields and malformed version receipts', async () => {
+  const fields = ['matchScore', 'similarity', 'cosine', 'distance', 'plainText', 'templateBytes', 'myEmbedding'];
+  let field;
+  await withExploratoryBridge({
+    responder: async (_req, res) => {
+      const report = makeCReceipt(C2, 'MATCH');
+      if (field) report.gates.continuity[field] = 0.875;
+      else report.versions.modelVersion = 'unexpected-v9';
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(report));
+    },
+  }, async ({ bridge, config, control, readLedger }) => {
+    const page = randomUUID();
+    assert.equal((await control('page', page)).status, 200);
+    for (field of [...fields, null]) {
+      const start = await control('trial/start', page, cStartHeaders(C2));
+      assert.equal(start.status, 200);
+      const { activeTrial } = (await start.json()).workbench;
+      const result = await identitySubmit(bridge, page, activeTrial);
+      assert.equal(result.status, 502, field);
+      assert.deepEqual(await result.json(), { overallStatus: 'REJECT', publicErrorCode: 'UPSTREAM_PROTOCOL_ERROR' });
+      assert.equal((await config()).upstreamGate.recoveryRequired, true);
+      assert.equal((await fetch(`${bridge.origin}/bridge/diag/health`)).status, 200);
+    }
+    const { raw, rows } = await readLedger();
+    assert.equal(rows.filter((row) => row.kind === 'TRIAL_INTERRUPTED').length, fields.length + 1);
+    assert(rows.filter((row) => row.kind === 'TRIAL_INTERRUPTED').every((row) => row.identityComparisonStatus === 'NOT_RUN'));
+    for (const forbidden of [...fields, '0.875', 'unexpected-v9']) assert(!raw.includes(forbidden));
+  });
+});
+
+test('Module C terminal session close or R01 safety lock clears the upstream template once', async () => {
+  for (const terminal of ['SESSION_CLOSED', 'SECURITY_LOCK']) {
+    let authoritativeId;
+    let cleared = 0;
+    let enrolled = false;
+    await withExploratoryBridge({
+      responder: async (req, res, buf) => {
+        if (req.url === `${IDENTITY_UPSTREAM}/enroll`) {
+          assert.equal(enrolled, false);
+          enrolled = true;
+          res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(makeCReceipt(C1, 'ENROLL_SUCCESS')));
+        } else {
+          assert.equal(req.url, `${IDENTITY_UPSTREAM}/clear`);
+          assert.deepEqual(JSON.parse(buf), { sessionId: authoritativeId });
+          assert.equal(enrolled, true);
+          enrolled = false;
+          cleared++;
+          res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ status: 'NO_TEMPLATE' }));
+        }
+      },
+    }, async ({ bridge, config, control, requests, readLedger }) => {
+      const page = randomUUID();
+      const attach = await control('page', page);
+      assert.equal(attach.status, 200);
+      authoritativeId = (await attach.json()).workbench.sessionId;
+      const start = await control('trial/start', page, cStartHeaders(C1));
+      assert.equal(start.status, 200);
+      const { activeTrial } = (await start.json()).workbench;
+      const enroll = await identitySubmit(bridge, page, activeTrial, { replace: 'false' });
+      assert.equal(enroll.status, 200);
+      assert.equal((await enroll.json()).identityOutcome, 'ENROLL_SUCCESS');
+      assert.equal(enrolled, true);
+      if (terminal === 'SESSION_CLOSED') {
+        assert.equal((await control('session/close', page)).status, 200);
+      } else {
+        const verify = await control('trial/start', page, cStartHeaders(C2));
+        assert.equal(verify.status, 200);
+        const pending = (await verify.json()).workbench.activeTrial;
+        const multiFace = await identitySubmit(bridge, page, pending, {
+          summary: Array.from({ length: 6 }, (_, frameIndex) => ({ frameIndex, faceCount: frameIndex === 1 ? 2 : 1 })),
+        });
+        assert.equal(multiFace.status, 409);
+        assert.equal((await multiFace.json()).publicErrorCode, 'BYSTANDER_OR_UNAUTHORIZED_SUBJECT');
+        assert(!requests.some((r) => r.url === `${IDENTITY_UPSTREAM}/verify`));
+      }
+      assert.equal(enrolled, false);
+      assert.equal(cleared, 1);
+      assert.equal((await config()).workbench.status, terminal === 'SESSION_CLOSED' ? 'CLOSED' : 'LOCKED');
+      assert.equal((await control('trial/start', page, cStartHeaders(C2))).status, 409);
+      assert.equal((await identityControl(bridge, page, 'status')).status, 409);
+      assert.equal((await identityControl(bridge, page, 'clear')).status, 409);
+      const { raw, rows } = await readLedger();
+      const events = rows.filter((row) => row.kind === 'TEMPLATE_CLEARED');
+      assert.equal(events.length, 1);
+      assert.equal(events[0].reason, terminal);
+      assert.doesNotMatch(raw, /"template":|"templateBytes":|"embedding":|"vector":|"similarity":/u);
+    });
+    assert.equal(cleared, 1, 'closing the Bridge must not repeat a confirmed upstream clear');
+  }
+});
+
+test('Module C close during enroll suppresses the late receipt and rechecks the upstream clear', { timeout: 5000 }, async () => {
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const clearedAgain = Promise.withResolvers();
+  let authoritativeId;
+  let clearCalls = 0;
+  let upstreamHasTemplate = false;
+  await withExploratoryBridge({
+    responder: async (req, res, buf) => {
+      if (req.url === `${IDENTITY_UPSTREAM}/enroll`) {
+        entered.resolve();
+        await release.promise;
+        upstreamHasTemplate = true;
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(makeCReceipt(C1, 'ENROLL_SUCCESS')));
+      } else {
+        assert.equal(req.url, `${IDENTITY_UPSTREAM}/clear`);
+        assert.deepEqual(JSON.parse(buf), { sessionId: authoritativeId });
+        if (clearCalls === 0) assert.equal(upstreamHasTemplate, false);
+        else assert.equal(upstreamHasTemplate, true);
+        clearCalls++;
+        upstreamHasTemplate = false;
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ status: 'NO_TEMPLATE' }));
+        if (clearCalls === 2) clearedAgain.resolve();
+      }
+    },
+  }, async ({ bridge, config, control, readLedger }) => {
+    const page = randomUUID();
+    assert.equal((await control('page', page)).status, 200);
+    authoritativeId = (await config()).workbench.sessionId;
+    const start = await control('trial/start', page, cStartHeaders(C1));
+    assert.equal(start.status, 200);
+    const { activeTrial } = (await start.json()).workbench;
+    const pending = identitySubmit(bridge, page, activeTrial, { replace: 'false' });
+    let close;
+    try {
+      await entered.promise;
+      close = await control('session/close', page);
+      assert.equal(clearCalls, 1);
+    } finally { release.resolve(); }
+    assert.equal(close.status, 200);
+    const late = await pending;
+    assert.equal(late.status, 409);
+    assert.doesNotMatch(await late.text(), /ENROLL_SUCCESS|templateId/u);
+    await clearedAgain.promise;
+    const deadline = Date.now() + 1000;
+    let history;
+    do {
+      history = (await config()).workbench;
+      if (history.templateEvents.length) break;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    } while (Date.now() < deadline);
+    assert.equal(clearCalls, 2);
+    assert.equal(upstreamHasTemplate, false);
+    assert.equal(history.status, 'CLOSED');
+    assert.equal(history.templateEvents.length, 1);
+    const { raw, rows } = await readLedger();
+    assert.equal(rows.filter((row) => row.kind === 'TEMPLATE_CLEARED').length, 1);
+    assert.equal(rows.filter((row) => row.kind === 'TRIAL_INTERRUPTED').length, 1);
+    assert.doesNotMatch(raw, /ENROLL_SUCCESS|0123456789abcdef0123456789abcdef/u);
   });
 });
