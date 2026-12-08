@@ -20,12 +20,15 @@
       <div id="camera-controls" hidden>
         <label><input id="approval" type="checkbox"> 本次本人采集、处理地点和传输路径已经书面放行</label>
         <button type="button" id="camera" disabled>开启真实摄像头</button>
+        <button type="button" id="stop-calibration" disabled>实际方向与提示不一致，停止本轮</button>
+        <p>非镜像。左右按你自己的身体方向。先做左转；只有第一组全部通过且同帧一致，才会开放右转。</p>
+        <p id="evidence" aria-live="polite"></p>
       </div>
     </fieldset>
     <p>状态：<strong id="state">IDLE</strong> · 进度：<output id="progress" data-count="0">0 / 0</output></p>
     <p id="hint" role="status">请选择动作。</p>
     <p id="upstream" aria-live="polite"></p>
-    <div id="viewfinder" aria-label="镜像预览与椭圆取景框">
+    <div id="viewfinder" aria-label="非镜像预览与椭圆取景框">
       <canvas id="canvas" width="640" height="480" aria-label="合成预览"></canvas>
       <video id="video" muted playsinline hidden aria-label="相机预览"></video>
     </div>

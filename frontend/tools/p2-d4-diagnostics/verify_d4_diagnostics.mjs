@@ -151,6 +151,9 @@ async function verifySubmission(page, action, expected, requests) {
     assert(sample.width <= 640 && sample.height <= 480);
     assert(sample.bytes <= 204800);
     assert.equal(sample.stageClass, frameIndex === 2 || frameIndex === 3 ? 'TARGET_TURN' : 'FRONTAL');
+    if (frameIndex === 2 || frameIndex === 3) {
+      assert.equal(Math.sign(sample.rawPose.yaw), action === 'TURN_LEFT' ? 1 : -1, 'D4_WRONG_IMAGE_AXIS_SIGN');
+    }
   }
 
   const request = requests.at(-1);
@@ -235,6 +238,9 @@ async function verify() {
     assert.match(entry.headers()['content-security-policy'], /connect-src 'self'/u);
     assert.equal(entry.headers()['permissions-policy'], 'camera=(), microphone=(), geolocation=()');
     assert(await page.locator('#camera').isDisabled(), 'D4_CAMERA_BUTTON_AVAILABLE_WHEN_DISABLED');
+    assert.equal(await page.locator('#canvas').evaluate(e => getComputedStyle(e).transform), 'none');
+    assert.equal(await page.locator('#video').evaluate(e => getComputedStyle(e).transform), 'none');
+    assert.match(await page.locator('#viewfinder').getAttribute('aria-label'), /^非镜像/u);
 
     const cases = [await verifySubmission(page, 'TURN_LEFT', 'PASS', requests),
       await verifySubmission(page, 'TURN_RIGHT', 'REJECT', requests)];

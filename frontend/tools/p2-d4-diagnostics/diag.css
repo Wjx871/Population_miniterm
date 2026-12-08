@@ -4,6 +4,6 @@ fieldset { border: 1px solid #7793a1; }
 label, button { margin: .25rem; }
 button, select { font: inherit; }
 #viewfinder { position: relative; width: min(100%, 40rem); aspect-ratio: 4 / 3; background: #182e39; }
-#viewfinder canvas, #viewfinder video { width: 100%; height: 100%; object-fit: contain; transform: scaleX(-1); }
+#viewfinder canvas, #viewfinder video { width: 100%; height: 100%; object-fit: contain; }
 #viewfinder::after { content: ''; position: absolute; inset: 12% 25%; border: 2px solid #e8faff; border-radius: 50%; pointer-events: none; }
 pre { white-space: pre-wrap; overflow-wrap: anywhere; }

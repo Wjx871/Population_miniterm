@@ -3,6 +3,7 @@ import { createServer, request as httpRequest } from 'node:http';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { ASSET_ROOT, LOCK_URL, validateManifest, verifyBytes } from '../p2-d2-guide-assets/fetch_and_verify_assets.mjs';
+import { ACTIONS, createLocalCalibrationEvidence } from './diag-evidence.mjs';
 
 const HERE = fileURLToPath(new URL('.', import.meta.url));
 const DEFAULT_UPSTREAM = 'http://127.0.0.1:8879';
@@ -15,6 +16,7 @@ const CONTENT_TYPES = {
 };
 const SOURCES = new Map([
   ['/', join(HERE, 'index.html')], ['/diag-app.mjs', join(HERE, 'diag-app.mjs')], ['/diag.css', join(HERE, 'diag.css')],
+  ['/diag-direction.mjs', join(HERE, 'diag-direction.mjs')],
   ['/worker-mediapipe.mjs', resolve(HERE, '../p2-d3-adaptive-capture/worker-mediapipe.mjs')],
   ['/d2/render.mjs', resolve(HERE, '../p2-d2-guide-assets/harness/render.mjs')],
   ['/d2/render-yaw.mjs', resolve(HERE, '../p2-d3-adaptive-capture/render-yaw.mjs')],
@@ -71,6 +73,19 @@ async function collect(message, limit) {
     chunks.push(chunk);
   }
   return Buffer.concat(chunks, size);
+}
+
+async function getCalibrationAction(body, contentType) {
+  let parts;
+  try { parts = await new Response(body, { headers: { 'Content-Type': contentType } }).formData(); }
+  catch { throw new BridgeError(400, 'INVALID_REQUEST'); }
+  const action = parts.get('expectedAction');
+  const frames = parts.getAll('frames');
+  if ([...parts.keys()].length !== 8 || parts.getAll('expectedAction').length !== 1 ||
+    parts.getAll('clientSummary').length !== 1 || typeof parts.get('clientSummary') !== 'string' ||
+    !ACTIONS.includes(action) || frames.length !== 6 || frames.some(f => typeof f === 'string' ||
+      f.type !== 'image/jpeg' || f.size < 1 || f.size > 204800)) throw new BridgeError(400, 'INVALID_REQUEST');
+  return action;
 }
 
 /** The diagnostic service only returns bounded summaries. Recheck at the browser boundary as well. */
@@ -131,6 +146,8 @@ export async function startDiagnosticsBridge({ port = 8766, upstream = DEFAULT_U
   if (!Number.isInteger(port) || port < 0 || port > 65535 || typeof allowCamera !== 'boolean') throw new Error('D4_INVALID_OPTIONS');
   if (typeof token !== 'string' || !/^[\x21-\x7e]{32,256}$/u.test(token)) throw new Error('D4_TOKEN_REQUIRED');
   const assets = await mountAssets();
+  const evidence = allowCamera ? await createLocalCalibrationEvidence() : null;
+  const config = () => ({ allowCamera, ...(evidence ? { calibration: evidence.run.view(), evidenceId: evidence.evidenceId } : {}) });
   const headers = {
     'Content-Security-Policy': ["default-src 'self'", "script-src 'self' 'wasm-unsafe-eval'", "connect-src 'self'",
       "img-src 'self' blob: data:", "worker-src 'self'", "object-src 'none'", "base-uri 'none'", "frame-ancestors 'none'",
@@ -150,12 +167,20 @@ export async function startDiagnosticsBridge({ port = 8766, upstream = DEFAULT_U
       if (req.headers.host !== new URL(origin).host || (req.headers.origin && req.headers.origin !== origin) ||
         ['cross-site', 'same-site'].includes(req.headers['sec-fetch-site'])) throw new BridgeError(403, 'D4_WRONG_ORIGIN');
       const path = req.url;
-      if (req.method === 'GET' && path === '/bridge/config') return send(200, { allowCamera });
+      if (req.method === 'GET' && path === '/bridge/config') return send(200, config());
+      if (req.method === 'POST' && path === '/bridge/calibration/stop' && evidence) {
+        if (req.headers.origin !== origin || req.headers['x-face-diag-token']) throw new BridgeError(403, 'D4_WRONG_ORIGIN');
+        if ((await collect(req, 32)).length) throw new BridgeError(400, 'INVALID_REQUEST');
+        try { await evidence.run.stop(req.headers['x-d4-stop-reason'], req.headers['x-d4-stop-phase']); }
+        catch (error) { throw new BridgeError(error.code === 'INVALID_REQUEST' ? 400 : 503, error.code); }
+        return send(200, config());
+      }
       if (req.method === 'GET' && path === '/favicon.ico') return res.writeHead(204, headers).end();
       const route = path === '/bridge/diag/analyze' && req.method === 'POST' ? '/diag/v1/analyze'
         : path === '/bridge/diag/health' && req.method === 'GET' ? '/diag/v1/health' : null;
       if (route) {
         let body;
+        let action;
         const contentType = req.headers['content-type'];
         if (req.method === 'POST') {
           if (req.headers.origin !== origin || req.headers['x-face-diag-token']) throw new BridgeError(403, 'D4_WRONG_ORIGIN');
@@ -164,16 +189,34 @@ export async function startDiagnosticsBridge({ port = 8766, upstream = DEFAULT_U
             throw new BridgeError(400, 'INVALID_REQUEST');
           }
           body = await collect(req, MAX_REQUEST);
+          if (evidence) action = await getCalibrationAction(body, contentType);
         }
         const cancel = new AbortController();
         const abortIfClosed = () => { if (!res.writableEnded) cancel.abort(); };
         if (res.destroyed) return;
         res.once('close', abortIfClosed);
         const timer = setTimeout(() => cancel.abort(), 20_000);
+        let attempt;
+        const t0 = performance.now();
         try {
+          if (action) {
+            try { attempt = await evidence.run.begin(action); }
+            catch (error) { throw new BridgeError(error.code === 'D4_EVIDENCE_WRITE_FAILED' ? 503 : 409, error.code); }
+            if (cancel.signal.aborted) {
+              await evidence.run.complete(attempt, null, null, performance.now() - t0);
+              return;
+            }
+          }
           let result;
           try { result = await forward(target, route, token, body, contentType, cancel.signal); }
-          catch { throw new BridgeError(502, 'D4_DIAGNOSTIC_UNAVAILABLE'); }
+          catch {
+            if (attempt) await evidence.run.complete(attempt, 502, { publicErrorCode: 'D4_DIAGNOSTIC_UNAVAILABLE' }, performance.now() - t0);
+            throw new BridgeError(502, 'D4_DIAGNOSTIC_UNAVAILABLE');
+          }
+          if (attempt) {
+            const sanitized = await evidence.run.complete(attempt, ...result, performance.now() - t0);
+            result[1].calibrationOutcome = sanitized.outcome;
+          }
           if (!res.destroyed) send(...result);
           return;
         } finally { clearTimeout(timer); res.off('close', abortIfClosed); }
@@ -196,16 +239,16 @@ export async function startDiagnosticsBridge({ port = 8766, upstream = DEFAULT_U
   const destroy = (socket) => { if (!socket.destroyed) socket.destroy(); };
   server.on('clientError', (_error, socket) => destroy(socket));
   server.on('connection', (socket) => socket.on('error', () => destroy(socket)));
-  await new Promise((resolve, reject) => {
+  try { await new Promise((resolve, reject) => {
     server.on('error', reject);
     server.listen(port, '127.0.0.1', resolve);
-  });
+  }); } catch (error) { await evidence?.close(); throw error; }
   origin = `http://127.0.0.1:${server.address().port}`;
   let closing;
   return { origin, close: () => closing ??= new Promise((resolve, reject) => {
     server.close((error) => error ? reject(error) : resolve());
     server.closeAllConnections();
-  }) };
+  }).finally(() => evidence?.close()) };
 }
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
