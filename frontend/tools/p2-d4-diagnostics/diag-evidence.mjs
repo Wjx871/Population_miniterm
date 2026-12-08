@@ -3,7 +3,7 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 
-export const CALIBRATION_SPEC = 'p2-d4-unmirrored-two-trials-v3';
+export const CALIBRATION_SPEC = 'p2-d4-unmirrored-two-trials-v3-capture-lock';
 export const ACTIONS = Object.freeze(['TURN_LEFT', 'TURN_RIGHT']);
 const GATES = ['quality', 'directionAndAction', 'continuity', 'passivePad', 'alignmentAndEmbedding'];
 const ERRORS = new Set(['INVALID_REQUEST', 'PAYLOAD_TOO_LARGE', 'NO_FACE', 'MULTI_FACE', 'LOW_QUALITY',
@@ -14,8 +14,9 @@ const STOP_SOURCES = new Map([
   ['CLIENT_AUTO_DIRECTION_CONTRADICTION', 'CLIENT_AUTOMATIC'],
   ['CLIENT_GATE_FAILED', 'CLIENT_AUTOMATIC'],
   ['CLIENT_INTERRUPTED', 'CLIENT_AUTOMATIC'],
+  ['BRIDGE_INTERRUPTED', 'BRIDGE'],
 ]);
-const STOP_PHASES = new Set(['IDLE', 'STARTING', 'FRONT', 'TURN', 'RETURN', 'CONFIRM', 'SUBMIT']);
+const STOP_PHASES = new Set(['IDLE', 'STARTING', 'CAPTURE', 'FRONT', 'TURN', 'RETURN', 'CONFIRM', 'SUBMIT']);
 const bool = v => typeof v === 'boolean' ? v : null;
 const count = v => Number.isInteger(v) && v >= 0 && v <= 6 ? v : null;
 const date = () => new Date().toISOString();
@@ -63,19 +64,54 @@ export function summarizeCalibrationTrial(action, number, httpStatus, receipt, d
 
 /** One in-memory campaign per local Bridge; a reload cannot reset it. */
 export function createCalibrationRun(append) {
-  let started = 0, active = null, stopped = null;
-  const view = () => ({ spec: CALIBRATION_SPEC, nextAction: stopped || active ? null : ACTIONS[started] ?? null,
-    submissionsStarted: started, stopped, submissionInFlight: active !== null });
+  let owner = null, capture = null, started = 0, active = null, stopped = null;
+  const view = () => ({ spec: CALIBRATION_SPEC, nextAction: stopped || capture ? null : ACTIONS[started] ?? null,
+    submissionsStarted: started, stopped, captureInProgress: capture !== null && !stopped, submissionInFlight: active !== null });
+  const requireOwner = page => {
+    if (owner === null || page !== owner) throw sessionError('D4_CALIBRATION_STOPPED');
+  };
+  const pendingCapture = page => {
+    requireOwner(page);
+    if (stopped || !capture?.ready || active) throw sessionError('D4_CALIBRATION_STOPPED');
+    return capture;
+  };
+  async function stop(reason, phase) {
+    const source = STOP_SOURCES.get(reason);
+    if (!source || !STOP_PHASES.has(phase)) throw sessionError('INVALID_REQUEST');
+    if (!stopped) {
+      stopped = reason;
+      try { await append({ kind: 'STOPPED', timeUtc: date(), source, reason, phase,
+        expectedAction: capture?.action ?? ACTIONS[started] ?? null, submissionsStarted: started }); }
+      catch { throw sessionError('D4_EVIDENCE_WRITE_FAILED'); }
+    }
+    return view();
+  }
+  const interrupt = () => stop('BRIDGE_INTERRUPTED', active ? 'SUBMIT' : capture ? 'CAPTURE' : 'IDLE');
   return {
     view,
-    async begin(action) {
-      if (stopped || active || started >= ACTIONS.length) throw sessionError('D4_CALIBRATION_STOPPED');
+    async attach(page) {
+      if (owner === null) owner = page;
+      else if (page !== owner) await interrupt();
+    },
+    async startCapture(page, action) {
+      requireOwner(page);
+      if (stopped || capture) throw sessionError('D4_CALIBRATION_STOPPED');
       if (ACTIONS[started] !== action) throw sessionError('D4_CALIBRATION_WRONG_ACTION');
+      capture = { action, ready: false };
+      try { await append({ kind: 'CAPTURE_STARTED', timeUtc: date(), physicalAction: action, number: started + 1 }); }
+      catch { stopped ??= 'EVIDENCE_WRITE_FAILED'; throw sessionError('D4_EVIDENCE_WRITE_FAILED'); }
+      if (stopped) throw sessionError('D4_CALIBRATION_STOPPED');
+      capture.ready = true;
+    },
+    pendingCapture,
+    async begin(page, reservation, action) {
+      if (pendingCapture(page) !== reservation) throw sessionError('D4_CALIBRATION_STOPPED');
+      if (reservation.action !== action) throw sessionError('D4_CALIBRATION_WRONG_ACTION');
       const attempt = active = Object.freeze({ action, number: ++started });
       try {
         await append({ kind: 'TRIAL_STARTED', timeUtc: date(), physicalAction: action, number: started, expectedFrames: 6 });
       } catch {
-        active = null; stopped = 'EVIDENCE_WRITE_FAILED';
+        active = null; stopped ??= 'EVIDENCE_WRITE_FAILED';
         throw sessionError('D4_EVIDENCE_WRITE_FAILED');
       }
       if (stopped) { active = null; throw sessionError('D4_CALIBRATION_STOPPED'); }
@@ -85,24 +121,22 @@ export function createCalibrationRun(append) {
       if (active !== attempt) throw sessionError('D4_CALIBRATION_STOPPED');
       const row = summarizeCalibrationTrial(attempt.action, attempt.number, status, receipt, milliseconds);
       try { await append(row); } catch {
-        stopped = 'EVIDENCE_WRITE_FAILED';
+        stopped ??= 'EVIDENCE_WRITE_FAILED';
         throw sessionError('D4_EVIDENCE_WRITE_FAILED');
       } finally { active = null; }
       if (!stopped && (row.outcome !== 'PASS' || started >= ACTIONS.length)) {
         stopped = row.outcome === 'PASS' ? 'COMPLETED' : row.outcome;
       }
+      capture = null;
       return row;
     },
-    async stop(reason, phase) {
-      const source = STOP_SOURCES.get(reason);
-      if (!source || !STOP_PHASES.has(phase)) throw sessionError('INVALID_REQUEST');
-      if (!stopped) {
-        stopped = reason;
-        try { await append({ kind: 'STOPPED', timeUtc: date(), source, reason, phase,
-          expectedAction: active?.action ?? ACTIONS[started] ?? null, submissionsStarted: started }); }
-        catch { stopped = 'EVIDENCE_WRITE_FAILED'; throw sessionError('D4_EVIDENCE_WRITE_FAILED'); }
-      }
-      return view();
+    stop(page, reason, phase) {
+      requireOwner(page);
+      if (STOP_SOURCES.get(reason) === 'BRIDGE') throw sessionError('INVALID_REQUEST');
+      return stop(reason, phase);
+    },
+    async interruptCapture(reservation) {
+      if (capture === reservation && reservation !== null) await interrupt();
     },
   };
 }

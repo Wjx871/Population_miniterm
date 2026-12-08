@@ -8,6 +8,7 @@ import { imageYawForSyntheticAction, toImageAxisObservation } from './diag-direc
 
 const $ = id => document.getElementById(id);
 const now = () => performance.now();
+const calibrationPage = crypto.randomUUID();
 const draw = $('canvas').getContext('2d');
 const POLICY = Object.freeze({ targetFrames: 6, captureIntervalMs: 500, maxFrames: 8, maxWidth: 640,
   maxHeight: 480, maxFrameBytes: 204800, maxRequestBytes: 3145728 });
@@ -37,6 +38,7 @@ let cameraArmed = false;
 let awaitingCamera = false;
 let allowCamera = false;
 let calibration = null;
+let evidenceId = null;
 let healthCall = null;
 let resources = null;
 let activeReview = null;
@@ -71,6 +73,8 @@ function paint() {
   $('camera').disabled = !allowCamera || !calibration?.nextAction || !$('approval').checked || busy || disposed;
   $('stop-calibration').disabled = !allowCamera || !!calibration?.stopped || disposed;
   $('approval').disabled = busy && !awaitingCamera;
+  $('evidence').textContent = evidenceId ? `脱敏回执：${evidenceId}。状态：${calibration?.stopped ?? (calibration?.captureInProgress ? '本组已锁定' : '待操作')}。` : '';
+  if (calibration?.stopped) $('hint').textContent = STOP_HINTS[calibration.stopped] ?? '本轮已停止。';
 }
 
 function clearPreview() {
@@ -107,6 +111,10 @@ function dispatch(type, data = {}, frozen = null) {
     trackResets++;
     lastResetRetained = previous.frames.length;
     lastResetFrames = state.frames.length;
+  }
+  if (session?.mode === 'camera' && type === 'DISCONTINUITY') {
+    stopCalibration('CLIENT_INTERRUPTED', previous);
+    return;
   }
   if (session?.mode === 'camera' && type === 'OBSERVATION' &&
     ['WRONG_LEFT', 'WRONG_RIGHT', 'MULTIPLE_FACES', 'TRACK_BROKEN', 'SOURCE_CHANGED', 'ANALYSIS_GAP', 'FACE_LOST'].includes(state.hint)) {
@@ -184,7 +192,7 @@ function startCapture() {
   stopCapture();
   const mode = session.mode;
   const fromCamera = mode === 'camera';
-  const permitted = !fromCamera || (allowCamera && cameraArmed && $('approval').checked);
+  const permitted = !fromCamera || (allowCamera && cameraArmed && calibration?.captureInProgress && !calibration.stopped && $('approval').checked);
   cameraArmed = awaitingCamera = false;
   if (!permitted) { dispatch('RESOURCE_ERROR', { reason: 'CAMERA_PERMISSION_DENIED' }); return; }
   const source = fromCamera
@@ -204,7 +212,7 @@ function startCapture() {
       onResult: (observation, frozen) => resources === job && dispatch('OBSERVATION', {
         epoch: frozen.epoch, observation: job.smoother.update(toImageAxisObservation(observation), now()),
       }, frozen),
-      onDiscontinuity: reason => dispatch('DISCONTINUITY', { reason }), onError: () => onResourceError(job),
+      onDiscontinuity: reason => { if (resources === job) dispatch('DISCONTINUITY', { reason }); }, onError: () => onResourceError(job),
     });
     await job.scheduler.start();
     if (resources !== job) return;
@@ -262,7 +270,8 @@ async function reviewAndSubmit({ epoch, frames, policy }) {
     body.append('expectedAction', action);
     body.append('clientSummary', summary);
     frames.forEach(({ blob }, n) => body.append('frames', blob, `frame-${String(n).padStart(3, '0')}.jpg`));
-    const response = await fetch('/bridge/diag/analyze', { method: 'POST', body, cache: 'no-store', redirect: 'error', signal: r.controller.signal });
+    const response = await fetch('/bridge/diag/analyze', { method: 'POST', body, cache: 'no-store', redirect: 'error', signal: r.controller.signal,
+      ...(session.mode === 'camera' ? { headers: { 'X-D4-Page': calibrationPage } } : {}) });
     const receipt = await response.json();
     if (!live()) return;
     if (!['PASS', 'REJECT'].includes(receipt.overallStatus) || !receipt.gates) throw new Error('DIAG_RESPONSE_INVALID');
@@ -300,10 +309,16 @@ async function startSession(mode) {
     const response = await fetch('/bridge/diag/health', { cache: 'no-store', redirect: 'error', signal: controller.signal });
     const health = await response.json();
     if (healthCall !== controller) return;
-    healthCall = null;
     if (!response.ok || health.status !== 'UP' || health.mode !== (mode === 'camera' ? 'ISOLATED_MODELS' : 'SYNTHETIC_FIXTURE')) {
       throw new Error('DIAG_MODE_UNAVAILABLE');
     }
+    if (mode === 'camera') {
+      const reserved = await postCalibration('start', { 'X-D4-Action': action }, { signal: controller.signal });
+      if (healthCall !== controller || calibration?.stopped || disposed) return;
+      if (!reserved?.calibration?.captureInProgress || reserved.calibration.stopped) throw new Error('DIAG_CAPTURE_NOT_RESERVED');
+      applyConfig(reserved);
+    }
+    healthCall = null;
     $('upstream').textContent = health.mode;
     cameraArmed = mode === 'camera';
     const wall = Date.now();
@@ -333,7 +348,7 @@ function leave(type) {
 
 $('start').onclick = () => void startSession('synthetic');
 $('camera').onclick = event => {
-  if (!event.isTrusted || !allowCamera || !$('approval').checked) return;
+  if (!event.isTrusted || !allowCamera || calibration?.stopped || !$('approval').checked) return;
   if (awaitingCamera) { cameraArmed = true; startCapture(); }
   else void startSession('camera');
 };
@@ -347,6 +362,7 @@ const STOP_HINTS = {
   OPERATOR_DIRECTION_MISMATCH: '已记录你报告的方向不一致，本轮已停止。',
   CLIENT_GATE_FAILED: '本地采集门禁未通过，本轮已停止。',
   CLIENT_INTERRUPTED: '采集或诊断中断，本轮已停止。',
+  BRIDGE_INTERRUPTED: '页面已更换或采集连接已中断，本轮已停止。',
   OPERATOR_STOPPED: '已手动停止本轮。',
   SAME_FRAME_DISAGREEMENT: '同帧对照未全数一致，本轮已停止。',
   GATE_FAILED: '诊断门禁未通过，本轮已停止。',
@@ -354,17 +370,26 @@ const STOP_HINTS = {
   COMPLETED: '两组均已完成，请关闭页面。',
 };
 function applyConfig(value) {
-  if (disposed) return;
+  // Once stopped, no delayed config or control response can re-arm this page.
+  if (disposed || calibration?.stopped) return;
   allowCamera = value?.allowCamera === true;
   calibration = value?.calibration ?? null;
-  $('evidence').textContent = value?.evidenceId ? `脱敏回执：${value.evidenceId}。状态：${calibration.stopped ?? (calibration.submissionInFlight ? '处理中' : '待操作')}。` : '';
+  evidenceId = value?.evidenceId ?? null;
   paint();
-  if (calibration?.stopped && STOP_HINTS[calibration.stopped]) $('hint').textContent = STOP_HINTS[calibration.stopped];
 }
-async function refreshConfig() {
+async function postCalibration(operation, headers = {}, options = {}) {
+  const r = await fetch(`/bridge/calibration/${operation}`, { method: 'POST', cache: 'no-store', redirect: 'error',
+    ...options, headers: { ...headers, 'X-D4-Page': calibrationPage } });
+  return r.ok ? r.json() : null;
+}
+async function refreshConfig(initial = false) {
   try {
     const r = await fetch('/bridge/config', { cache: 'no-store', redirect: 'error' });
-    if (r.ok) applyConfig(await r.json());
+    if (!r.ok || disposed || calibration?.stopped) return;
+    const config = await r.json();
+    if (disposed || calibration?.stopped) return;
+    const value = initial && config.allowCamera ? await postCalibration('page') : config;
+    if (value) applyConfig(value);
   } catch { /* No live camera can start without the initial Bridge plan. */ }
 }
 function stopCalibration(reason, at = state) {
@@ -375,10 +400,7 @@ function stopCalibration(reason, at = state) {
       ? at.stage : 'IDLE';
   calibration = { ...calibration, nextAction: null, stopped: reason };
   leave('CANCEL');
-  $('hint').textContent = STOP_HINTS[reason] ?? '本轮已停止。';
-  void fetch('/bridge/calibration/stop', { method: 'POST', cache: 'no-store', redirect: 'error',
-    keepalive: true, headers: { 'X-D4-Stop-Reason': reason, 'X-D4-Stop-Phase': phase } })
-    .then(async r => { if (r.ok) applyConfig(await r.json()); }).catch(() => {});
+  void postCalibration('stop', { 'X-D4-Stop-Reason': reason, 'X-D4-Stop-Phase': phase }, { keepalive: true }).catch(() => {});
 }
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) return;
@@ -386,9 +408,14 @@ document.addEventListener('visibilitychange', () => {
   else leave('CANCEL');
 });
 const ticker = setInterval(() => { if (LIVE.includes(state.status)) dispatch('TICK'); }, 100);
-window.addEventListener('pagehide', () => { disposed = true; clearInterval(ticker); leave('CANCEL'); }, { once: true });
+window.addEventListener('pagehide', () => {
+  disposed = true;
+  clearInterval(ticker);
+  if (allowCamera && calibration && !calibration.stopped) stopCalibration('CLIENT_INTERRUPTED');
+  else leave('CANCEL');
+}, { once: true });
 $('stop-calibration').onclick = event => {
   if (event.isTrusted) stopCalibration('OPERATOR_DIRECTION_MISMATCH');
 };
-void refreshConfig();
+void refreshConfig(true);
 paint();

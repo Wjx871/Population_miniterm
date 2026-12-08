@@ -60,6 +60,10 @@ class BridgeError extends Error {
   constructor(status, code) { super(code); this.status = status; }
 }
 
+function calibrationError({ code }) {
+  return new BridgeError(code === 'INVALID_REQUEST' ? 400 : code === 'D4_EVIDENCE_WRITE_FAILED' ? 503 : 409, code);
+}
+
 async function collect(message, limit) {
   const length = message.headers['content-length'];
   if (length !== undefined && (!/^\d+$/u.test(length) || Number(length) > limit)) {
@@ -168,11 +172,16 @@ export async function startDiagnosticsBridge({ port = 8766, upstream = DEFAULT_U
         ['cross-site', 'same-site'].includes(req.headers['sec-fetch-site'])) throw new BridgeError(403, 'D4_WRONG_ORIGIN');
       const path = req.url;
       if (req.method === 'GET' && path === '/bridge/config') return send(200, config());
-      if (req.method === 'POST' && path === '/bridge/calibration/stop' && evidence) {
+      if (req.method === 'POST' && evidence && ['/bridge/calibration/page', '/bridge/calibration/start', '/bridge/calibration/stop'].includes(path)) {
         if (req.headers.origin !== origin || req.headers['x-face-diag-token']) throw new BridgeError(403, 'D4_WRONG_ORIGIN');
+        const page = req.headers['x-d4-page'];
+        if (!/^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/u.test(page ?? '')) throw new BridgeError(400, 'INVALID_REQUEST');
         if ((await collect(req, 32)).length) throw new BridgeError(400, 'INVALID_REQUEST');
-        try { await evidence.run.stop(req.headers['x-d4-stop-reason'], req.headers['x-d4-stop-phase']); }
-        catch (error) { throw new BridgeError(error.code === 'INVALID_REQUEST' ? 400 : 503, error.code); }
+        try {
+          if (path.endsWith('/page')) await evidence.run.attach(page);
+          else if (path.endsWith('/start')) await evidence.run.startCapture(page, req.headers['x-d4-action']);
+          else await evidence.run.stop(page, req.headers['x-d4-stop-reason'], req.headers['x-d4-stop-phase']);
+        } catch (error) { throw calibrationError(error); }
         return send(200, config());
       }
       if (req.method === 'GET' && path === '/favicon.ico') return res.writeHead(204, headers).end();
@@ -181,6 +190,8 @@ export async function startDiagnosticsBridge({ port = 8766, upstream = DEFAULT_U
       if (route) {
         let body;
         let action;
+        let capture;
+        const page = req.headers['x-d4-page'];
         const contentType = req.headers['content-type'];
         if (req.method === 'POST') {
           if (req.headers.origin !== origin || req.headers['x-face-diag-token']) throw new BridgeError(403, 'D4_WRONG_ORIGIN');
@@ -188,20 +199,35 @@ export async function startDiagnosticsBridge({ port = 8766, upstream = DEFAULT_U
             !/^multipart\/form-data;\s*boundary=(?:"[\w-]{12,70}"|[\w-]{12,70})$/iu.test(contentType ?? '')) {
             throw new BridgeError(400, 'INVALID_REQUEST');
           }
-          body = await collect(req, MAX_REQUEST);
+          let reservationError;
+          if (evidence) {
+            try { capture = evidence.run.pendingCapture(page); }
+            catch (error) { reservationError = calibrationError(error); }
+          }
+          try { body = await collect(req, MAX_REQUEST); }
+          catch (error) {
+            if (capture && !req.complete) await evidence.run.interruptCapture(capture);
+            throw error;
+          }
+          if (reservationError) throw reservationError;
           if (evidence) action = await getCalibrationAction(body, contentType);
         }
         const cancel = new AbortController();
-        const abortIfClosed = () => { if (!res.writableEnded) cancel.abort(); };
-        if (res.destroyed) return;
+        const abortIfClosed = () => {
+          if (!res.writableEnded) {
+            if (capture) void evidence.run.interruptCapture(capture).catch(() => {});
+            cancel.abort();
+          }
+        };
+        if (res.destroyed) { abortIfClosed(); return; }
         res.once('close', abortIfClosed);
         const timer = setTimeout(() => cancel.abort(), 20_000);
         let attempt;
         const t0 = performance.now();
         try {
           if (action) {
-            try { attempt = await evidence.run.begin(action); }
-            catch (error) { throw new BridgeError(error.code === 'D4_EVIDENCE_WRITE_FAILED' ? 503 : 409, error.code); }
+            try { attempt = await evidence.run.begin(page, capture, action); }
+            catch (error) { throw calibrationError(error); }
             if (cancel.signal.aborted) {
               await evidence.run.complete(attempt, null, null, performance.now() - t0);
               return;

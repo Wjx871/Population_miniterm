@@ -187,6 +187,37 @@ async function verifySubmission(page, action, expected, requests) {
     exactSubmittedJpegs: true, compared: true };
 }
 
+async function verifyInterruptedStart(context, origin) {
+  const page = await context.newPage();
+  const open = { allowCamera: true, evidenceId: 'fixture.jsonl', calibration: { nextAction: 'TURN_LEFT' } };
+  await page.route('**/bridge/config', route => route.fulfill({ json: open }));
+  await page.route('**/bridge/calibration/page', route => route.fulfill({ json: open }));
+  await page.route('**/bridge/diag/health', route => route.fulfill({ json: { status: 'UP', mode: 'ISOLATED_MODELS' } }));
+  await page.route('**/bridge/calibration/stop', route => route.abort('failed'));
+  await page.addInitScript(() => {
+    const realFetch = window.fetch.bind(window);
+    window.fetch = (url, options) => url === '/bridge/calibration/start' ? new Promise(resolve => {
+      // Simulate a late acknowledgement even after the caller aborts the request.
+      window.d4ReleaseStart = () => resolve(new Response(JSON.stringify({ allowCamera: true, evidenceId: 'fixture.jsonl',
+        calibration: { nextAction: null, captureInProgress: true } })));
+    }) : realFetch(url, options);
+  });
+  try {
+    await page.goto(origin);
+    await page.locator('#approval').check();
+    await page.locator('#camera').click();
+    await page.waitForFunction(() => typeof window.d4ReleaseStart === 'function');
+    await page.locator('#stop-calibration').click();
+    await page.evaluate(async () => { window.d4ReleaseStart(); await new Promise(requestAnimationFrame); });
+    await page.locator('#approval').check();
+    assert(await page.locator('#camera').isDisabled(), 'D4_STOPPED_PAGE_REARMED');
+    assert.match(await page.locator('#evidence').textContent(), /OPERATOR_DIRECTION_MISMATCH/u);
+    assert.equal(await page.evaluate(() => d4VerificationAudit.camera.calls), 0, 'D4_CAMERA_OPENED_AFTER_STOP');
+    assert.equal(page.workers().length, 0, 'D4_WORKER_STARTED_AFTER_STOP');
+    return { lostStopNotification: true, lateStartIgnored: true, cameraCalls: 0 };
+  } finally { await page.close(); }
+}
+
 async function verify() {
   const token = randomBytes(32).toString('base64url');
   const invalid = ['http://192.0.2.1:8879', 'http://localhost:8879', 'http://127.1:8879', 'http://127.0.0.1:8879@192.0.2.1:80',
@@ -273,10 +304,11 @@ async function verify() {
     assert.deepEqual(external, []);
     assert(captureAssets.has('/assets/mediapipe/face_landmarker.task'));
     assert([...captureAssets].some((asset) => asset.endsWith('.wasm')));
+    const interruptedStart = await verifyInterruptedStart(context, bridge.origin);
     const report = { status: 'PASS', browser: browser.version(), cases, storage, pageErrors: pageErrors.length,
       sameOriginRequests: sameOrigin, externalRequests: 0, externalForwarded: 0,
       browserBackgroundDenied: proxy.blocked.length, unsafeUpstreamsRejected: invalid.length,
-      bridgeInjectedToken: true, browserTokenExposures: sensitiveHeaders.length, mediaPipeAssets: [...captureAssets] };
+      bridgeInjectedToken: true, browserTokenExposures: sensitiveHeaders.length, mediaPipeAssets: [...captureAssets], interruptedStart };
     await context.close();
     return report;
   } finally {
