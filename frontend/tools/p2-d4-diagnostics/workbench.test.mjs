@@ -16,6 +16,7 @@ import {
 } from './diag-evidence.mjs';
 import { EXPECTED_VERSIONS, computeWorkbenchStats, formatSanitizedExport } from './diag-stats.mjs';
 import { startDiagnosticsBridge } from './diag-bridge-server.mjs';
+import { formatDiagnosticFailure } from './diag-ui.mjs';
 
 const REPO_ROOT = fileURLToPath(new URL('../../../', import.meta.url));
 const V2_RECEIPT_PATH = join(REPO_ROOT, 'doc', 'course', 'face-auth', 'evidence', 'p2-d4-v2-sanitized-receipt.jsonl');
@@ -621,6 +622,8 @@ test('Module B binds test type, action, sample and frame counts, writes a start 
       assert.equal(trial.comparison.faceCount.match, type === B2 ? 3 : 6);
       if (type === B2) {
         assert.equal(trial.physicalAction, 'NONE');
+        assert.equal(trial.passivePassedCount, 3);
+        assert.equal(trial.passiveEvaluatedCount, 3);
         assert.deepEqual(trial.comparison.directionSign, { match: 0, mismatch: 0, notCompared: 3 });
         assert.deepEqual(trial.comparison.stageClass, { match: 0, mismatch: 0, notCompared: 3 });
         assert.deepEqual(trial.passivePadDetail, {
@@ -657,11 +660,18 @@ test('Module B scoped outcomes reject missing applicable gates or mismatched fra
   const disagrees = makeBReceipt(B1, { directionMatch: false });
   const failedCompare = summarize(B1, disagrees);
   assert.equal(failedCompare.kind, 'TRIAL');
+  assert.equal(failedCompare.overallResult, 'REJECT');
   assert.equal(failedCompare.outcome, 'SAME_FRAME_DISAGREEMENT');
   assert.equal(failedCompare.fullLivenessChainCompleted, false);
+  assert.equal(failedCompare.failureCategory, 'NONE');
+  assert(Object.values(failedCompare.gates).every((status) => status === 'PASS'));
+  assert.match(formatDiagnosticFailure(failedCompare), /^失败类别：SAME_FRAME_DISAGREEMENT.*推理门禁/u);
   const repeatedFrame = makeBReceipt(B2);
   repeatedFrame.sameFrameComparison.frames[2].frameIndex = 1;
-  assert.equal(summarize(B2, repeatedFrame).outcome, 'SAME_FRAME_DISAGREEMENT');
+  const padCompare = summarize(B2, repeatedFrame);
+  assert.equal(padCompare.outcome, 'SAME_FRAME_DISAGREEMENT');
+  assert.equal(padCompare.gates.passivePad, 'PASS');
+  assert.match(formatDiagnosticFailure(padCompare), /^失败类别：SAME_FRAME_DISAGREEMENT/u);
   const missingScopeGate = makeBReceipt(B3);
   delete missingScopeGate.gates.passivePad.notApplicable;
   assert.equal(summarize(B3, missingScopeGate).outcome, 'GATE_FAILED');
@@ -670,6 +680,7 @@ test('Module B scoped outcomes reject missing applicable gates or mismatched fra
   assert.equal(rejected.kind, 'TRIAL');
   assert.equal(rejected.overallResult, 'REJECT');
   assert.equal(rejected.failureCategory, 'ACTION_NOT_COMPLETED');
+  assert.equal(formatDiagnosticFailure(rejected), '失败类别：ACTION_NOT_COMPLETED');
   const wrongVersion = makeBReceipt(B2);
   wrongVersion.versions = { ...wrongVersion.versions, extra: 'unexpected' };
   const fabricatedChain = makeBReceipt(B1);

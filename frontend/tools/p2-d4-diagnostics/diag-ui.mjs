@@ -171,10 +171,20 @@ export function renderResultBadge(node, overallResult) {
   node.textContent = spec.text;
 }
 
+export function formatDiagnosticFailure(trial) {
+  if (trial.outcome === 'SAME_FRAME_DISAGREEMENT') {
+    return '失败类别：SAME_FRAME_DISAGREEMENT（工作台同帧对照未通过；推理门禁结果见下方）';
+  }
+  return `失败类别：${trial.failureCategory ?? '—'}`;
+}
+
 function renderLivenessDetails(trial, latest) {
   const frag = document.createDocumentFragment();
+  const chainLabel = trial.testType === 'B1_FULL_LIVENESS' && trial.outcome === 'SAME_FRAME_DISAGREEMENT'
+    ? '工作台完整活体链：未通过同帧对照'
+    : `完整活体链：${trial.fullLivenessChainCompleted === true ? '已完成' : '未完成'}`;
   const scope = el('p', 'diagnostic-scope',
-    `${trial.resultScope} · ${SCOPE_NOTES[trial.testType]} 完整活体链：${trial.fullLivenessChainCompleted === true ? '已完成' : '未完成'}`);
+    `${trial.resultScope} · ${SCOPE_NOTES[trial.testType]} ${chainLabel}`);
   scope.dataset.scope = trial.resultScope;
   if (latest) scope.id = 'result-scope';
   const sample = el('p', 'sample-notice', trial.sampleCategory === 'SYNTHETIC_FIXTURE'
@@ -182,9 +192,7 @@ function renderLivenessDetails(trial, latest) {
     : `${trial.sampleCategory} · ${SAMPLE_LABELS[trial.sampleCategory]}（仅统计分类，不代表运行授权）`);
   if (latest) sample.id = 'result-sample-category';
   sample.dataset.category = trial.sampleCategory;
-  const failure = el('p', 'failure-note', `失败类别：${trial.failureCategory ?? '—'}`);
-  if (latest) failure.id = 'result-failure-category';
-  frag.append(scope, sample, failure);
+  frag.append(scope, sample);
   return frag;
 }
 
@@ -237,6 +245,11 @@ function buildTrialDetailFragment(trial, latest = false) {
   const frameTarget = expectedFramesForTestType(testType);
   const matches = (key) => `${trial.comparison?.[key]?.match ?? 0}/${frameTarget}`;
   if (SCOPE_NOTES[testType]) frag.append(renderLivenessDetails(trial, latest));
+  if (SCOPE_NOTES[testType] || trial.outcome === 'SAME_FRAME_DISAGREEMENT') {
+    const failure = el('p', 'failure-note', formatDiagnosticFailure(trial));
+    if (latest) failure.id = 'result-failure-category';
+    frag.append(failure);
+  }
   const identityTrial = IDENTITY_TEST_TYPES.includes(testType);
   if (identityTrial) frag.append(renderIdentityOutcome(trial, latest));
   if (trial.versions && SCOPE_NOTES[testType]) frag.append(renderVersions(trial.versions));
