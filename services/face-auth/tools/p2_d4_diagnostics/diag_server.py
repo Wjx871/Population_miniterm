@@ -12,6 +12,7 @@ import socket
 import sys
 
 from fastapi import FastAPI, Request, Response
+import numpy as np
 from python_multipart import MultipartParser
 from python_multipart.exceptions import MultipartParseError
 from starlette.concurrency import run_in_threadpool
@@ -23,10 +24,13 @@ from app.config import FaceAuthConfig
 from app.errors import ERROR_HTTP_STATUS, FaceAnalyzeError
 from app.image_io import decode_jpeg
 from app.multipart_parser import _MAX_HEADER_BYTES, _QUIET_LOGGER, _header_options, _read_boundary
-from app.pad_r02 import MiniFasNetPassiveEvaluator, PadPolicy
+from app.pad_r02 import PadPolicy
 from app.vision_r01 import DetectedFace, SFaceRecognizer, YuNetDetector
 
-from .diagnostic_evaluator import ACTION_NAMES, STAGES, ClientObservation, DiagnosticEvaluator, rejected
+from .diagnostic_evaluator import (
+    ACTION_NAMES, B2_PASSIVE_PAD_ONLY, STAGES, ClientObservation, DiagnosticEvaluator,
+    DiagnosticMiniFasNetPassiveEvaluator, liveness_rejected, liveness_request_valid, rejected,
+)
 
 _DEFAULT_PORT = 8879
 _SUMMARY_BYTES = 8192
@@ -52,13 +56,18 @@ def _authorized(request: Request, token: bytes) -> bool:
     return len(values) == 1 and hmac.compare_digest(values[0].encode("latin-1"), token)
 
 
-async def _read_upload(request: Request) -> tuple[str, str | None, tuple[bytes, ...]]:
+async def _read_upload(request: Request, *, liveness: bool) -> tuple[
+    str | None, str | None, str | None, tuple[bytes, ...],
+]:
     """Reuse frozen header/boundary rules and stream callbacks without UploadFile spool."""
     frames: list[bytes] = []
     fields: dict[str, str] = {}
     headers: dict[bytes, bytes] = {}
     name, complete = None, False
     header_name, header_value, body = bytearray(), bytearray(), bytearray()
+    text_fields = {"expectedAction": 16, "clientSummary": _SUMMARY_BYTES}
+    if liveness:
+        text_fields["testType"] = 32
 
     def reject(code="INVALID_REQUEST"):
         raise FaceAnalyzeError(code)
@@ -94,7 +103,7 @@ async def _read_upload(request: Request) -> tuple[str, str | None, tuple[bytes, 
         if name == "frames":
             if not options.get(b"filename") or media != b"image/jpeg" or len(frames) >= _CONFIG.max_frames:
                 reject()
-        elif name in {"expectedAction", "clientSummary"}:
+        elif name in text_fields:
             if name in fields or b"filename" in options:
                 reject()
             if media:
@@ -105,7 +114,7 @@ async def _read_upload(request: Request) -> tuple[str, str | None, tuple[bytes, 
             reject()
 
     def part_data(data, start, end):
-        limit = _CONFIG.max_frame_bytes if name == "frames" else (_SUMMARY_BYTES if name == "clientSummary" else 16)
+        limit = _CONFIG.max_frame_bytes if name == "frames" else text_fields[name]
         if len(body) + end - start > limit:
             reject("PAYLOAD_TOO_LARGE" if name == "frames" else "INVALID_REQUEST")
         body.extend(data[start:end])
@@ -113,7 +122,7 @@ async def _read_upload(request: Request) -> tuple[str, str | None, tuple[bytes, 
     def part_end():
         if name == "frames" and body:
             frames.append(bytes(body))
-        elif name in {"expectedAction", "clientSummary"} and body:
+        elif name in text_fields and body:
             fields[name] = body.decode("utf-8")
         else:
             reject()
@@ -142,12 +151,15 @@ async def _read_upload(request: Request) -> tuple[str, str | None, tuple[bytes, 
             if chunk:
                 parser.write(chunk)
         parser.finalize()
+        if not complete:
+            reject()
+        return fields.get("expectedAction"), fields.get("clientSummary"), fields.get("testType"), tuple(frames)
     except (MultipartParseError, ValueError):
         raise FaceAnalyzeError("INVALID_REQUEST") from None
-    action = fields.get("expectedAction")
-    if not complete or action not in ACTION_NAMES or len(frames) < _CONFIG.min_frames:
-        reject()
-    return action, fields.get("clientSummary"), tuple(frames)
+    finally:
+        # The parser's closures may outlive this coroutine until GC.
+        body.clear()
+        frames.clear()
 
 
 def _unique_object(pairs):
@@ -168,9 +180,10 @@ def _bounded_fields(value, keys, minimum, maximum) -> bool:
         type(item) in (int, float) and minimum <= item <= maximum and isfinite(item) for item in value.values()))
 
 
-def _client_summary(raw: str | None, images, frame_bytes) -> tuple[ClientObservation, ...] | None:
+def _client_summary(raw: str | None, images, frame_bytes, *, passive_only: bool = False) -> tuple[ClientObservation, ...] | None:
     if raw is None:
         return None
+    stages = frozenset({"FRONTAL", "INTERMEDIATE"}) if passive_only else STAGES
     try:
         rows = json.loads(raw, object_pairs_hook=_unique_object, parse_constant=_nonfinite)
         if type(rows) is not list or len(rows) != len(images):
@@ -185,7 +198,7 @@ def _client_summary(raw: str | None, images, frame_bytes) -> tuple[ClientObserva
                     raise ValueError
             face_count, pose, box = row["faceCount"], row["rawPose"], row["bbox"]
             quality, stage = row["quality"], row["stageClass"]
-            if (type(face_count) is not int or not 0 <= face_count <= 2 or type(stage) is not str or stage not in STAGES
+            if (type(face_count) is not int or not 0 <= face_count <= 2 or type(stage) is not str or stage not in stages
                     or type(quality) is not dict or quality.keys() != {"code"}
                     or type(quality["code"]) is not str or quality["code"] not in _QUALITY_CODES
                     or (pose is not None and not _bounded_fields(pose, {"yaw", "pitch", "roll"}, -180, 180))
@@ -203,13 +216,15 @@ def _client_summary(raw: str | None, images, frame_bytes) -> tuple[ClientObserva
 
 
 class _FixtureDetector:
-    def __init__(self, frames: int):
+    def __init__(self, frames: int, *, passive_only: bool):
         self._stage_frames = frames // 3
         self._index = 0
+        self._passive_only = passive_only
 
     def detect(self, frame):
         # Fixed mock sequence, independent of action and client metadata.
-        yaw = 0.30 if self._stage_frames <= self._index < self._stage_frames * 2 else 0.0
+        turned = not self._passive_only and self._stage_frames <= self._index < self._stage_frames * 2
+        yaw = 0.30 if turned else 0.0
         self._index += 1
         height, width = frame.shape[:2]
         side = min(width, height) * 0.64
@@ -224,19 +239,31 @@ class _FixtureRecognizer:
         return (1.0,) + (0.0,) * 127
 
 
-class _FixturePassive:
-    def evaluate(self, frame, bbox):
-        return True
+class _FixturePadLogits:
+    def predict(self, tensor):
+        return np.array([[0.0, 4.0, -1.0]], dtype=np.float32)
 
 
-def _fixture_evaluator(frame_count: int) -> DiagnosticEvaluator:
-    return DiagnosticEvaluator(_FixtureDetector(frame_count), _FixtureRecognizer(), _FixturePassive())
+def _fixture_evaluator(frame_count: int, *, passive_only: bool = False) -> DiagnosticEvaluator:
+    return DiagnosticEvaluator(
+        _FixtureDetector(frame_count, passive_only=passive_only), _FixtureRecognizer(),
+        DiagnosticMiniFasNetPassiveEvaluator(_FixturePadLogits(), _FixturePadLogits()),
+    )
 
 
-def _analysis(evaluate_for_count, action: str, summary: str | None, frame_bytes: tuple[bytes, ...]) -> dict:
+def _analysis(evaluate_for_count, action: str, summary: str | None, frame_bytes: tuple[bytes, ...], *,
+              test_type: str | None, fixture: bool) -> dict:
     images = tuple(decode_jpeg(frame, _CONFIG) for frame in frame_bytes)
-    clients = _client_summary(summary, images, frame_bytes)
-    return evaluate_for_count(len(images)).evaluate(images, action, clients)
+    try:
+        passive_only = test_type == B2_PASSIVE_PAD_ONLY
+        clients = _client_summary(summary, images, frame_bytes, passive_only=passive_only)
+        evaluator = (_fixture_evaluator(len(images), passive_only=passive_only)
+                     if evaluate_for_count is _fixture_evaluator else evaluate_for_count(len(images)))
+        if test_type is None:
+            return evaluator.evaluate(images, action, clients)
+        return evaluator.evaluate_liveness(images, action, test_type, clients, fixture=fixture)
+    finally:
+        del images
 
 
 def create_app(token: str, evaluate_for_count, *, fixture: bool, on_ready=None) -> FastAPI:
@@ -262,27 +289,47 @@ def create_app(token: str, evaluate_for_count, *, fixture: bool, on_ready=None) 
             return Response(status_code=401, headers=_NO_STORE)
         return JSONResponse({"status": "UP", "mode": "SYNTHETIC_FIXTURE" if fixture else "ISOLATED_MODELS"}, headers=_NO_STORE)
 
-    @api.post("/diag/v1/analyze")
-    async def analyze(request: Request):
+    async def analyze(request: Request, *, liveness: bool):
+        test_type = None
+
+        def failure(code):
+            return send(liveness_rejected(code, test_type, fixture=fixture) if liveness else rejected(code))
+
         if not _authorized(request, expected):
             return Response(status_code=401, headers=_NO_STORE)
         if slot.locked():
-            return send(rejected("SERVICE_NOT_READY"))
+            return failure("SERVICE_NOT_READY")
         async with slot:
             try:
                 async with asyncio.timeout(8):
-                    action, summary, frames = await _read_upload(request)
+                    action, summary, test_type, frames = await _read_upload(request, liveness=liveness)
                 try:
-                    result = await run_in_threadpool(_analysis, evaluate_for_count, action, summary, frames)
+                    if liveness:
+                        valid = liveness_request_valid(test_type, action, len(frames))
+                    else:
+                        valid = action in ACTION_NAMES and len(frames) >= _CONFIG.min_frames
+                    if not valid:
+                        return failure("INVALID_REQUEST")
+                    result = await run_in_threadpool(
+                        _analysis, evaluate_for_count, action, summary, frames, test_type=test_type, fixture=fixture,
+                    )
                 finally:
                     del frames
                 return send(result)
             except FaceAnalyzeError as error:
-                return send(rejected(error.code))
+                return failure(error.code)
             except TimeoutError:
-                return send(rejected("SERVICE_NOT_READY"))
+                return failure("SERVICE_NOT_READY")
             except Exception:
-                return send(rejected("INTERNAL_ERROR"))
+                return failure("INTERNAL_ERROR")
+
+    @api.post("/diag/v1/analyze")
+    async def analyze_legacy(request: Request):
+        return await analyze(request, liveness=False)
+
+    @api.post("/diag/v1/liveness/analyze")
+    async def analyze_liveness(request: Request):
+        return await analyze(request, liveness=True)
 
     return api
 
@@ -297,7 +344,9 @@ def _isolated_evaluator() -> DiagnosticEvaluator:
     import cv2
     cv2.setNumThreads(config.ort_intra_op_threads)
     paths, sessions = AssetVerifier(config).verify_with_sessions()
-    passive = MiniFasNetPassiveEvaluator.from_sessions(sessions["minifasnet_v1se"], sessions["minifasnet_v2"], PadPolicy())
+    passive = DiagnosticMiniFasNetPassiveEvaluator.from_sessions(
+        sessions["minifasnet_v1se"], sessions["minifasnet_v2"], PadPolicy(),
+    )
     return DiagnosticEvaluator(YuNetDetector(paths["yunet"]), SFaceRecognizer(paths["sface"]), passive)
 
 

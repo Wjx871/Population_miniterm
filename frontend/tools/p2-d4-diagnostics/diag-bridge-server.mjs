@@ -16,7 +16,7 @@ import {
   normalizeRunMode,
   summarizeExploratoryTrial,
 } from './diag-evidence.mjs';
-import { computeWorkbenchStats, formatSanitizedExport, projectSanitizedTrial } from './diag-stats.mjs';
+import { TEST_TYPES, computeWorkbenchStats, expectedFramesForTestType, formatSanitizedExport, projectSanitizedTrial } from './diag-stats.mjs';
 
 const HERE = fileURLToPath(new URL('.', import.meta.url));
 const DEFAULT_UPSTREAM = 'http://127.0.0.1:8879';
@@ -34,6 +34,7 @@ const SOURCES = new Map([
   ['/diag-app.mjs', join(HERE, 'diag-app.mjs')],
   ['/diag-ui.mjs', join(HERE, 'diag-ui.mjs')],
   ['/diag-stats.mjs', join(HERE, 'diag-stats.mjs')],
+  ['/pad-capture-machine.mjs', join(HERE, 'pad-capture-machine.mjs')],
   ['/diag.css', join(HERE, 'diag.css')],
   ['/diag-direction.mjs', join(HERE, 'diag-direction.mjs')],
   ['/worker-mediapipe.mjs', resolve(HERE, '../p2-d3-adaptive-capture/worker-mediapipe.mjs')],
@@ -111,29 +112,38 @@ function isProtocolForwardError(error) {
   return error?.message === 'D4_UNEXPECTED_RESPONSE' || error?.message === 'D4_UNSAFE_SUMMARY';
 }
 
-async function parseValidatedUpload(body, contentType) {
+async function parseValidatedUpload(body, contentType, liveness = false) {
   let parts;
   try { parts = await new Response(body, { headers: { 'Content-Type': contentType } }).formData(); }
   catch { throw new BridgeError(400, 'INVALID_REQUEST'); }
   const action = parts.get('expectedAction');
   const clientSummaryRaw = parts.get('clientSummary');
   const frames = parts.getAll('frames');
-  if ([...parts.keys()].length !== 8 || parts.getAll('expectedAction').length !== 1 ||
+  const testType = liveness ? parts.get('testType') : 'A_POSE_CAPTURE';
+  const expectedFrames = expectedFramesForTestType(testType);
+  const actionValid = testType === 'B2_PASSIVE_PAD_ONLY' ? action === 'NONE' : ACTIONS.includes(action);
+  if ((liveness && (parts.getAll('testType').length !== 1 || testType === 'A_POSE_CAPTURE' || !TEST_TYPES.includes(testType))) ||
+    [...parts.keys()].length !== expectedFrames + (liveness ? 3 : 2) || parts.getAll('expectedAction').length !== 1 ||
     parts.getAll('clientSummary').length !== 1 || typeof clientSummaryRaw !== 'string' ||
-    !ACTIONS.includes(action) || frames.length !== 6 || frames.some((f) => typeof f === 'string' ||
+    !actionValid || frames.length !== expectedFrames || frames.some((f) => typeof f === 'string' ||
       f.type !== 'image/jpeg' || f.size < 1 || f.size > 204800)) throw new BridgeError(400, 'INVALID_REQUEST');
   let multiFaceDetected = false;
+  let hasValidSummary = !liveness;
   try {
     const rows = JSON.parse(clientSummaryRaw);
     if (Array.isArray(rows) && rows.some((row) => typeof row?.faceCount === 'number' && row.faceCount > 1)) {
       multiFaceDetected = true;
     }
-  } catch { /* Leave detailed summary schema validation to the diagnostic server. */ }
-  return { action, multiFaceDetected };
+    if (liveness) {
+      hasValidSummary = Buffer.byteLength(clientSummaryRaw, 'utf8') <= 8192 && Array.isArray(rows)
+        && rows.length === expectedFrames && rows.every((row, index) => row?.frameIndex === index);
+    }
+  } catch { /* Legacy A leaves detailed summary schema validation to the diagnostic server. */ }
+  return { action, testType, multiFaceDetected, hasValidSummary };
 }
 
 /** The diagnostic service only returns bounded summaries. Recheck at the browser boundary as well. */
-function auditSummary(value, token, depth = 0) {
+function auditSummary(value, token, depth = 0, discreteOnly = false) {
   if (depth > 12) return false;
   if (value === null || typeof value === 'boolean') return true;
   if (typeof value === 'number') return Number.isFinite(value);
@@ -141,11 +151,12 @@ function auditSummary(value, token, depth = 0) {
     return value.length <= 96 && !value.includes(token) && !/[\u0000-\u001f\u007f\\/]/u.test(value) &&
       !/base64|^data:/iu.test(value) && !/^[a-z0-9+=_-]{48,}$/iu.test(value);
   }
-  if (Array.isArray(value)) return value.length <= 16 && value.every((item) => auditSummary(item, token, depth + 1));
+  if (Array.isArray(value)) return value.length <= 16 && value.every((item) => auditSummary(item, token, depth + 1, discreteOnly));
   return !!value && typeof value === 'object' && Object.keys(value).length <= 24 && Object.entries(value).every(([key, item]) =>
     !key.includes(token) && /^[a-z][a-z0-9]{0,59}$/iu.test(key) &&
     !/^(token|authorization|image|images|rawFrame|frameBytes|embedding|embeddings|base64|exception|trace|stack|path)$/iu.test(key) &&
-    auditSummary(item, token, depth + 1));
+    (!discreteOnly || !/score|probabilit|logit|vector/iu.test(key)) &&
+    auditSummary(item, token, depth + 1, discreteOnly));
 }
 
 /** @param {{hostname:string, port:number}} upstream @param {string} route @param {string} token */
@@ -169,7 +180,8 @@ async function forward(upstream, route, token, body, contentType, signal) {
         try {
           const bytes = await collect(upstreamResponse, MAX_RESPONSE);
           const value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
-          if (!value || Array.isArray(value) || typeof value !== 'object' || !auditSummary(value, token)) {
+          if (!value || Array.isArray(value) || typeof value !== 'object' ||
+            !auditSummary(value, token, 0, route === '/diag/v1/liveness/analyze')) {
             throw new Error('D4_UNSAFE_SUMMARY');
           }
           resolve([status, value]);
@@ -394,7 +406,9 @@ export async function startDiagnosticsBridge({
             if (upstreamState.recoveryRequired) throw new BridgeError(409, 'D4_UPSTREAM_RECOVERY_REQUIRED');
             const action = req.headers['x-d4-action'];
             const mod = req.headers['x-d4-module'] ?? CONSOLE_MODULES.POSE_CAPTURE;
-            startedTrial = await exploratoryEvidence.run.startTrial(page, action, mod);
+            startedTrial = await exploratoryEvidence.run.startTrial(
+              page, action, mod, req.headers['x-d4-test-type'], req.headers['x-d4-sample-category'],
+            );
             if (clientDisconnected || res.destroyed) {
               await exploratoryEvidence.run.interruptTrial(startedTrial, {
                 reason: 'BRIDGE_INTERRUPTED',
@@ -427,12 +441,16 @@ export async function startDiagnosticsBridge({
         return send(200, config());
       }
 
-      const route = path === '/bridge/diag/analyze' && req.method === 'POST' ? '/diag/v1/analyze'
+      const isLivenessAnalyze = path === '/bridge/diag/liveness/analyze' && req.method === 'POST' && isExploratory;
+      const route = isLivenessAnalyze ? '/diag/v1/liveness/analyze'
+        : path === '/bridge/diag/analyze' && req.method === 'POST' ? '/diag/v1/analyze'
         : path === '/bridge/diag/health' && req.method === 'GET' ? '/diag/v1/health' : null;
       if (route) {
         let body;
         let action;
+        let testType = 'A_POSE_CAPTURE';
         let multiFaceDetected = false;
+        let hasValidSummary = true;
         let calibrationCapture;
         let exploratoryReservation;
         const page = req.headers['x-d4-page'];
@@ -476,15 +494,18 @@ export async function startDiagnosticsBridge({
           }
           if (reservationError) throw reservationError;
           if (calibrationEvidence || exploratoryEvidence) {
-            ({ action, multiFaceDetected } = await parseValidatedUpload(body, contentType));
+            ({ action, testType, multiFaceDetected, hasValidSummary } = await parseValidatedUpload(body, contentType, isLivenessAnalyze));
           } else {
             try { ({ action, multiFaceDetected } = await parseValidatedUpload(body, contentType)); }
             catch { action = null; }
           }
           // R01 defense-in-depth: refuse forwarding and lock session if reviewed summary contains >1 face.
           if (exploratoryEvidence && multiFaceDetected) {
-            await exploratoryEvidence.run.securityLock('BYSTANDER_OR_UNAUTHORIZED_SUBJECT', 'REVIEWING', exploratoryReservation);
+            await exploratoryEvidence.run.securityLock('BYSTANDER_OR_UNAUTHORIZED_SUBJECT', 'REVIEWING', exploratoryReservation, 'MULTI_FACE');
             throw new BridgeError(409, 'BYSTANDER_OR_UNAUTHORIZED_SUBJECT');
+          }
+          if (!hasValidSummary || (exploratoryReservation && exploratoryReservation.testType !== testType)) {
+            throw new BridgeError(400, 'INVALID_REQUEST');
           }
         }
 
@@ -517,7 +538,7 @@ export async function startDiagnosticsBridge({
           } else if (exploratoryEvidence && action) {
             if (upstreamState.inFlight > 0) throw new BridgeError(409, 'D4_UPSTREAM_BUSY');
             if (upstreamState.recoveryRequired) throw new BridgeError(409, 'D4_UPSTREAM_RECOVERY_REQUIRED');
-            try { exploratoryAttempt = await exploratoryEvidence.run.beginSubmit(page, exploratoryReservation, action); }
+            try { exploratoryAttempt = await exploratoryEvidence.run.beginSubmit(page, exploratoryReservation, action, testType); }
             catch (error) { throw runError(error); }
             if (cancel.signal.aborted) {
               await exploratoryEvidence.run.interruptTrial(exploratoryAttempt, {
@@ -537,7 +558,8 @@ export async function startDiagnosticsBridge({
             result = await forward(target, route, token, body, contentType, cancel.signal);
           } catch (error) {
             const elapsed = performance.now() - t0;
-            const protocolErr = isProtocolForwardError(error);
+            const protocolErr = isProtocolForwardError(error)
+              || (isLivenessAnalyze && (error instanceof SyntaxError || error instanceof TypeError));
             if (trackAnalyzeOccupancy) {
               upstreamState.recoveryRequired = true;
               upstreamState.lastFaultCode = protocolErr ? 'UPSTREAM_PROTOCOL_ERROR' : 'UPSTREAM_UNREACHABLE';
@@ -579,6 +601,8 @@ export async function startDiagnosticsBridge({
             preregTrials.push(projectSanitizedTrial({
               ...sanitized,
               module: CONSOLE_MODULES.POSE_CAPTURE,
+              sampleCategory: 'LIVE_HUMAN',
+              fullLivenessChainCompleted: sanitized.outcome === 'PASS',
               submitted: true,
               overallResult: sanitized.outcome === 'PASS' ? 'PASS' : 'REJECT',
               captureDurationMs,
@@ -597,12 +621,16 @@ export async function startDiagnosticsBridge({
               upstreamState.recoveryRequired = true;
               upstreamState.lastFaultCode = sanitized?.stopReason ?? 'BRIDGE_INTERRUPTED';
             }
+            if (isLivenessAnalyze && sanitized?.outcome === 'PROTOCOL_ERROR') {
+              throw new BridgeError(502, 'UPSTREAM_PROTOCOL_ERROR');
+            }
             if (sanitized) result[1].workbenchTrial = sanitized;
           } else if (req.method === 'POST' && !isExploratory && action) {
             const projected = projectSanitizedTrial(summarizeExploratoryTrial({
               trialId: null,
               number: preregTrials.length + 1,
               module: CONSOLE_MODULES.POSE_CAPTURE,
+              sampleCategory: 'SYNTHETIC_FIXTURE',
               action,
               httpStatus: result[0],
               receipt: result[1],

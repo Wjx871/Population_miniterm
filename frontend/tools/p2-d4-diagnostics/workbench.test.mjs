@@ -47,10 +47,49 @@ function makeReceipt({ pass = true, errorCode = null, directionMatch = true } = 
   };
 }
 
-function makeUploadBody(action, frameCount = 6) {
+const B1 = 'B1_FULL_LIVENESS';
+const B2 = 'B2_PASSIVE_PAD_ONLY';
+const B3 = 'B3_ACTIVE_CONTINUITY';
+const B_SCOPES = { [B1]: 'FULL_LIVENESS_DIAGNOSTIC', [B2]: 'PAD_ONLY_DIAGNOSTIC', [B3]: 'ACTIVE_CONTINUITY_ONLY_DIAGNOSTIC' };
+
+function makeBReceipt(testType, options) {
+  const receipt = makeReceipt(options);
+  const padOnly = testType === B2;
+  const frameCount = padOnly ? 3 : 6;
+  const activeOnly = testType === B3;
+  const notApplicable = { status: 'NOT_RUN', notApplicable: true };
+  receipt.gates.quality = { status: 'PASS', totalFrameCount: frameCount, validFrameCount: frameCount };
+  receipt.gates.passivePad = activeOnly ? notApplicable : {
+    status: 'PASS', passedCount: frameCount, evaluatedCount: frameCount,
+    fusion: { status: 'PASS', passedCount: frameCount, evaluatedCount: frameCount },
+    minifasnetV1se: { status: 'PASS', passedCount: frameCount, evaluatedCount: frameCount },
+    minifasnetV2: { status: 'NOT_OBSERVABLE', passedCount: null, evaluatedCount: null },
+  };
+  if (padOnly || activeOnly) receipt.gates.alignmentAndEmbedding = notApplicable;
+  if (padOnly) {
+    receipt.gates.directionAndAction = notApplicable;
+    receipt.gates.continuity = notApplicable;
+    receipt.sameFrameComparison.frames = receipt.sameFrameComparison.frames.slice(0, 3);
+  }
+  return {
+    ...receipt,
+    testType,
+    resultScope: B_SCOPES[testType],
+    fullLivenessChainCompleted: testType === B1 && receipt.overallStatus === 'PASS',
+    fullAuthEligible: false,
+    notProductionAuth: true,
+    failureCategory: receipt.overallStatus === 'PASS' ? 'NONE' : 'ACTION_NOT_COMPLETED',
+    sampleMode: 'SYNTHETIC_FIXTURE',
+    versions: { modelBundleVersion: 'fixture-bundle-1', policyVersion: 'r02-policy-v1', preprocessVersion: 'r02-bgr112-sface-minifas80-v1' },
+  };
+}
+
+function makeUploadBody(action, frameCount = 6, { testType = null, summary = null } = {}) {
   const body = new FormData();
   body.append('expectedAction', action);
-  body.append('clientSummary', '[]');
+  if (testType) body.append('testType', testType);
+  body.append('clientSummary', JSON.stringify(summary ?? (testType
+    ? Array.from({ length: frameCount }, (_, frameIndex) => ({ frameIndex, faceCount: 1 })) : [])));
   for (let i = 0; i < frameCount; i++) {
     body.append('frames', new Blob([Uint8Array.of(255, 216, 255, 217)], { type: 'image/jpeg' }), `frame-00${i}.jpg`);
   }
@@ -98,8 +137,11 @@ async function withExploratoryBridge({ responder, options = {} }, check) {
       method: 'POST',
       headers: { Origin: bridge.origin, 'X-D4-Page': page, ...headers },
     });
-    const submit = (page, trialId, action, { frameCount = 6, captureMs = '1200', reviewMs = '140' } = {}) => fetch(
-      `${bridge.origin}/bridge/diag/analyze`,
+    const submit = (page, trialId, action, {
+      testType = null, livenessRoute = !!testType, frameCount = testType === B2 ? 3 : 6, summary = null,
+      captureMs = '1200', reviewMs = '140',
+    } = {}) => fetch(
+      `${bridge.origin}/bridge/diag/${livenessRoute ? 'liveness/' : ''}analyze`,
       {
         method: 'POST',
         headers: {
@@ -109,7 +151,7 @@ async function withExploratoryBridge({ responder, options = {} }, check) {
           'X-D4-Capture-Ms': captureMs,
           'X-D4-Review-Ms': reviewMs,
         },
-        body: makeUploadBody(action, frameCount),
+        body: makeUploadBody(action, frameCount, { testType, summary }),
       },
     );
     const readLedger = async () => {
@@ -435,6 +477,269 @@ test('C: archived v2 real-human sanitized receipt remains byte-identical', async
   const bytes = await readFile(V2_RECEIPT_PATH);
   const digest = createHash('sha256').update(bytes).digest('hex');
   assert.equal(digest, V2_RECEIPT_SHA256);
+});
+
+const bStartHeaders = (testType, action, sampleCategory = 'SYNTHETIC_FIXTURE') => ({
+  'X-D4-Module': 'B_LIVENESS',
+  'X-D4-Test-Type': testType,
+  'X-D4-Action': action,
+  'X-D4-Sample-Category': sampleCategory,
+});
+
+test('Module B binds test type, action, sample and frame counts, writes a start receipt before forwarding, and exports scoped results', async () => {
+  let readLedger;
+  await withExploratoryBridge({
+    responder: async (req, res, body) => {
+      assert.equal(req.url, '/diag/v1/liveness/analyze');
+      const parts = await new Response(body, { headers: { 'content-type': req.headers['content-type'] } }).formData();
+      const testType = parts.get('testType');
+      const frameCount = testType === B2 ? 3 : 6;
+      const { rows } = await readLedger();
+      const started = rows.at(-1);
+      assert.equal(started.kind, 'TRIAL_STARTED');
+      assert.equal(started.testType, testType);
+      assert.equal(started.sampleCategory, 'SYNTHETIC_FIXTURE');
+      assert.equal(started.expectedFrames, frameCount);
+      assert.equal(parts.getAll('frames').length, frameCount);
+      assert.equal(parts.get('expectedAction'), started.physicalAction);
+      const reply = makeBReceipt(testType);
+      if (testType === B2) {
+        reply.sameFrameComparison.frames.forEach((row) => { row.directionSignMatches = false; row.stageClassMatches = false; });
+        reply.gates.passivePad.minifasnetV1se.extraObservation = 'not part of exported evidence';
+      }
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(reply));
+    },
+  }, async ({ bridge, config, control, submit, requests, readLedger: ledger }) => {
+    readLedger = ledger;
+    const page = randomUUID();
+    await control('page', page);
+    for (const headers of [
+      bStartHeaders(B2, 'TURN_LEFT'), bStartHeaders(B3, 'NONE'), bStartHeaders(B1, 'TURN_LEFT', 'LIVE_HUMAN'),
+      bStartHeaders(B2, 'NONE', 'APPROVED_NON_LIVE_SAMPLE'), bStartHeaders('A_POSE_CAPTURE', 'TURN_RIGHT'),
+      { ...bStartHeaders(B1, 'TURN_LEFT'), 'X-D4-Module': 'A_POSE_CAPTURE' },
+    ]) {
+      const response = await control('trial/start', page, headers);
+      assert.equal(response.status, 400);
+    }
+    for (const [type, action] of [[B2, 'NONE'], [B3, 'TURN_RIGHT'], [B1, 'TURN_LEFT']]) {
+      const response = await control('trial/start', page, bStartHeaders(type, action));
+      assert.equal(response.status, 200);
+      const active = (await response.json()).workbench.activeTrial;
+      assert.equal(active.testType, type);
+      assert.equal(active.resultScope, B_SCOPES[type]);
+      const id = active.trialId;
+      if (type === B2) {
+        assert.equal((await submit(page, id, action, { testType: B2, frameCount: 6 })).status, 400);
+        assert.equal((await submit(page, id, action, { testType: B2, summary: [] })).status, 400);
+        assert.equal((await submit(page, id, 'TURN_LEFT', { testType: B2 })).status, 400);
+        assert.equal((await submit(page, id, 'TURN_LEFT')).status, 400);
+        assert.equal((await submit(page, id, 'TURN_LEFT', { testType: B3 })).status, 400);
+        assert.equal(requests.length, 0);
+      } else {
+        assert.equal((await submit(page, id, action, { testType: type, frameCount: 3 })).status, 400);
+        const opposite = action === 'TURN_LEFT' ? 'TURN_RIGHT' : 'TURN_LEFT';
+        const wrongAction = await submit(page, id, opposite, { testType: type });
+        assert.equal(wrongAction.status, 409);
+        assert.equal((await wrongAction.json()).publicErrorCode, 'D4_WRONG_ACTION');
+      }
+      const result = await submit(page, id, action, { testType: type });
+      assert.equal(result.status, 200);
+      const trial = (await result.json()).workbenchTrial;
+      assert.equal(trial.overallResult, 'PASS');
+      assert.equal(trial.fullLivenessChainCompleted, type === B1);
+      assert.equal(trial.failureCategory, 'NONE');
+      assert.equal(trial.comparison.faceCount.match, type === B2 ? 3 : 6);
+      if (type === B2) {
+        assert.equal(trial.physicalAction, 'NONE');
+        assert.deepEqual(trial.comparison.directionSign, { match: 0, mismatch: 0, notCompared: 3 });
+        assert.deepEqual(trial.comparison.stageClass, { match: 0, mismatch: 0, notCompared: 3 });
+        assert.deepEqual(trial.passivePadDetail, {
+          fusionStatus: 'PASS', v1seStatus: 'PASS', v2Status: 'NOT_OBSERVABLE',
+          v1sePassedCount: 3, v2PassedCount: null, evaluatedCount: 3,
+        });
+      }
+      if (type === B3) assert.equal(trial.passivePadDetail.fusionStatus, 'NOT_RUN');
+    }
+    const { workbench } = await config();
+    assert.equal(workbench.stats.totalTrials, 3);
+    assert.equal(workbench.stats.decidedPassRate, null);
+    assert.equal(workbench.stats.bySampleCategory.SYNTHETIC_FIXTURE.overallSuccessRatio, null);
+    assert.equal(workbench.stats.byTestType[B2].decidedPassRate, 1);
+    assert.equal(requests.length, 3);
+
+    const exportedJson = await (await fetch(`${bridge.origin}/bridge/workbench/export?format=json`)).text();
+    const exportedCsv = await (await fetch(`${bridge.origin}/bridge/workbench/export?format=csv`)).text();
+    const { raw } = await readLedger();
+    assert.equal(JSON.parse(exportedJson).trials[0].resultScope, 'PAD_ONLY_DIAGNOSTIC');
+    assert.match(exportedCsv, /B2_PASSIVE_PAD_ONLY,SYNTHETIC_FIXTURE,PAD_ONLY_DIAGNOSTIC,false,NONE,PASS,PASS,NOT_OBSERVABLE,3,,3/u);
+    for (const body of [raw, exportedJson, exportedCsv]) assert.doesNotMatch(body, /extraObservation|clientSummary|frame-000\.jpg/u);
+  });
+});
+
+test('Module B scoped outcomes reject missing applicable gates or mismatched frames and distinguish malformed scope from biometric failure', () => {
+  const summarize = (type, receipt, httpStatus = 200, sampleCategory = 'SYNTHETIC_FIXTURE') => summarizeExploratoryTrial({
+    trialId: randomUUID(), number: 1, module: 'B_LIVENESS', testType: type, sampleCategory,
+    action: type === B2 ? 'NONE' : 'TURN_LEFT', httpStatus, receipt,
+  });
+  const disagrees = makeBReceipt(B1, { directionMatch: false });
+  const failedCompare = summarize(B1, disagrees);
+  assert.equal(failedCompare.kind, 'TRIAL');
+  assert.equal(failedCompare.outcome, 'SAME_FRAME_DISAGREEMENT');
+  assert.equal(failedCompare.fullLivenessChainCompleted, false);
+  const repeatedFrame = makeBReceipt(B2);
+  repeatedFrame.sameFrameComparison.frames[2].frameIndex = 1;
+  assert.equal(summarize(B2, repeatedFrame).outcome, 'SAME_FRAME_DISAGREEMENT');
+  const missingScopeGate = makeBReceipt(B3);
+  delete missingScopeGate.gates.passivePad.notApplicable;
+  assert.equal(summarize(B3, missingScopeGate).outcome, 'GATE_FAILED');
+
+  const rejected = summarize(B3, makeBReceipt(B3, { pass: false }), 422);
+  assert.equal(rejected.kind, 'TRIAL');
+  assert.equal(rejected.overallResult, 'REJECT');
+  assert.equal(rejected.failureCategory, 'ACTION_NOT_COMPLETED');
+  const wrongVersion = makeBReceipt(B2);
+  wrongVersion.versions = { ...wrongVersion.versions, extra: 'unexpected' };
+  const fabricatedChain = makeBReceipt(B1);
+  fabricatedChain.gates.continuity = { status: 'FAIL' };
+  for (const row of [summarize(B2, wrongVersion), summarize(B1, fabricatedChain),
+    summarize(B2, { ...makeBReceipt(B2), fullLivenessChainCompleted: true }),
+    summarize(B2, makeBReceipt(B2), 200, 'LIVE_HUMAN')]) {
+    assert.equal(row.kind, 'TRIAL_INTERRUPTED');
+    assert.equal(row.outcome, 'PROTOCOL_ERROR');
+    assert.equal(row.fullLivenessChainCompleted, false);
+  }
+  const legitimateNonLive = makeBReceipt(B2);
+  legitimateNonLive.sampleMode = 'ISOLATED_MODELS';
+  assert.equal(summarize(B2, legitimateNonLive, 200, 'APPROVED_NON_LIVE_SAMPLE').outcome, 'PASS');
+});
+
+test('Module B buckets keep sample counts and only compute rates for one type and one sample category', () => {
+  const sample = (sampleCategory, testType, overallResult) => ({
+    sampleCategory, testType, overallResult, submitted: true, physicalAction: 'TURN_LEFT',
+  });
+  const stats = computeWorkbenchStats([
+    sample('SYNTHETIC_FIXTURE', B1, 'PASS'), sample('LIVE_HUMAN', B1, 'REJECT'),
+    sample('LIVE_HUMAN', B3, 'PASS'), sample('APPROVED_NON_LIVE_SAMPLE', B2, 'PASS'),
+  ]);
+  assert.equal(stats.mixedTestTypes, true);
+  assert.equal(stats.mixedSampleCategories, true);
+  assert.equal(stats.decidedPassRate, null);
+  assert.equal(stats.byAction.TURN_LEFT.overallSuccessRatio, null);
+  assert.equal(stats.byAction.NONE.overallSuccessRatio, 1);
+  assert.equal(stats.bySampleCategory.LIVE_HUMAN.decidedPassRate, null);
+  assert.equal(stats.byTestType[B1].overallSuccessRatio, null);
+  assert.equal(stats.byTestType[B1].bySampleCategory.SYNTHETIC_FIXTURE.overallSuccessRatio, 1);
+  assert.equal(stats.byTestType[B1].bySampleCategory.LIVE_HUMAN.decidedPassRate, 0);
+  assert.equal(stats.bySampleCategory.APPROVED_NON_LIVE_SAMPLE.decidedPassRate, 1);
+});
+
+test('Module B is excluded from strict v3; B2 bystander hits are recorded without forwarding', async () => {
+  await withExploratoryBridge({ options: { mode: 'preregistered' } }, async ({ bridge, control, requests }) => {
+    const page = randomUUID();
+    assert.equal((await control('trial/start', page, bStartHeaders(B2, 'NONE'))).status, 404);
+    const rejected = await fetch(`${bridge.origin}/bridge/diag/liveness/analyze`, {
+      method: 'POST', headers: { Origin: bridge.origin, 'X-D4-Page': page, 'X-D4-Trial-Id': randomUUID() },
+    });
+    assert.equal(rejected.status, 404);
+    assert.equal(requests.length, 0);
+  });
+  await withExploratoryBridge({}, async ({ control, submit, config, requests, readLedger }) => {
+    const page = randomUUID();
+    await control('page', page);
+    const response = await control('trial/start', page, bStartHeaders(B2, 'NONE'));
+    const active = (await response.json()).workbench.activeTrial;
+    const result = await submit(page, active.trialId, 'NONE', { testType: B2, summary: [
+      { frameIndex: 0, faceCount: 1 }, { frameIndex: 1, faceCount: 2 }, { frameIndex: 2, faceCount: 1 },
+    ] });
+    assert.equal(result.status, 409);
+    assert.equal((await result.json()).publicErrorCode, 'BYSTANDER_OR_UNAUTHORIZED_SUBJECT');
+    assert.equal((await config()).workbench.status, 'LOCKED');
+    const { rows } = await readLedger();
+    const aborted = rows.find((row) => row.kind === 'TRIAL_ABORTED');
+    assert.equal(aborted.testType, B2);
+    assert.equal(aborted.failureCategory, 'MULTI_FACE');
+    assert.equal(aborted.comparison.faceCount.notCompared, 3);
+    assert.equal(requests.length, 0);
+  });
+});
+
+test('Module B R02 shares upstream occupancy and recovery with A after a B2 submission is interrupted', async () => {
+  let entered;
+  let release;
+  const reachedUpstream = new Promise((resolve) => { entered = resolve; });
+  const waitForRelease = new Promise((resolve) => { release = resolve; });
+  await withExploratoryBridge({
+    responder: async (req, res) => {
+      if (req.url === '/diag/v1/liveness/analyze') {
+        entered();
+        await waitForRelease;
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(makeBReceipt(B2)));
+      } else {
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(makeReceipt()));
+      }
+    },
+  }, async ({ bridge, config, control, submit, requests, readLedger }) => {
+    const first = randomUUID();
+    const next = randomUUID();
+    await control('page', first);
+    const pad = await (await control('trial/start', first, bStartHeaders(B2, 'NONE'))).json();
+    const inFlight = submit(first, pad.workbench.activeTrial.trialId, 'NONE', { testType: B2 });
+    await reachedUpstream;
+    const startA = () => control('trial/start', next, { 'X-D4-Action': 'TURN_RIGHT' });
+    try {
+      const afterReload = await (await control('page', next)).json();
+      assert.equal(afterReload.workbench.activeTrial, null);
+      assert.equal(afterReload.upstreamGate.busy, true);
+      const blocked = await startA();
+      assert.equal(blocked.status, 409);
+      assert.equal((await blocked.json()).publicErrorCode, 'D4_UPSTREAM_BUSY');
+    } finally { release(); }
+    const lateResponse = await (await inFlight).json();
+    assert.equal(lateResponse.workbenchTrial, undefined);
+    assert.equal((await config()).upstreamGate.recoveryRequired, true);
+    const stillBlocked = await startA();
+    assert.equal(stillBlocked.status, 409);
+    assert.equal((await stillBlocked.json()).publicErrorCode, 'D4_UPSTREAM_RECOVERY_REQUIRED');
+    const health = await (await fetch(`${bridge.origin}/bridge/diag/health`)).json();
+    assert.equal(health.recoveryRequired, false);
+    const a = await (await startA()).json();
+    assert.equal((await submit(next, a.workbench.activeTrial.trialId, 'TURN_RIGHT')).status, 200);
+    const { rows } = await readLedger();
+    assert.deepEqual(rows.filter((row) => row.kind === 'TRIAL_INTERRUPTED' || row.kind === 'TRIAL')
+      .map(({ kind, testType, overallResult }) => [kind, testType, overallResult]), [
+      ['TRIAL_INTERRUPTED', B2, 'UNKNOWN_RESULT'], ['TRIAL', 'A_POSE_CAPTURE', 'PASS'],
+    ]);
+    assert.deepEqual(requests.map((r) => r.url), ['/diag/v1/liveness/analyze', '/diag/v1/health', '/diag/v1/analyze']);
+  });
+});
+
+test('Module B rejects continuous scores and vectors at the browser boundary and records a protocol interruption', async () => {
+  let taintedKey;
+  await withExploratoryBridge({
+    responder: async (_req, res) => {
+      const receipt = makeBReceipt(B2);
+      receipt.gates.passivePad.minifasnetV1se[taintedKey] = [0.1, 0.9];
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(receipt));
+    },
+  }, async ({ bridge, config, control, submit, readLedger }) => {
+    const page = randomUUID();
+    await control('page', page);
+    for (const key of ['scores', 'probabilities', 'rawLogits', 'featureVector']) {
+      taintedKey = key;
+      const start = await (await control('trial/start', page, bStartHeaders(B2, 'NONE'))).json();
+      const result = await submit(page, start.workbench.activeTrial.trialId, 'NONE', { testType: B2 });
+      assert.equal(result.status, 502);
+      assert.deepEqual(await result.json(), { overallStatus: 'REJECT', publicErrorCode: 'UPSTREAM_PROTOCOL_ERROR' });
+      assert.equal((await config()).upstreamGate.recoveryRequired, true);
+      await fetch(`${bridge.origin}/bridge/diag/health`);
+    }
+    const { rows, raw } = await readLedger();
+    const interrupted = rows.filter((row) => row.kind === 'TRIAL_INTERRUPTED');
+    assert.equal(interrupted.length, 4);
+    assert(interrupted.every((row) => row.testType === B2 && row.failureCategory === 'INTERNAL_ERROR'
+      && row.outcome === 'PROTOCOL_ERROR' && row.overallResult === 'UNKNOWN_RESULT'));
+    assert.doesNotMatch(raw, /scores|probabilities|rawLogits|featureVector/u);
+  });
 });
 
 test('R01: Bridge defense-in-depth refuses upload and security-locks session when reviewed clientSummary has >1 face', async () => {

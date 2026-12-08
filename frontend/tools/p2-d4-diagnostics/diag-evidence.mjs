@@ -7,10 +7,16 @@ import {
   ACTIONS,
   ALLOWED_ERROR_CODES,
   CONSOLE_MODULES,
+  FAILURE_CATEGORIES,
   GATE_KEYS,
+  RESULT_SCOPE_BY_TEST_TYPE,
   RUN_MODES,
+  SAMPLE_CATEGORIES,
+  TEST_TYPES,
   computeWorkbenchStats,
+  expectedFramesForTestType,
   formatSanitizedExport,
+  projectPassivePadDetail,
   projectSanitizedTrial,
 } from './diag-stats.mjs';
 
@@ -80,11 +86,11 @@ function emptyGates() {
   return Object.fromEntries(GATE_KEYS.map((k) => [k, 'NOT_RUN']));
 }
 
-function emptyComparison() {
+function emptyComparison(expectedFrames = 6) {
   return {
-    faceCount: { match: 0, mismatch: 0, notCompared: 6 },
-    stageClass: { match: 0, mismatch: 0, notCompared: 6 },
-    directionSign: { match: 0, mismatch: 0, notCompared: 6 },
+    faceCount: { match: 0, mismatch: 0, notCompared: expectedFrames },
+    stageClass: { match: 0, mismatch: 0, notCompared: expectedFrames },
+    directionSign: { match: 0, mismatch: 0, notCompared: expectedFrames },
   };
 }
 
@@ -143,10 +149,66 @@ const PROTOCOL_ERROR_CODES = new Set([
   'VERSION_MISMATCH',
 ]);
 
+function legacyFailureCategory(receipt, publicCode) {
+  if (['MULTI_FACE', 'NO_FACE', 'LOW_QUALITY', 'INTERNAL_ERROR'].includes(publicCode)) return publicCode;
+  const gates = receipt?.gates;
+  if (gates?.directionAndAction?.status === 'FAIL') {
+    return gates.directionAndAction.reverseTurnDetected === true ? 'REVERSE_TURN' : 'ACTION_NOT_COMPLETED';
+  }
+  if (gates?.continuity?.status === 'FAIL') {
+    if (gates.continuity.geometryContinuityPassed === false) return 'GEOMETRY_CONTINUITY_FAILED';
+    if (gates.continuity.embeddingContinuityPassed === false) return 'IDENTITY_CONTINUITY_FAILED';
+  }
+  if (gates?.passivePad?.status === 'FAIL') return 'PASSIVE_PAD_FAILED';
+  if (gates?.alignmentAndEmbedding?.status === 'FAIL') return 'EMBEDDING_INVALID';
+  return 'NONE';
+}
+
+function livenessGatesPass(receipt, testType, httpStatus) {
+  const inapplicable = testType === 'B2_PASSIVE_PAD_ONLY' ? ['directionAndAction', 'continuity', 'alignmentAndEmbedding']
+    : testType === 'B3_ACTIVE_CONTINUITY' ? ['passivePad', 'alignmentAndEmbedding'] : [];
+  return httpStatus === 200 && receipt?.overallStatus === 'PASS' && receipt.failureCategory === 'NONE'
+    && GATE_KEYS.every((key) => inapplicable.includes(key)
+      ? receipt.gates?.[key]?.status === 'NOT_RUN' && receipt.gates[key].notApplicable === true
+      : receipt.gates?.[key]?.status === 'PASS' && receipt.gates[key].notApplicable !== true);
+}
+
+function validLivenessVersions(versions) {
+  return versions && typeof versions === 'object' && Object.keys(versions).length === 3
+    && ['modelBundleVersion', 'policyVersion', 'preprocessVersion'].every((key) => (
+      typeof versions[key] === 'string' && /^[a-z0-9._-]{1,64}$/iu.test(versions[key])
+    ));
+}
+
+function summarizeLivenessGates(base, testType, httpStatus, receipt) {
+  const padOnly = testType === 'B2_PASSIVE_PAD_ONLY';
+  const expectedFrames = expectedFramesForTestType(testType);
+  const gatePass = livenessGatesPass(receipt, testType, httpStatus);
+  let comparison = base.comparison;
+  if (padOnly) {
+    comparison = emptyComparison(expectedFrames);
+    const rows = receipt?.sameFrameComparison?.frames;
+    if (Array.isArray(rows) && rows.length === expectedFrames && rows.every((row, index) => row?.frameIndex === index)) {
+      for (const row of rows) {
+        if (row.faceCountMatches === true) { comparison.faceCount.match++; comparison.faceCount.notCompared--; }
+        if (row.faceCountMatches === false) { comparison.faceCount.mismatch++; comparison.faceCount.notCompared--; }
+      }
+    }
+  }
+  return {
+    ...base,
+    comparison,
+    outcome: !gatePass ? 'GATE_FAILED' : (
+      base.frameCount !== expectedFrames || (padOnly ? [comparison.faceCount] : Object.values(comparison))
+        .some((axis) => axis.match !== expectedFrames) ? 'SAME_FRAME_DISAGREEMENT' : 'PASS'
+    ),
+  };
+}
+
 /**
  * Project a completed exploratory trial response onto the strict allowlist.
  * Strictly distinguishes:
- * - PASS (200, all 5 gates PASS, 6/6 same-frame match)
+ * - PASS (200, applicable gates PASS and same-frame comparisons match for the selected scope)
  * - REJECT / GATE_FAILED (real model/gate rejection, e.g. 422 NO_FACE/LOW_QUALITY/LIVENESS_FAILED)
  * - REJECT / SAME_FRAME_DISAGREEMENT (200 all 5 gates PASS, but same-frame comparison disagrees)
  * - UNKNOWN_RESULT / UPSTREAM_UNAVAILABLE (500/502/503 or SERVICE_NOT_READY/INTERNAL_ERROR/network loss)
@@ -154,8 +216,10 @@ const PROTOCOL_ERROR_CODES = new Set([
  */
 export function summarizeExploratoryTrial({
   trialId, number, module = CONSOLE_MODULES.POSE_CAPTURE, action, httpStatus, receipt,
+  testType = 'A_POSE_CAPTURE', sampleCategory = 'SYNTHETIC_FIXTURE',
   captureDurationMs = null, reviewDurationMs = null, transportDurationMs = null, protocolError = false,
 }) {
+  const isModuleB = testType !== 'A_POSE_CAPTURE';
   const hasStructuredReceipt = !!receipt && ['PASS', 'REJECT'].includes(receipt.overallStatus)
     && !!receipt.gates && typeof receipt.gates === 'object';
   const publicCode = ALLOWED_ERROR_CODES.has(receipt?.publicErrorCode) ? receipt.publicErrorCode : null;
@@ -163,19 +227,40 @@ export function summarizeExploratoryTrial({
     httpStatus === null || httpStatus === undefined || httpStatus === 0 || httpStatus >= 500
     || UPSTREAM_FAULT_ERROR_CODES.has(publicCode)
   );
+  const hasValidScope = !isModuleB || (receipt?.testType === testType
+    && receipt.resultScope === RESULT_SCOPE_BY_TEST_TYPE[testType]
+    && receipt.fullAuthEligible === false && receipt.notProductionAuth === true
+    && typeof receipt.fullLivenessChainCompleted === 'boolean'
+    && receipt.fullLivenessChainCompleted === (testType === 'B1_FULL_LIVENESS' && livenessGatesPass(receipt, testType, httpStatus))
+    && receipt.sampleMode === (sampleCategory === 'SYNTHETIC_FIXTURE' ? 'SYNTHETIC_FIXTURE' : 'ISOLATED_MODELS')
+    && validLivenessVersions(receipt.versions)
+    && FAILURE_CATEGORIES.includes(receipt.failureCategory));
   const isProtocolError = protocolError || !hasStructuredReceipt || (
     !isUpstreamUnavailable && (
       [400, 401, 403, 413, 429].includes(httpStatus)
       || PROTOCOL_ERROR_CODES.has(publicCode)
+      || !hasValidScope
     )
   );
-  const base = summarizeCalibrationTrial(
+  const observation = hasStructuredReceipt && !isUpstreamUnavailable && !isProtocolError ? receipt : null;
+  let base = summarizeCalibrationTrial(
     action,
     number,
     httpStatus,
-    hasStructuredReceipt && !isUpstreamUnavailable && !isProtocolError ? receipt : null,
+    observation,
     transportDurationMs,
   );
+  if (isModuleB) base = summarizeLivenessGates(base, testType, httpStatus, observation);
+  const pad = observation?.gates?.passivePad;
+  const modelStatus = (submodel) => submodel?.status ?? (pad?.status && pad.status !== 'NOT_RUN' ? 'NOT_OBSERVABLE' : 'NOT_RUN');
+  const passivePadDetail = projectPassivePadDetail({
+    fusionStatus: pad?.fusion?.status ?? pad?.status,
+    v1seStatus: modelStatus(pad?.minifasnetV1se),
+    v2Status: modelStatus(pad?.minifasnetV2),
+    v1sePassedCount: pad?.minifasnetV1se?.passedCount,
+    v2PassedCount: pad?.minifasnetV2?.passedCount,
+    evaluatedCount: pad?.fusion?.evaluatedCount ?? pad?.evaluatedCount,
+  }, expectedFramesForTestType(testType));
   let overallResult;
   let outcome;
   let stopReason;
@@ -214,6 +299,14 @@ export function summarizeExploratoryTrial({
     spec: EXPLORATORY_SPEC,
     trialId,
     module,
+    testType,
+    sampleCategory,
+    resultScope: RESULT_SCOPE_BY_TEST_TYPE[testType],
+    fullLivenessChainCompleted: (testType === 'A_POSE_CAPTURE' || testType === 'B1_FULL_LIVENESS') && overallResult === 'PASS',
+    failureCategory: isModuleB
+      ? observation?.failureCategory ?? (isProtocolError || isUpstreamUnavailable ? 'INTERNAL_ERROR' : 'NONE')
+      : legacyFailureCategory(observation, publicCode),
+    passivePadDetail,
     publicErrorCode: publicCode,
     submitted: true,
     overallResult,
@@ -331,6 +424,7 @@ export function createExploratoryRun(append, {
   sessionTtlMs = 4 * 60 * 60 * 1000,
   maxTrials = 200,
   nowMs = () => Date.now(),
+  allowCamera = false,
   sessionMeta = {},
 } = {}) {
   const openedAtUtc = new Date(openedAtMs).toISOString();
@@ -358,8 +452,12 @@ export function createExploratoryRun(append, {
   let sessionClosedLogged = false;
   let expiryClosePromise = null;
   let nextTrialNumber = 0;
-  let activeTrial = null; // { trialId, number, action, module, stage: 'STARTING'|'CAPTURING'|'SUBMITTING', submitted: boolean, finalized: boolean, owner }
+  let activeTrial = null;
   const trials = [];
+
+  const trialScope = ({ testType, sampleCategory }) => ({
+    testType, sampleCategory, resultScope: RESULT_SCOPE_BY_TEST_TYPE[testType],
+  });
 
   function checkExpiry() {
     if (sessionStatus === 'ACTIVE' && nowMs() >= expiresAtMs) {
@@ -426,6 +524,8 @@ export function createExploratoryRun(append, {
         number: activeTrial.number,
         action: activeTrial.action,
         module: activeTrial.module,
+        ...trialScope(activeTrial),
+        expectedFrames: expectedFramesForTestType(activeTrial.testType),
         stage: activeTrial.stage,
       } : null,
       stats: computeWorkbenchStats(trials),
@@ -455,6 +555,7 @@ export function createExploratoryRun(append, {
   async function finalizeNonDecision(trial, {
     kind, overallResult, outcome = overallResult, reason, phase,
     captureDurationMs = null, reviewDurationMs = null, transportDurationMs = null, publicErrorCode = null,
+    failureCategory = 'NONE',
   }) {
     if (!trial || trial.finalized) return null;
     const source = STOP_SOURCES.get(reason);
@@ -469,6 +570,9 @@ export function createExploratoryRun(append, {
       trialId: trial.trialId,
       number: trial.number,
       module: trial.module,
+      ...trialScope(trial),
+      fullLivenessChainCompleted: false,
+      failureCategory,
       physicalAction: trial.action,
       submitted: trial.submitted,
       overallResult,
@@ -488,8 +592,9 @@ export function createExploratoryRun(append, {
       featureContinuityPassed: null,
       passiveEvaluatedCount: null,
       passivePassedCount: null,
+      passivePadDetail: projectPassivePadDetail(null, expectedFramesForTestType(trial.testType)),
       featureNormValidated: null,
-      comparison: emptyComparison(),
+      comparison: emptyComparison(expectedFramesForTestType(trial.testType)),
       stopReason: reason,
       stopSource: source,
       stopPhase: phase,
@@ -526,12 +631,16 @@ export function createExploratoryRun(append, {
       if (sessionStatus === 'ACTIVE') owner = page;
       return view();
     },
-    async startTrial(page, action, module = CONSOLE_MODULES.POSE_CAPTURE) {
+    async startTrial(page, action, module = CONSOLE_MODULES.POSE_CAPTURE, testType = 'A_POSE_CAPTURE',
+      sampleCategory = allowCamera ? 'LIVE_HUMAN' : 'SYNTHETIC_FIXTURE') {
       await ensureExpiryRecorded();
       requireActiveSession();
       if (owner === null) owner = page;
       requireOwner(page);
-      if (!ACTIONS.includes(action) || module !== CONSOLE_MODULES.POSE_CAPTURE) {
+      if (!TEST_TYPES.includes(testType)
+        || module !== (testType === 'A_POSE_CAPTURE' ? CONSOLE_MODULES.POSE_CAPTURE : CONSOLE_MODULES.LIVENESS)
+        || !(testType === 'B2_PASSIVE_PAD_ONLY' ? action === 'NONE' : ACTIONS.includes(action))
+        || !SAMPLE_CATEGORIES.includes(sampleCategory) || (!allowCamera && sampleCategory !== 'SYNTHETIC_FIXTURE')) {
         throw sessionError('INVALID_REQUEST');
       }
       if (activeTrial) throw sessionError('D4_TRIAL_IN_PROGRESS');
@@ -561,6 +670,8 @@ export function createExploratoryRun(append, {
         number: ++nextTrialNumber,
         action,
         module,
+        testType,
+        sampleCategory,
         stage: 'STARTING',
         submitted: false,
         finalized: false,
@@ -577,6 +688,7 @@ export function createExploratoryRun(append, {
           trialId: trial.trialId,
           number: trial.number,
           module: trial.module,
+          ...trialScope(trial),
           physicalAction: action,
         });
       } catch (error) {
@@ -599,12 +711,13 @@ export function createExploratoryRun(append, {
       }
       return activeTrial;
     },
-    async beginSubmit(page, reservation, action) {
+    async beginSubmit(page, reservation, action, testType = 'A_POSE_CAPTURE') {
       await ensureExpiryRecorded();
       if (this.pendingTrial(page, reservation.trialId) !== reservation) {
         throw sessionError('D4_TRIAL_NOT_READY');
       }
       if (reservation.action !== action) throw sessionError('D4_WRONG_ACTION');
+      if (reservation.testType !== testType) throw sessionError('INVALID_REQUEST');
       reservation.stage = 'SUBMITTING';
       reservation.submitted = true;
       try {
@@ -617,8 +730,9 @@ export function createExploratoryRun(append, {
           trialId: reservation.trialId,
           number: reservation.number,
           module: reservation.module,
+          ...trialScope(reservation),
           physicalAction: action,
-          expectedFrames: 6,
+          expectedFrames: expectedFramesForTestType(reservation.testType),
         });
       } catch (error) {
         reservation.finalized = true;
@@ -640,6 +754,8 @@ export function createExploratoryRun(append, {
         trialId: reservation.trialId,
         number: reservation.number,
         module: reservation.module,
+        testType: reservation.testType,
+        sampleCategory: reservation.sampleCategory,
         action: reservation.action,
         httpStatus,
         receipt,
@@ -676,11 +792,14 @@ export function createExploratoryRun(append, {
         phase: phase ?? (wasSubmitting ? 'SUBMIT' : 'CAPTURE'),
         transportDurationMs,
         publicErrorCode,
+        failureCategory: reason === 'UPSTREAM_PROTOCOL_ERROR' || reason === 'UPSTREAM_UNREACHABLE' ? 'INTERNAL_ERROR' : 'NONE',
       });
     },
-    async securityLock(reason, phase, reservation = null) {
+    async securityLock(reason, phase, reservation = null, failureCategory = 'NONE') {
       await ensureExpiryRecorded();
-      if (!SECURITY_LOCK_REASONS.has(reason) || !STOP_PHASES.has(phase)) throw sessionError('INVALID_REQUEST');
+      if (!SECURITY_LOCK_REASONS.has(reason) || !STOP_PHASES.has(phase) || !FAILURE_CATEGORIES.includes(failureCategory)) {
+        throw sessionError('INVALID_REQUEST');
+      }
       const target = reservation && !reservation.finalized ? reservation : (activeTrial && !activeTrial.finalized ? activeTrial : null);
       if (target) {
         const wasSubmitting = target.stage === 'SUBMITTING' || target.submitted;
@@ -689,6 +808,7 @@ export function createExploratoryRun(append, {
           overallResult: wasSubmitting ? 'UNKNOWN_RESULT' : 'ABORTED',
           reason,
           phase,
+          failureCategory,
         });
       }
       if (sessionStatus === 'ACTIVE' && !sessionClosedLogged) {
@@ -869,7 +989,7 @@ export async function createLocalExploratoryEvidence({
       payloadMirrored: false,
       clientYawConvention: 'IMAGE_RIGHT_POSITIVE',
       upstreamRequired: allowCamera ? 'ISOLATED_MODELS' : 'SYNTHETIC_FIXTURE',
-      framesPerSubmission: 6,
+      framesPerTestType: Object.fromEntries(TEST_TYPES.map((type) => [type, expectedFramesForTestType(type)])),
       sessionTtlMs,
       maxTrials,
       countsTowardFormalCp: false,
@@ -877,7 +997,7 @@ export async function createLocalExploratoryEvidence({
   } catch (error) { await close(); throw error; }
   return {
     evidenceId,
-    run: createExploratoryRun(append, { sessionId, openedAtMs, sessionTtlMs, maxTrials, sessionMeta }),
+    run: createExploratoryRun(append, { sessionId, openedAtMs, sessionTtlMs, maxTrials, allowCamera, sessionMeta }),
     close,
   };
 }

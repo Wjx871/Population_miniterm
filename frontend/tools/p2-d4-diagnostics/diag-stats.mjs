@@ -21,6 +21,21 @@ export const OVERALL_RESULTS = Object.freeze([
 
 export const ACTIONS = Object.freeze(['TURN_LEFT', 'TURN_RIGHT']);
 
+export const TEST_TYPES = Object.freeze(['A_POSE_CAPTURE', 'B1_FULL_LIVENESS', 'B2_PASSIVE_PAD_ONLY', 'B3_ACTIVE_CONTINUITY']);
+export const SAMPLE_CATEGORIES = Object.freeze(['SYNTHETIC_FIXTURE', 'LIVE_HUMAN', 'APPROVED_NON_LIVE_SAMPLE']);
+export const RESULT_SCOPE_BY_TEST_TYPE = Object.freeze({
+  A_POSE_CAPTURE: 'POSE_CAPTURE_DIAGNOSTIC',
+  B1_FULL_LIVENESS: 'FULL_LIVENESS_DIAGNOSTIC',
+  B2_PASSIVE_PAD_ONLY: 'PAD_ONLY_DIAGNOSTIC',
+  B3_ACTIVE_CONTINUITY: 'ACTIVE_CONTINUITY_ONLY_DIAGNOSTIC',
+});
+export const FAILURE_CATEGORIES = Object.freeze([
+  'NONE', 'MULTI_FACE', 'NO_FACE', 'LOW_QUALITY', 'REVERSE_TURN', 'ACTION_NOT_COMPLETED',
+  'IDENTITY_CONTINUITY_FAILED', 'GEOMETRY_CONTINUITY_FAILED', 'PASSIVE_PAD_FAILED', 'EMBEDDING_INVALID', 'INTERNAL_ERROR',
+]);
+export const PAD_MODEL_STATUSES = Object.freeze(['PASS', 'FAIL', 'NOT_RUN', 'NOT_OBSERVABLE']);
+export const expectedFramesForTestType = (type) => type === 'B2_PASSIVE_PAD_ONLY' ? 3 : 6;
+
 export const CONSOLE_MODULES = Object.freeze({
   POSE_CAPTURE: 'A_POSE_CAPTURE',
   LIVENESS: 'B_LIVENESS',
@@ -92,11 +107,25 @@ const safeIso = (v) => (
   typeof v === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/u.test(v) ? v : null
 );
 
-function projectComparisonAxis(axis) {
-  const match = safeCount(axis?.match) ?? 0;
-  const mismatch = safeCount(axis?.mismatch) ?? 0;
-  const notCompared = safeCount(axis?.notCompared) ?? Math.max(0, 6 - match - mismatch);
+function projectComparisonAxis(axis, expectedFrames) {
+  const match = Math.min(safeCount(axis?.match) ?? 0, expectedFrames);
+  const mismatch = Math.min(safeCount(axis?.mismatch) ?? 0, expectedFrames - match);
+  const notCompared = expectedFrames - match - mismatch;
   return { match, mismatch, notCompared };
+}
+
+export function projectPassivePadDetail(detail, expectedFrames = 6) {
+  const padStatus = (value) => PAD_MODEL_STATUSES.includes(value) ? value : 'NOT_RUN';
+  const padCount = (value, max) => Number.isInteger(value) && value >= 0 && value <= max ? value : null;
+  const evaluatedCount = padCount(detail?.evaluatedCount, expectedFrames);
+  return {
+    fusionStatus: padStatus(detail?.fusionStatus),
+    v1seStatus: padStatus(detail?.v1seStatus),
+    v2Status: padStatus(detail?.v2Status),
+    v1sePassedCount: padCount(detail?.v1sePassedCount, evaluatedCount ?? expectedFrames),
+    v2PassedCount: padCount(detail?.v2PassedCount, evaluatedCount ?? expectedFrames),
+    evaluatedCount,
+  };
 }
 
 /**
@@ -110,12 +139,22 @@ export function projectSanitizedTrial(item) {
     return [key, GATE_STATUSES.has(status) ? status : 'NOT_RUN'];
   }));
   const overallResult = OVERALL_RESULTS.includes(item?.overallResult) ? item.overallResult : 'UNKNOWN_RESULT';
+  const testType = TEST_TYPES.includes(item?.testType) ? item.testType : 'A_POSE_CAPTURE';
+  const sampleCategory = SAMPLE_CATEGORIES.includes(item?.sampleCategory) ? item.sampleCategory : 'SYNTHETIC_FIXTURE';
+  const expectedFrames = expectedFramesForTestType(testType);
+  const padOnly = testType === 'B2_PASSIVE_PAD_ONLY';
   return {
     trialId: safeUuid(item?.trialId),
     number: Number.isInteger(item?.number) && item.number >= 1 ? item.number : null,
     timeUtc: safeIso(item?.timeUtc),
     module: MODULE_ALLOWLIST.has(item?.module) ? item.module : CONSOLE_MODULES.POSE_CAPTURE,
-    physicalAction: ACTIONS.includes(item?.physicalAction) ? item.physicalAction : null,
+    testType,
+    sampleCategory,
+    resultScope: RESULT_SCOPE_BY_TEST_TYPE[testType],
+    fullLivenessChainCompleted: (testType === 'A_POSE_CAPTURE' || testType === 'B1_FULL_LIVENESS')
+      && overallResult === 'PASS' && item?.fullLivenessChainCompleted === true,
+    failureCategory: FAILURE_CATEGORIES.includes(item?.failureCategory) ? item.failureCategory : 'NONE',
+    physicalAction: padOnly ? 'NONE' : ACTIONS.includes(item?.physicalAction) ? item.physicalAction : null,
     submitted: item?.submitted === true,
     overallResult,
     outcome: OUTCOME_ALLOWLIST.has(item?.outcome) ? item.outcome : overallResult,
@@ -135,11 +174,12 @@ export function projectSanitizedTrial(item) {
     featureContinuityPassed: safeBool(item?.featureContinuityPassed),
     passiveEvaluatedCount: safeCount(item?.passiveEvaluatedCount),
     passivePassedCount: safeCount(item?.passivePassedCount),
+    passivePadDetail: projectPassivePadDetail(item?.passivePadDetail, expectedFrames),
     featureNormValidated: safeBool(item?.featureNormValidated),
     comparison: {
-      faceCount: projectComparisonAxis(item?.comparison?.faceCount),
-      stageClass: projectComparisonAxis(item?.comparison?.stageClass),
-      directionSign: projectComparisonAxis(item?.comparison?.directionSign),
+      faceCount: projectComparisonAxis(item?.comparison?.faceCount, expectedFrames),
+      stageClass: projectComparisonAxis(padOnly ? null : item?.comparison?.stageClass, expectedFrames),
+      directionSign: projectComparisonAxis(padOnly ? null : item?.comparison?.directionSign, expectedFrames),
     },
     stopReason: STOP_REASON_ALLOWLIST.has(item?.stopReason) ? item.stopReason : null,
     stopSource: STOP_SOURCE_ALLOWLIST.has(item?.stopSource) ? item.stopSource : null,
@@ -148,6 +188,9 @@ export function projectSanitizedTrial(item) {
 }
 
 function summarizeBucket(rows) {
+  const mixedTestTypes = new Set(rows.map((row) => row.testType)).size > 1;
+  const mixedSampleCategories = new Set(rows.map((row) => row.sampleCategory)).size > 1;
+  const ratesComparable = !mixedTestTypes && !mixedSampleCategories;
   let submitted = 0;
   let pass = 0;
   let reject = 0;
@@ -203,10 +246,12 @@ function summarizeBucket(rows) {
     upstreamUnavailableCount: upstreamUnavailable,
     protocolErrorCount: protocolError,
     unconfirmedCount: unconfirmed,
-    decidedPassRate: decided > 0 ? Number((pass / decided).toFixed(4)) : null,
-    decidedPassDenominator: decided,
-    overallSuccessRatio: total > 0 ? Number((pass / total).toFixed(4)) : null,
-    overallSuccessDenominator: total,
+    mixedTestTypes,
+    mixedSampleCategories,
+    decidedPassRate: ratesComparable && decided > 0 ? Number((pass / decided).toFixed(4)) : null,
+    decidedPassDenominator: ratesComparable ? decided : null,
+    overallSuccessRatio: ratesComparable && total > 0 ? Number((pass / total).toFixed(4)) : null,
+    overallSuccessDenominator: ratesComparable ? total : null,
     avgTransportDurationMs,
     medianTransportDurationMs,
     durationSampleCount: durations.length,
@@ -221,13 +266,22 @@ function summarizeBucket(rows) {
 export function computeWorkbenchStats(trials) {
   const safeTrials = Array.isArray(trials) ? trials.map(projectSanitizedTrial) : [];
   const overall = summarizeBucket(safeTrials);
-  const byAction = Object.fromEntries(ACTIONS.map((action) => [
+  const byAction = Object.fromEntries([...ACTIONS, 'NONE'].map((action) => [
     action,
     summarizeBucket(safeTrials.filter((row) => row.physicalAction === action)),
   ]));
+  const sampleBreakdown = (rows) => Object.fromEntries(SAMPLE_CATEGORIES.map((category) => [
+    category, summarizeBucket(rows.filter((row) => row.sampleCategory === category)),
+  ]));
+  const byTestType = Object.fromEntries(TEST_TYPES.map((testType) => {
+    const rows = safeTrials.filter((row) => row.testType === testType);
+    return [testType, { ...summarizeBucket(rows), bySampleCategory: sampleBreakdown(rows) }];
+  }));
   return {
     ...overall,
     byAction,
+    byTestType,
+    bySampleCategory: sampleBreakdown(safeTrials),
     disclaimer: '开发调试统计仅供工程排障，不代表模型真实准确率、FAR、FRR 或正式独立评测指标。',
   };
 }
@@ -289,6 +343,9 @@ export function formatSanitizedExport(sessionMeta, trials, format) {
       'captureDurationMs', 'reviewDurationMs', 'transportDurationMs',
       'gate_quality', 'gate_directionAndAction', 'gate_continuity', 'gate_passivePad', 'gate_alignmentAndEmbedding',
       'sameFrame_faceCount_match', 'sameFrame_stageClass_match', 'sameFrame_directionSign_match',
+      'testType', 'sampleCategory', 'resultScope', 'fullLivenessChainCompleted', 'failureCategory',
+      'passivePadDetail_fusionStatus', 'passivePadDetail_v1seStatus', 'passivePadDetail_v2Status',
+      'passivePadDetail_v1sePassedCount', 'passivePadDetail_v2PassedCount', 'passivePadDetail_evaluatedCount',
     ];
     const lines = [header.join(',')];
     for (const row of safeTrials) {
@@ -301,6 +358,9 @@ export function formatSanitizedExport(sessionMeta, trials, format) {
         row.gates.quality, row.gates.directionAndAction, row.gates.continuity,
         row.gates.passivePad, row.gates.alignmentAndEmbedding,
         row.comparison.faceCount.match, row.comparison.stageClass.match, row.comparison.directionSign.match,
+        row.testType, row.sampleCategory, row.resultScope, row.fullLivenessChainCompleted, row.failureCategory,
+        row.passivePadDetail.fusionStatus, row.passivePadDetail.v1seStatus, row.passivePadDetail.v2Status,
+        row.passivePadDetail.v1sePassedCount, row.passivePadDetail.v2PassedCount, row.passivePadDetail.evaluatedCount,
       ].map(csvCell).join(','));
     }
     return lines.join('\r\n') + '\r\n';

@@ -273,6 +273,12 @@ async function verify() {
     assert.equal(await page.locator('#video').evaluate(e => getComputedStyle(e).transform), 'none');
     assert.match(await page.locator('#viewfinder').getAttribute('aria-label'), /^非镜像/u);
 
+    await page.locator('.nav-tab[data-module="B_LIVENESS"]').click();
+    await expect(page.locator('#module-placeholder-panel')).toBeVisible();
+    await expect(page.locator('#module-placeholder-panel')).toContainText('EXPLORATORY');
+    await expect(page.locator('#start')).toBeHidden();
+    await page.locator('.nav-tab[data-module="A_POSE_CAPTURE"]').click();
+
     const cases = [await verifySubmission(page, 'TURN_LEFT', 'PASS', requests),
       await verifySubmission(page, 'TURN_RIGHT', 'REJECT', requests)];
     await page.locator('#scenario').selectOption('track-break');

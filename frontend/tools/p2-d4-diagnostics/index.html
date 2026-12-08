@@ -29,7 +29,7 @@
           <dd id="meta-client-model">MediaPipe 0.10.35 / float16/1</dd>
         </div>
         <div>
-          <dt>服务端模型</dt>
+          <dt>服务端协议基线</dt>
           <dd id="meta-server-model">r02-bundle-v1 / r02-policy-v1</dd>
         </div>
         <div>
@@ -56,7 +56,7 @@
       <button type="button" class="nav-tab" data-module="B_LIVENESS" aria-selected="false">
         <span class="nav-key">模块 B</span>
         <span class="nav-name">活体检测</span>
-        <span class="nav-tag tag-pending">待开发</span>
+        <span id="module-b-tag" class="nav-tag tag-pending">仅自由调试</span>
       </button>
       <button type="button" class="nav-tab" data-module="C_ENROLL_VERIFY" aria-selected="false">
         <span class="nav-key">模块 C</span>
@@ -75,7 +75,7 @@
         <div class="workbench-grid">
           <section class="panel capture-panel" aria-label="实时取景与采集控制">
             <div class="panel-header">
-              <h2>模块 A：实时姿态检测与自适应采集</h2>
+              <h2 id="capture-title">模块 A：实时姿态检测与自适应采集</h2>
               <div class="status-pills">
                 <span class="pill">试次状态：<strong id="trial-state">IDLE</strong></span>
                 <span class="pill">采集 FSM：<strong id="state">IDLE</strong></span>
@@ -83,10 +83,26 @@
               </div>
             </div>
 
+            <div id="module-b-controls" class="diagnostic-options" hidden>
+              <label class="inline-select">
+                <span>专项类型</span>
+                <select id="test-type" aria-describedby="test-scope-note">
+                  <option value="B1_FULL_LIVENESS">B1 完整活体诊断</option>
+                  <option value="B2_PASSIVE_PAD_ONLY">B2 仅被动活体（PAD）</option>
+                  <option value="B3_ACTIVE_CONTINUITY">B3 仅主动动作与连续性</option>
+                </select>
+              </label>
+              <p id="test-scope-note" class="rule-note"></p>
+              <p id="b-sample-notice" class="sample-notice"></p>
+            </div>
+
             <div class="stage-stepper" id="stage-stepper" aria-label="三阶段采集进度">
               <div class="stage-step" data-step="FRONT">1. 正脸稳定</div>
               <div class="stage-step" data-step="TURN">2. 指定方向转头</div>
               <div class="stage-step" data-step="RETURN">3. 回正稳定</div>
+            </div>
+            <div class="stage-stepper" id="pad-stepper" aria-label="正脸采集进度" hidden>
+              <div class="stage-step" data-step="FRONT">保持正脸 · 采集 3 帧</div>
             </div>
 
             <div id="viewfinder" aria-label="非镜像预览与椭圆取景框">
@@ -106,7 +122,7 @@
                 <img id="preview" alt="本次正脸预览" width="200" height="150">
                 <div class="confirm-info">
                   <h3>待确认提交（仅内存暂存）</h3>
-                  <p>已释放摄像头/帧源。点击「确认提交」后会重新解码并分析每一张最终 JPEG，再将同一组 6 帧 JPEG 送往诊断服务。</p>
+                  <p id="confirmation-note">已释放摄像头/帧源。点击「确认提交」后会重新解码并分析每一张最终 JPEG，再将同一组 6 帧 JPEG 送往诊断服务。</p>
                   <div class="confirm-actions">
                     <button type="button" id="confirm" class="btn btn-primary">确认提交诊断</button>
                     <button type="button" id="recapture" class="btn btn-secondary">本地重拍</button>
@@ -116,7 +132,7 @@
             </section>
 
             <div class="controls-card">
-              <div class="direction-row">
+              <div id="direction-controls" class="direction-row">
                 <span class="field-label">目标动作（按自身肩侧，非镜像）</span>
                 <div class="segmented" role="group" aria-label="目标转头方向">
                   <button type="button" id="dir-left" class="seg-btn is-selected" data-action="TURN_LEFT">向左转头（自身左肩）</button>
@@ -129,10 +145,13 @@
                     <option value="TURN_RIGHT">向自己的右侧</option>
                   </select>
                 </label>
+              </div>
+              <div class="direction-row" id="scenario-row">
                 <label id="scenario-wrap" class="inline-select">
                   <span>合成场景</span>
                   <select id="scenario">
                     <option value="normal">正常三阶段</option>
+                    <option value="frontal-normal" hidden disabled>正常正脸</option>
                     <option value="track-break">单脸瞬移后恢复</option>
                     <option value="multi-face">多人入镜（安全锁验证）</option>
                   </select>
@@ -194,6 +213,16 @@
         <section id="history-section" class="panel history-panel" aria-label="本次会话历史记录">
           <div class="panel-header">
             <h2>试次历史记录（全量保留，含拒绝、中止与未确认）</h2>
+            <label id="history-test-filter-wrap" class="inline-select" hidden>
+              <span>专项筛选</span>
+              <select id="history-test-filter">
+                <option value="ALL">全部专项</option>
+                <option value="A_POSE_CAPTURE">A 姿态与采集</option>
+                <option value="B1_FULL_LIVENESS">B1 完整活体</option>
+                <option value="B2_PASSIVE_PAD_ONLY">B2 仅被动活体</option>
+                <option value="B3_ACTIVE_CONTINUITY">B3 主动动作与连续性</option>
+              </select>
+            </label>
             <div class="filter-bar" id="history-filters" role="group" aria-label="历史筛选">
               <button type="button" class="filter-btn is-active" data-filter="ALL">全部</button>
               <button type="button" class="filter-btn" data-filter="TURN_LEFT">左转</button>
@@ -210,6 +239,8 @@
                   <th>编号</th>
                   <th>时间 (UTC)</th>
                   <th>模块</th>
+                  <th>专项</th>
+                  <th>样本类别</th>
                   <th>方向</th>
                   <th>总体结果</th>
                   <th>失败 / 中止类别</th>
@@ -219,7 +250,7 @@
                 </tr>
               </thead>
               <tbody id="history-tbody">
-                <tr><td colspan="9" class="empty-cell">本次会话尚无试次记录。</td></tr>
+                <tr><td colspan="11" class="empty-cell">本次会话尚无试次记录。</td></tr>
               </tbody>
             </table>
           </div>

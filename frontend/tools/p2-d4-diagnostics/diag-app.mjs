@@ -2,6 +2,8 @@ import {
   CANDIDATE_CAPTURE_CONFIG as GUIDE,
   createCaptureState,
   reduceCapture,
+  validateCapturePolicy,
+  deriveChallengeDeadline,
   createSyntheticFrameSource,
   createCameraFrameSource,
   createFrameScheduler,
@@ -12,7 +14,8 @@ import {
 } from '/core/index.js';
 import { renderYawFrame } from '/d2/render-yaw.mjs';
 import { imageYawForSyntheticAction, toImageAxisObservation } from './diag-direction.mjs';
-import { computeWorkbenchStats } from './diag-stats.mjs';
+import { computeWorkbenchStats, expectedFramesForTestType, RESULT_SCOPE_BY_TEST_TYPE, TEST_TYPES } from './diag-stats.mjs';
+import { createPadCaptureReducer } from './pad-capture-machine.mjs';
 import {
   formatAction,
   renderHistoryTable,
@@ -35,11 +38,19 @@ const POLICY = Object.freeze({
   maxFrameBytes: 204800,
   maxRequestBytes: 3145728,
 });
+const reducePadCapture = createPadCaptureReducer({ createCaptureState, reduceCapture, validateCapturePolicy, deriveChallengeDeadline });
+
+const TEST_SCOPE_NOTE = Object.freeze({
+  B1_FULL_LIVENESS: '采集 6 帧，依次检查质量、主动动作、连续性、被动活体和对齐特征。结果仅用于隔离诊断。',
+  B2_PASSIVE_PAD_ONLY: '不需要转头；保持居中正脸，稳定采集 3 帧（间隔至少 500 ms）。本专项只查质量与被动活体。',
+  B3_ACTIVE_CONTINUITY: '采集 6 帧，检查质量、指定动作、身份与几何连续性。本专项不运行被动活体或最终对齐特征门禁。',
+});
 
 const LIVE = ['LOAD_CAMERA', 'WAIT_SINGLE', 'FRONT_STABLE', 'TURN_GUIDE', 'TURN_HOLD', 'RETURN_STABLE', 'READY', 'CONFIRM', 'SUBMIT'];
 
 const HINT = {
   IDLE: '请选择动作并开始本次测试。',
+  PAD_IDLE: '开始后请保持正脸居中，达标时自动采集。',
   LOAD_CAMERA: '正在准备姿态适配器和帧源。',
   FACE_FORWARD: '请正视镜头。',
   TURN_LEFT: '向自己左肩方向轻转；非镜像画面里鼻尖往画面右侧。',
@@ -129,6 +140,8 @@ const QUALITY_TEXT = {
 let state = createCaptureState();
 let runMode = 'PREREGISTERED';
 let activeModule = 'A_POSE_CAPTURE';
+let livenessTestType = 'B1_FULL_LIVENESS';
+let displayedPlaceholder = null;
 let session = null;
 let cameraArmed = false;
 let awaitingCamera = false;
@@ -161,10 +174,23 @@ let captureDurationMs = null;
 let lastObservationSummary = { faceCount: null, qualityCode: null, yaw: null };
 let latestTrialResult = null;
 let historyFilter = 'ALL';
+let historyTestFilter = 'ALL';
 let selectedHistoryKey = null;
 
 function isExploratory() {
   return runMode === 'EXPLORATORY';
+}
+
+function testTypeSelected() {
+  return isExploratory() && activeModule === 'B_LIVENESS' ? livenessTestType : 'A_POSE_CAPTURE';
+}
+
+function hasCapturePanel() {
+  return activeModule === 'A_POSE_CAPTURE' || (isExploratory() && activeModule === 'B_LIVENESS');
+}
+
+function trialBusy() {
+  return !!healthCall || !!activeTrialId || LIVE.includes(state.status);
 }
 
 function isSessionLocked() {
@@ -182,8 +208,10 @@ function currentStats() {
   return isExploratory() ? (workbench?.stats ?? computeWorkbenchStats([])) : (preregHistory?.stats ?? computeWorkbenchStats([]));
 }
 
-function updateStepper() {
-  const steps = document.querySelectorAll('#stage-stepper .stage-step');
+function updateStepper(padOnly) {
+  $('stage-stepper').hidden = padOnly;
+  $('pad-stepper').hidden = !padOnly;
+  const steps = document.querySelectorAll(padOnly ? '#pad-stepper .stage-step' : '#stage-stepper .stage-step');
   const stageOrder = ['FRONT', 'TURN', 'RETURN'];
   const currentIdx = stageOrder.indexOf(state.stage);
   const doneAll = ['READY', 'CONFIRM', 'SUBMIT', 'RESULT'].includes(state.status);
@@ -197,13 +225,13 @@ function updateStepper() {
   }
 }
 
-function updateHud() {
+function updateHud(padOnly) {
   const fc = lastObservationSummary.faceCount;
   $('hud-face-badge').textContent = fc === null ? '单脸：待检测'
     : fc === 1 ? '单脸：正常 (1)' : fc === 0 ? '单脸：未检出 (0)' : `警告：多人 (${fc})`;
   const q = lastObservationSummary.qualityCode;
   $('hud-quality-badge').textContent = `画质：${QUALITY_TEXT[q] ?? (q ?? '待检测')}`;
-  $('hud-action-badge').textContent = `目标：${formatAction($('action').value)}`;
+  $('hud-action-badge').textContent = `目标：${formatAction(padOnly ? 'NONE' : $('action').value)}`;
 }
 
 function syncDirectionButtons(disabled) {
@@ -252,9 +280,30 @@ function paintModeAndSession() {
 }
 
 function paint() {
-  const busy = !!healthCall || LIVE.includes(state.status);
+  const busy = trialBusy();
   const locked = isSessionLocked();
   const upstreamBusy = isExploratory() && upstreamGate?.busy === true;
+  const testType = testTypeSelected();
+  const moduleB = testType !== 'A_POSE_CAPTURE';
+  const padOnly = testType === 'B2_PASSIVE_PAD_ONLY';
+  const frameTarget = expectedFramesForTestType(testType);
+  const capturePanelVisible = hasCapturePanel();
+  $('module-a-panel').hidden = !capturePanelVisible;
+  $('module-placeholder-panel').hidden = capturePanelVisible;
+  if (capturePanelVisible) displayedPlaceholder = null;
+  else if (displayedPlaceholder !== activeModule) {
+    renderPlaceholderModule($('module-placeholder-panel'), activeModule);
+    displayedPlaceholder = activeModule;
+  }
+  $('module-b-tag').className = `nav-tag ${isExploratory() ? 'tag-ready' : 'tag-pending'}`;
+  $('module-b-tag').textContent = isExploratory() ? '已启用' : '仅自由调试';
+  $('module-b-controls').hidden = !moduleB;
+  $('test-type').disabled = !moduleB || busy || disposed || locked;
+  $('test-scope-note').textContent = TEST_SCOPE_NOTE[testType] ?? '';
+  $('b-sample-notice').textContent = allowCamera
+    ? 'LIVE_HUMAN · 仅使用已书面放行的本人样本。'
+    : 'SYNTHETIC_FIXTURE · 合成数据仅供流程验证，不构成真人或非活体拒绝证据。';
+  $('capture-title').textContent = moduleB ? '模块 B：活体诊断专项' : '模块 A：实时姿态检测与自适应采集';
   $('state').textContent = healthCall ? 'CHECKING_DIAGNOSTIC' : state.status;
   Object.assign($('state').dataset, {
     epoch: String(state.epoch),
@@ -265,17 +314,26 @@ function paint() {
     lastResetFrames: String(lastResetFrames),
   });
   $('trial-state').textContent = trialPhase;
-  $('hint').dataset.code = awaitingCamera ? 'AWAIT_CAMERA' : state.hint;
+  $('hint').dataset.code = awaitingCamera ? 'AWAIT_CAMERA' : (padOnly && state.hint === 'IDLE' ? 'PAD_IDLE' : state.hint);
   $('hint').textContent = [HINT[$('hint').dataset.code] ?? state.hint, HINT[state.attention]].filter(Boolean).join(' ');
   $('progress').dataset.count = String(state.frames.length);
-  $('progress').textContent = `${state.frames.length} / ${state.policy?.targetFrames ?? POLICY.targetFrames}`;
+  $('progress').textContent = `${state.frames.length} / ${frameTarget}`;
   $('confirmation').hidden = state.status !== 'CONFIRM';
+  $('confirmation-note').textContent = `已释放摄像头/帧源。点击「确认提交」后会重新解码并分析每一张最终 JPEG，再将同一组 ${frameTarget} 帧 JPEG 送往诊断服务。`;
 
-  const canChangeDirection = !busy && !disposed && !locked && (isExploratory() || !allowCamera);
+  const canChangeDirection = capturePanelVisible && !padOnly && !busy && !disposed && !locked && (isExploratory() || !allowCamera);
+  $('direction-controls').hidden = padOnly;
   $('action').disabled = !canChangeDirection;
   syncDirectionButtons(!canChangeDirection);
+  for (const option of $('scenario').options) {
+    const allowed = option.value === 'multi-face' || (padOnly ? option.value === 'frontal-normal' : option.value !== 'frontal-normal');
+    option.hidden = option.disabled = !allowed;
+  }
+  if (!$('scenario').value || $('scenario').selectedOptions[0]?.disabled) {
+    $('scenario').value = padOnly ? 'frontal-normal' : 'normal';
+  }
   $('scenario').disabled = busy || disposed || allowCamera || locked;
-  $('scenario-wrap').hidden = allowCamera;
+  $('scenario-row').hidden = allowCamera;
 
   if (!isExploratory() && allowCamera && !busy && calibration?.nextAction) {
     $('action').value = calibration.nextAction;
@@ -283,16 +341,18 @@ function paint() {
   }
 
   $('start').hidden = allowCamera;
-  $('start').disabled = busy || disposed || allowCamera || locked || upstreamBusy;
+  $('start').disabled = !capturePanelVisible || busy || disposed || allowCamera || locked || upstreamBusy;
 
   $('camera-controls').hidden = !allowCamera;
   $('camera').hidden = !allowCamera;
-  const cameraAllowedNow = allowCamera && $('approval').checked && !busy && !disposed && !locked && !upstreamBusy
+  const cameraAllowedNow = capturePanelVisible && allowCamera && $('approval').checked && (!busy || awaitingCamera) && !disposed && !locked && !upstreamBusy
     && (isExploratory() || !!calibration?.nextAction);
   $('camera').disabled = !cameraAllowedNow;
   $('approval').disabled = busy && !awaitingCamera;
 
-  $('camera-rule-text').textContent = isExploratory()
+  $('camera-rule-text').textContent = padOnly
+    ? '非镜像预览。请保持正视镜头。每次测试须主动发起，旁人入镜须立即安全锁定。'
+    : isExploratory()
     ? '非镜像预览。左右按操作者自身身体肩侧。自由调试允许任意顺序与连续试次，但每次须主动发起，禁止自动重试；旁人入镜须立即安全锁定。'
     : '非镜像预览。左右按你自己的身体方向。先做左转；只有第一组全部通过且同帧一致，才会开放右转。';
 
@@ -303,6 +363,7 @@ function paint() {
   $('stop-calibration').disabled = isExploratory()
     ? (!busy && !activeTrialId) || locked || disposed
     : (!allowCamera || !!calibration?.stopped || disposed);
+  $('stop-calibration').textContent = padOnly ? '停止本次试次' : '实际方向与提示不一致';
 
   $('security-lock').hidden = !isExploratory();
   $('security-lock').disabled = !isExploratory() || locked || disposed;
@@ -313,7 +374,7 @@ function paint() {
   $('check-health').disabled = busy || disposed;
 
   for (const tab of document.querySelectorAll('.module-nav .nav-tab')) {
-    tab.disabled = busy;
+    tab.disabled = busy || disposed;
     const active = tab.dataset.module === activeModule;
     tab.classList.toggle('is-active', active);
     tab.setAttribute('aria-selected', String(active));
@@ -338,11 +399,13 @@ function paint() {
     $('hint').textContent = HINT.UPSTREAM_RECOVERY_REQUIRED;
   }
 
-  updateStepper();
-  updateHud();
+  updateStepper(padOnly);
+  updateHud(padOnly);
   paintModeAndSession();
-  renderResultCard($('result-card'), $('result-overall-badge'), latestTrialResult);
-  renderStatsCard($('stats-card'), currentStats());
+  $('history-test-filter-wrap').hidden = !isExploratory();
+  const resultForTest = (latestTrialResult?.testType ?? 'A_POSE_CAPTURE') === testType ? latestTrialResult : null;
+  renderResultCard($('result-card'), $('result-overall-badge'), resultForTest);
+  renderStatsCard($('stats-card'), currentStats(), isExploratory());
   renderHistoryTable(
     $('history-tbody'),
     $('history-detail'),
@@ -353,6 +416,7 @@ function paint() {
       selectedHistoryKey = key;
       paint();
     },
+    historyTestFilter,
   );
 }
 
@@ -402,7 +466,8 @@ function derivePhase(at = state) {
 
 function dispatch(type, data = {}, frozen = null) {
   const previous = state;
-  const step = reduceCapture(state, { type, nowMs: now(), ...data });
+  const reducer = session?.testType === 'B2_PASSIVE_PAD_ONLY' ? reducePadCapture : reduceCapture;
+  const step = reducer(state, { type, nowMs: now(), ...data });
   state = step.state;
   if (state.hint === 'TRACK_BROKEN' && state.epoch !== previous.epoch) {
     trackResets++;
@@ -588,6 +653,7 @@ function startCapture() {
 
 function stageOf(faceCount, rawPose, action) {
   if (faceCount !== 1 || !rawPose || !Number.isFinite(rawPose.yaw)) return 'INTERMEDIATE';
+  if (action === 'NONE') return Math.abs(rawPose.yaw) <= GUIDE.frontYawEnter ? 'FRONTAL' : 'INTERMEDIATE';
   const yaw = rawPose.yaw * GUIDE.yawSignForTurnLeft * (action === 'TURN_LEFT' ? 1 : -1);
   if (Math.abs(yaw) <= GUIDE.frontYawEnter) return 'FRONTAL';
   if (yaw <= -GUIDE.turnYawEnterMin) return 'REVERSE_TURN';
@@ -595,15 +661,27 @@ function stageOf(faceCount, rawPose, action) {
   return 'INTERMEDIATE';
 }
 
+function activeTrialScope() {
+  const testType = session?.testType ?? 'A_POSE_CAPTURE';
+  return {
+    module: session?.module ?? 'A_POSE_CAPTURE', testType,
+    sampleCategory: session?.sampleCategory ?? 'SYNTHETIC_FIXTURE',
+    resultScope: RESULT_SCOPE_BY_TEST_TYPE[testType],
+  };
+}
+
 function buildFallbackResultCard(action, receipt, httpStatus, reviewMs, transportMs) {
+  const scope = activeTrialScope();
+  const frameTarget = expectedFramesForTestType(scope.testType);
+  const pad = receipt?.gates?.passivePad;
   const gates = Object.fromEntries(
     ['quality', 'directionAndAction', 'continuity', 'passivePad', 'alignmentAndEmbedding']
       .map((k) => [k, receipt?.gates?.[k]?.status ?? 'NOT_RUN']),
   );
   const stat = (key) => {
     const rows = receipt?.sameFrameComparison?.frames;
-    const out = { match: 0, mismatch: 0, notCompared: 6 };
-    if (!Array.isArray(rows) || rows.length !== 6) return out;
+    const out = { match: 0, mismatch: 0, notCompared: frameTarget };
+    if (!Array.isArray(rows) || rows.length !== frameTarget) return out;
     for (const row of rows) {
       if (row[key] === true) { out.match++; out.notCompared--; }
       if (row[key] === false) { out.mismatch++; out.notCompared--; }
@@ -611,6 +689,18 @@ function buildFallbackResultCard(action, receipt, httpStatus, reviewMs, transpor
     return out;
   };
   return {
+    ...scope,
+    fullLivenessChainCompleted: receipt?.fullLivenessChainCompleted === true,
+    failureCategory: receipt?.failureCategory ?? null,
+    passivePassedCount: pad?.fusion?.passedCount ?? pad?.passedCount,
+    passivePadDetail: {
+      fusionStatus: pad?.fusion?.status ?? pad?.status,
+      v1seStatus: pad?.minifasnetV1se?.status,
+      v2Status: pad?.minifasnetV2?.status,
+      v1sePassedCount: pad?.minifasnetV1se?.passedCount,
+      v2PassedCount: pad?.minifasnetV2?.passedCount,
+      evaluatedCount: pad?.fusion?.evaluatedCount ?? pad?.evaluatedCount,
+    },
     trialId: activeTrialId,
     number: currentTrials().length + 1,
     physicalAction: action,
@@ -620,7 +710,7 @@ function buildFallbackResultCard(action, receipt, httpStatus, reviewMs, transpor
     captureDurationMs,
     reviewDurationMs: reviewMs,
     transportDurationMs: transportMs,
-    frameCount: receipt?.gates?.quality?.totalFrameCount ?? 6,
+    frameCount: receipt?.gates?.quality?.totalFrameCount ?? frameTarget,
     validFrameCount: receipt?.gates?.quality?.validFrameCount ?? null,
     gates,
     comparison: {
@@ -635,7 +725,11 @@ function buildFallbackResultCard(action, receipt, httpStatus, reviewMs, transpor
 }
 
 async function reviewAndSubmit({ epoch, frames, policy }, token) {
-  const action = session.action;
+  const { action, testType, module, mode: sourceMode } = session;
+  const isLiveness = module === 'B_LIVENESS';
+  const padOnly = testType === 'B2_PASSIVE_PAD_ONLY';
+  const frameTarget = expectedFramesForTestType(testType);
+  const scope = activeTrialScope();
   const trialIdForSubmit = activeTrialId;
   const r = { controller: new AbortController(), adapter: null };
   activeReview = r;
@@ -646,6 +740,9 @@ async function reviewAndSubmit({ epoch, frames, policy }, token) {
   let reviewDurationMs = null;
   let uploadStarted = false;
   try {
+    if (frames.length !== frameTarget || (padOnly && frames.some(({ stage }) => stage !== 'FRONT'))) {
+      throw new Error('DIAG_FRAME_SEQUENCE_INVALID');
+    }
     r.adapter = createMediaPipeWorkerAdapter({ quality: GUIDE.quality });
     await r.adapter.ready();
     const rows = [];
@@ -702,22 +799,25 @@ async function reviewAndSubmit({ epoch, frames, policy }, token) {
     paint();
 
     const summary = JSON.stringify(rows);
-    const estimated = validateJpegBudget(frames, policy, { challengeId: action }) + 256 + new TextEncoder().encode(summary).length;
+    const metaBytes = new TextEncoder().encode(summary).length;
+    const estimated = validateJpegBudget(frames, policy, { challengeId: action }) + 256 + metaBytes
+      + (isLiveness ? 256 + testType.length : 0);
     if (estimated > policy.maxRequestBytes) throw new Error('DIAG_REQUEST_LIMIT');
     const body = new FormData();
+    if (isLiveness) body.append('testType', testType);
     body.append('expectedAction', action);
     body.append('clientSummary', summary);
     frames.forEach(({ blob }, n) => body.append('frames', blob, `frame-${String(n).padStart(3, '0')}.jpg`));
 
     const reqHeaders = {};
-    if (session.mode === 'camera' || isExploratory()) reqHeaders['X-D4-Page'] = pageId;
+    if (sourceMode === 'camera' || isExploratory()) reqHeaders['X-D4-Page'] = pageId;
     if (isExploratory() && trialIdForSubmit) reqHeaders['X-D4-Trial-Id'] = trialIdForSubmit;
     if (captureDurationMs !== null) reqHeaders['X-D4-Capture-Ms'] = String(captureDurationMs);
     if (reviewDurationMs !== null) reqHeaders['X-D4-Review-Ms'] = String(reviewDurationMs);
 
     uploadStarted = true;
     const netStart = now();
-    const response = await fetch('/bridge/diag/analyze', {
+    const response = await fetch(isLiveness ? '/bridge/diag/liveness/analyze' : '/bridge/diag/analyze', {
       method: 'POST',
       body,
       cache: 'no-store',
@@ -758,6 +858,7 @@ async function reviewAndSubmit({ epoch, frames, policy }, token) {
       } else {
         trialPhase = 'ABORTED';
         latestTrialResult = {
+          ...scope,
           trialId: trialIdForSubmit,
           number: currentTrials().length + 1,
           physicalAction: action,
@@ -792,6 +893,7 @@ async function reviewAndSubmit({ epoch, frames, policy }, token) {
     clearReports();
     $('result').textContent = 'DIAGNOSTIC_UNAVAILABLE';
     latestTrialResult = {
+      ...scope,
       trialId: trialIdForSubmit,
       number: currentTrials().length + 1,
       physicalAction: action,
@@ -802,16 +904,16 @@ async function reviewAndSubmit({ epoch, frames, policy }, token) {
       captureDurationMs,
       reviewDurationMs,
       transportDurationMs: null,
-      frameCount: 6,
+      frameCount: frameTarget,
       validFrameCount: null,
       gates: {
         quality: 'NOT_RUN', directionAndAction: 'NOT_RUN', continuity: 'NOT_RUN',
         passivePad: 'NOT_RUN', alignmentAndEmbedding: 'NOT_RUN',
       },
       comparison: {
-        faceCount: { match: 0, mismatch: 0, notCompared: 6 },
-        stageClass: { match: 0, mismatch: 0, notCompared: 6 },
-        directionSign: { match: 0, mismatch: 0, notCompared: 6 },
+        faceCount: { match: 0, mismatch: 0, notCompared: frameTarget },
+        stageClass: { match: 0, mismatch: 0, notCompared: frameTarget },
+        directionSign: { match: 0, mismatch: 0, notCompared: frameTarget },
       },
       stopReason: 'UPSTREAM_UNREACHABLE',
       stopSource: 'UPSTREAM',
@@ -849,7 +951,7 @@ async function checkUpstreamHealth(signal) {
 }
 
 async function startSession(mode) {
-  if (disposed || healthCall || LIVE.includes(state.status) || isSessionLocked()) return;
+  if (disposed || trialBusy() || isSessionLocked() || !hasCapturePanel()) return;
   if (isExploratory() && upstreamGate?.busy) return;
   if (mode === 'camera' && (!allowCamera || !$('approval').checked || (!isExploratory() && !calibration?.nextAction))) return;
   if (mode === 'synthetic' && allowCamera) return;
@@ -860,8 +962,13 @@ async function startSession(mode) {
   trialPhase = 'STARTING';
   clearReports();
   clearPreview();
-  const action = !isExploratory() && mode === 'camera' ? calibration.nextAction : $('action').value;
-  session = { action, mode, scenario: mode === 'camera' ? 'normal' : $('scenario').value, shifted: false };
+  const testType = testTypeSelected();
+  const padOnly = testType === 'B2_PASSIVE_PAD_ONLY';
+  const module = activeModule;
+  const sampleCategory = mode === 'camera' ? 'LIVE_HUMAN' : 'SYNTHETIC_FIXTURE';
+  const action = padOnly ? 'NONE'
+    : !isExploratory() && mode === 'camera' ? calibration.nextAction : $('action').value;
+  session = { action, mode, module, testType, sampleCategory, scenario: mode === 'camera' ? 'normal' : $('scenario').value, shifted: false };
   trackResets = lastResetRetained = lastResetFrames = 0;
   captureStartedAt = null;
   captureDurationMs = null;
@@ -890,7 +997,8 @@ async function startSession(mode) {
       const startSeq = ++configSeq;
       const reserved = await postWorkbench('trial/start', {
         'X-D4-Action': action,
-        'X-D4-Module': 'A_POSE_CAPTURE',
+        'X-D4-Module': module,
+        ...(module === 'B_LIVENESS' ? { 'X-D4-Test-Type': testType, 'X-D4-Sample-Category': sampleCategory } : {}),
       }, { signal: controller.signal });
       const reservedTrialId = reserved?.workbench?.activeTrial?.trialId ?? null;
       // R03-5: If user cancelled before start acknowledgement arrived, explicitly release the orphaned Bridge trial.
@@ -927,7 +1035,7 @@ async function startSession(mode) {
         purpose: 'ENROLL',
         action,
         expiresAt: wall + 120_000,
-        capturePolicy: POLICY,
+        capturePolicy: padOnly ? { ...POLICY, targetFrames: 3, maxFrames: 3 } : POLICY,
       },
       serverTimestamp: wall,
     });
@@ -1122,17 +1230,34 @@ function selectAction(action) {
   paint();
 }
 
+function resetCaptureSelection() {
+  state = { ...createCaptureState(), epoch: state.epoch + 1 };
+  session = null;
+  trialPhase = 'IDLE';
+  latestTrialResult = null;
+  trackResets = lastResetRetained = lastResetFrames = 0;
+  clearPreview();
+  clearReports();
+}
+
 function switchModule(moduleKey) {
-  if (healthCall || LIVE.includes(state.status)) return;
+  if (trialBusy() || disposed) return;
+  const previousTest = testTypeSelected();
   activeModule = moduleKey;
-  const isA = moduleKey === 'A_POSE_CAPTURE';
-  $('module-a-panel').hidden = !isA;
-  $('module-placeholder-panel').hidden = isA;
-  if (!isA) renderPlaceholderModule($('module-placeholder-panel'), moduleKey);
+  if (testTypeSelected() !== previousTest) resetCaptureSelection();
   paint();
 }
 
 // Wire controls
+$('test-type').onchange = (event) => {
+  const selected = event.target.value;
+  if (!event.target.disabled && !trialBusy() && TEST_TYPES.slice(1).includes(selected) && selected !== livenessTestType) {
+    livenessTestType = selected;
+    resetCaptureSelection();
+  }
+  event.target.value = livenessTestType;
+  paint();
+};
 $('dir-left').onclick = () => selectAction('TURN_LEFT');
 $('dir-right').onclick = () => selectAction('TURN_RIGHT');
 $('action').onchange = paint;
@@ -1164,7 +1289,7 @@ $('password').onclick = () => {
 };
 $('stop-calibration').onclick = (event) => {
   if (!event.isTrusted) return;
-  if (isExploratory()) void abortExploratoryTrial('OPERATOR_DIRECTION_MISMATCH');
+  if (isExploratory()) void abortExploratoryTrial(testTypeSelected() === 'B2_PASSIVE_PAD_ONLY' ? 'OPERATOR_STOPPED' : 'OPERATOR_DIRECTION_MISMATCH');
   else stopCalibration('OPERATOR_DIRECTION_MISMATCH');
 };
 $('security-lock').onclick = (event) => {
@@ -1197,6 +1322,11 @@ for (const btn of document.querySelectorAll('#history-filters .filter-btn')) {
     paint();
   };
 }
+$('history-test-filter').onchange = (event) => {
+  historyTestFilter = event.target.value;
+  selectedHistoryKey = null;
+  paint();
+};
 
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) return;

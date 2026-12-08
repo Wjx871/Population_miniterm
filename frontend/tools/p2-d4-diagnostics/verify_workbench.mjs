@@ -12,7 +12,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -68,11 +68,21 @@ async function waitState(page, expected) {
   assert.equal(result.actual, expected, `WORKBENCH_STATE_${result.actual}_${result.hint}_INSTEAD_OF_${expected}`);
 }
 
-async function runSyntheticTrial(page, action, expectedResult) {
-  await page.locator(action === 'TURN_LEFT' ? '#dir-left' : '#dir-right').click();
+function waitWorkbenchReceipt(page, action, timeout = 5000) {
+  return page.waitForResponse((response) => response.request().method() === 'POST'
+    && new URL(response.url()).pathname === `/bridge/workbench/${action}`, { timeout });
+}
+
+async function runSyntheticTrial(page, action, expectedResult, { testType, frameCount = 6 } = {}) {
+  if (testType) await page.locator('#test-type').selectOption(testType);
+  if (action !== 'NONE') await page.locator(action === 'TURN_LEFT' ? '#dir-left' : '#dir-right').click();
   await page.locator('#start').click();
   await waitState(page, 'CONFIRM');
-  assert.equal(await page.locator('#progress').getAttribute('data-count'), '6');
+  assert.equal(await page.locator('#progress').getAttribute('data-count'), String(frameCount));
+  if (testType) {
+    await expect(page.locator('#test-type')).toBeDisabled();
+    await expect(page.locator('.nav-tab[data-module="A_POSE_CAPTURE"]')).toBeDisabled();
+  }
   assert.match(await page.locator('#preview').getAttribute('src'), /^blob:/u);
   await page.locator('#confirm').click();
   await waitState(page, 'RESULT');
@@ -91,6 +101,7 @@ async function verify(screenshotDir) {
   let r03Bridge;
   let r01ReviewBridge;
   let r01CaptureBridge;
+  let padSafetyBridge;
   let proxy;
   let browser;
   const screenshots = [];
@@ -100,8 +111,9 @@ async function verify(screenshotDir) {
     r03Bridge = await startDiagnosticsBridge({ port: 0, upstream: fixture.url, token, mode: 'exploratory', allowCamera: false });
     r01ReviewBridge = await startDiagnosticsBridge({ port: 0, upstream: fixture.url, token, mode: 'exploratory', allowCamera: false });
     r01CaptureBridge = await startDiagnosticsBridge({ port: 0, upstream: fixture.url, token, mode: 'exploratory', allowCamera: false });
+    padSafetyBridge = await startDiagnosticsBridge({ port: 0, upstream: fixture.url, token, mode: 'exploratory', allowCamera: false });
     proxy = await rejectProxy();
-    const allowedHosts = [bridge, r03Bridge, r01ReviewBridge, r01CaptureBridge].map((b) => new URL(b.origin).host);
+    const allowedHosts = [bridge, r03Bridge, r01ReviewBridge, r01CaptureBridge, padSafetyBridge].map((b) => new URL(b.origin).host);
     browser = await chromium.launch({
       channel: 'chrome',
       headless: true,
@@ -113,36 +125,43 @@ async function verify(screenshotDir) {
         '--disable-quic',
       ],
     });
-    const context = await browser.newContext({
-      viewport: { width: 1440, height: 1080 },
-      serviceWorkers: 'block',
-      acceptDownloads: false,
-    });
     const external = [];
     const sensitive = [];
-    context.on('request', (req) => {
-      const url = new URL(req.url());
-      if (url.origin !== bridge.origin && !['blob:', 'data:'].includes(url.protocol)) external.push(url.origin);
-      if (req.headers()['x-face-diag-token'] || req.headers().authorization || req.url().includes(token)) sensitive.push('TOKEN');
-    });
-    await context.route('**/*', (route) => (
-      new URL(route.request().url()).origin === bridge.origin ? route.continue() : route.abort('blockedbyclient')
-    ));
-    await context.addInitScript(() => {
-      globalThis.workbenchAudit = { cameraCalls: 0, csp: [] };
-      addEventListener('securitypolicyviolation', (e) => globalThis.workbenchAudit.csp.push(e.effectiveDirective));
-      if (navigator.mediaDevices) {
-        navigator.mediaDevices.getUserMedia = () => {
-          globalThis.workbenchAudit.cameraCalls++;
-          return Promise.reject(new Error('CAMERA_FORBIDDEN'));
-        };
-      }
-    });
-
-    const page = await context.newPage();
     const pageErrors = [];
-    page.on('pageerror', (e) => pageErrors.push(e.message));
-    page.on('crash', () => pageErrors.push('PAGE_CRASH'));
+    async function openContext(origin) {
+      const ctx = await browser.newContext({
+        viewport: { width: 1440, height: 1080 },
+        serviceWorkers: 'block',
+        acceptDownloads: false,
+      });
+      ctx.on('request', (req) => {
+        const url = new URL(req.url());
+        if (url.origin !== origin && !['blob:', 'data:'].includes(url.protocol)) external.push('NON_BRIDGE_REQUEST');
+        if (req.headers()['x-face-diag-token'] || req.headers().authorization || req.url().includes(token)) sensitive.push('TOKEN');
+      });
+      await ctx.route('**/*', (route) => (
+        new URL(route.request().url()).origin === origin ? route.continue() : route.abort('blockedbyclient')
+      ));
+      await ctx.addInitScript(() => {
+        globalThis.workbenchAudit = { cameraCalls: 0, csp: [] };
+        addEventListener('securitypolicyviolation', (e) => globalThis.workbenchAudit.csp.push(e.effectiveDirective));
+        if (navigator.mediaDevices) {
+          navigator.mediaDevices.getUserMedia = () => {
+            globalThis.workbenchAudit.cameraCalls++;
+            return Promise.reject(new Error('CAMERA_FORBIDDEN'));
+          };
+        }
+      });
+      const p = await ctx.newPage();
+      p.on('pageerror', () => pageErrors.push('UNHANDLED_PAGE_ERROR'));
+      p.on('crash', () => pageErrors.push('PAGE_CRASH'));
+      return [ctx, p];
+    }
+    const checkOnPageAudit = async (p) => {
+      assert.deepEqual(await p.evaluate(() => globalThis.workbenchAudit), { cameraCalls: 0, csp: [] });
+      assert(!(await p.content()).includes(token), 'WORKBENCH_TOKEN_IN_PAGE');
+    };
+    const [context, page] = await openContext(bridge.origin);
 
     await page.goto(bridge.origin);
     await expect(page.locator('#mode-badge')).toContainText('EXPLORATORY');
@@ -150,9 +169,8 @@ async function verify(screenshotDir) {
     await expect(page.locator('#evidence')).toContainText('exploratory/p2-d4-exploratory-');
     assert(await page.locator('#camera').isDisabled());
 
-    // 1. Verify module navigation A / B / C / D (B/C/D must clearly indicate 待开发 with no fake controls)
+    // 1. C and D remain placeholders; B is functional in this mode.
     for (const [mod, expectedTitle] of [
-      ['B_LIVENESS', '模块 B：主动与被动活体检测'],
       ['C_ENROLL_VERIFY', '模块 C：人脸登记与 1:1 身份核验'],
       ['D_FULL_AUTH_FLOW', '模块 D：完整认证业务链路测试'],
     ]) {
@@ -160,12 +178,6 @@ async function verify(screenshotDir) {
       await expect(page.locator('#module-placeholder-panel')).toBeVisible();
       await expect(page.locator('#module-placeholder-panel')).toContainText(expectedTitle);
       await expect(page.locator('#module-placeholder-panel')).toContainText('待开发');
-      if (mod === 'B_LIVENESS' && screenshotDir) {
-        await mkdir(screenshotDir, { recursive: true });
-        const path = join(screenshotDir, 'p2-d4-workbench-module-b-placeholder.png');
-        await page.screenshot({ path, fullPage: true });
-        screenshots.push(path);
-      }
     }
     await page.locator('.nav-tab[data-module="A_POSE_CAPTURE"]').click();
     await expect(page.locator('#module-a-panel')).toBeVisible();
@@ -197,13 +209,6 @@ async function verify(screenshotDir) {
     await expect(page.locator('#history-detail')).toBeVisible();
     await expect(page.locator('#history-detail')).toContainText('历史试次 #1 脱敏详情');
 
-    if (screenshotDir) {
-      await mkdir(screenshotDir, { recursive: true });
-      const path = join(screenshotDir, 'p2-d4-workbench-module-a-exploratory.png');
-      await page.screenshot({ path, fullPage: true });
-      screenshots.push(path);
-    }
-
     // Verify filters
     await page.locator('#history-filters .filter-btn[data-filter="TURN_LEFT"]').click();
     await expect(page.locator('#history-tbody tr.history-row')).toHaveCount(2);
@@ -223,16 +228,90 @@ async function verify(screenshotDir) {
     await expect(page.locator('#history-tbody tr.history-row')).toHaveCount(4);
     await expect(page.locator('#trial-state')).toHaveText('IDLE');
 
+    // Same exploratory ledger contains A and all three B test types. Check scopes and all skipped gates.
+    await page.locator('.nav-tab[data-module="B_LIVENESS"]').click();
+    const getSummary = async () => JSON.parse(await page.locator('#result').textContent());
+    const uploadCounts = [];
+    page.on('request', (req) => {
+      if (req.method() === 'POST' && new URL(req.url()).pathname === '/bridge/diag/liveness/analyze') {
+        uploadCounts.push(req);
+      }
+    });
+    const b1 = 'B1_FULL_LIVENESS';
+    const b2 = 'B2_PASSIVE_PAD_ONLY';
+    const b3 = 'B3_ACTIVE_CONTINUITY';
+    const scopes = {
+      [b1]: 'FULL_LIVENESS_DIAGNOSTIC',
+      [b2]: 'PAD_ONLY_DIAGNOSTIC',
+      [b3]: 'ACTIVE_CONTINUITY_ONLY_DIAGNOSTIC',
+    };
+    await page.locator('#test-type').selectOption(b2);
+    await expect(page.locator('#direction-controls')).toBeHidden();
+    await expect(page.locator('#progress')).toHaveText('0 / 3');
+    await expect(page.locator('#scenario')).toHaveValue('frontal-normal');
+    let screenshot;
+    const bCases = [];
+    for (const [testType, action, status, frameCount] of [
+      [b1, 'TURN_LEFT', 'PASS', 6], [b1, 'TURN_RIGHT', 'REJECT', 6],
+      [b3, 'TURN_LEFT', 'PASS', 6], [b3, 'TURN_RIGHT', 'REJECT', 6],
+      [b2, 'NONE', 'PASS', 3],
+    ]) {
+      await runSyntheticTrial(page, action, status, { testType, frameCount });
+      const result = await getSummary();
+      assert.equal(result.testType, testType);
+      assert.equal(result.resultScope, scopes[testType]);
+      assert.equal(result.fullLivenessChainCompleted, testType === b1 && status === 'PASS');
+      assert.equal(result.fullAuthEligible, false);
+      assert.equal(result.notProductionAuth, true);
+      assert.equal(result.sampleMode, 'SYNTHETIC_FIXTURE');
+      assert.equal(result.failureCategory, status === 'PASS' ? 'NONE' : 'REVERSE_TURN');
+      const request = uploadCounts.at(-1);
+      const parts = await new Request(request.url(), {
+        method: 'POST', headers: { 'content-type': request.headers()['content-type'] }, body: request.postDataBuffer(),
+      }).formData();
+      assert.equal(parts.get('expectedAction'), action);
+      assert.equal(parts.get('testType'), testType);
+      assert.equal(parts.getAll('frames').length, frameCount);
+      assert.equal(JSON.parse(parts.get('clientSummary')).length, frameCount);
+      const skipped = testType === b2 ? ['directionAndAction', 'continuity', 'alignmentAndEmbedding']
+        : testType === b3 ? ['passivePad', 'alignmentAndEmbedding'] : [];
+      for (const gate of skipped) {
+        assert.deepEqual(result.gates[gate], { status: 'NOT_RUN', notApplicable: true });
+        await expect(page.locator(`.gate-card[data-gate="${gate}"]`)).toContainText('本专项未执行');
+      }
+      if (testType !== b1) await expect(page.locator('#result-scope')).toContainText('不等');
+      if (testType !== b3 && status === 'PASS') {
+        for (const model of ['fusion', 'minifasnetV1se', 'minifasnetV2']) {
+          assert.deepEqual(result.gates.passivePad[model], { status: 'PASS', passedCount: frameCount, evaluatedCount: frameCount });
+        }
+        await expect(page.locator('#pad-model-summary')).toContainText('MiniFASNet V1SE');
+        await expect(page.locator('#pad-model-summary')).toContainText('MiniFASNet V2');
+      }
+      bCases.push({ testType, action, status, frameCount, failureCategory: result.failureCategory, skipped });
+    }
+    assert.equal(uploadCounts.length, 5);
+    await expect(page.locator('#stats-card')).toContainText(/不.{0,4}混合/u);
+    await expect(page.locator('#history-test-filter')).toBeVisible();
+    await page.locator('#history-test-filter').selectOption(b2);
+    await expect(page.locator('#history-tbody tr.history-row')).toHaveCount(1);
+    await page.locator('#history-tbody tr.history-row').click();
+    await expect(page.locator('#history-detail')).toContainText('MiniFASNet V1SE');
+    if (screenshotDir) screenshot = await page.screenshot({ fullPage: true });
+    await page.locator('#history-test-filter').selectOption('ALL');
+    await expect(page.locator('#history-tbody tr.history-row')).toHaveCount(9);
+
     // 6. Verify explicit session close disables starting new trials
+    const closeReceipt = waitWorkbenchReceipt(page, 'session/close');
     await page.locator('#close-session').click();
     await expect(page.locator('#session-status-badge')).toContainText('CLOSED');
     assert(await page.locator('#start').isDisabled());
+    assert((await closeReceipt).ok(), 'WORKBENCH_CLOSE_NOT_RECORDED');
 
     // 7. Additional targeted browser regressions for R01 / R03-2 / R03-3 on fresh isolated sessions
     // 7a. R03-2 + R03-3: cancel-then-immediate-start (stale abort/config immune) + pre-upload review failure (ABORTED, not UNKNOWN_RESULT)
     let r03Results;
     {
-      const r03Context = await browser.newContext({ viewport: { width: 1280, height: 900 }, serviceWorkers: 'block', acceptDownloads: false });
+      const [r03Context, p] = await openContext(r03Bridge.origin);
       const r03AnalyzeCalls = [];
       r03Context.on('request', (req) => {
         const u = new URL(req.url());
@@ -240,10 +319,6 @@ async function verify(screenshotDir) {
           r03AnalyzeCalls.push(req.url());
         }
       });
-      await r03Context.route('**/*', (route) => (
-        new URL(route.request().url()).origin === r03Bridge.origin ? route.continue() : route.abort('blockedbyclient')
-      ));
-      const p = await r03Context.newPage();
       await p.goto(r03Bridge.origin);
 
       // R03-2: Hold first trial/abort response briefly while user cancels and immediately clicks start
@@ -292,21 +367,18 @@ async function verify(screenshotDir) {
       const r03Rows = r03Ledger.trim().split('\n').map((l) => JSON.parse(l));
       assert(r03Rows.some((r) => r.kind === 'TRIAL_ABORTED' && r.stopReason === 'CLIENT_REVIEW_FAILED' && r.submitted === false && r.overallResult === 'ABORTED'));
       r03Results = { cancelThenImmediateStartPass: true, preUploadReviewFailureAbortedCleanly: true, nextTrialAfterReviewFailPass: true };
+      await checkOnPageAudit(p);
       await r03Context.close();
     }
 
     // 7b. R01-a: Multi-face detected during post-encode JPEG review refuses upload and security-locks session
     {
-      const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 }, serviceWorkers: 'block', acceptDownloads: false });
+      const [ctx, p] = await openContext(r01ReviewBridge.origin);
       const uploadCalls = [];
       ctx.on('request', (req) => {
         const u = new URL(req.url());
         if (u.origin === r01ReviewBridge.origin && req.method() === 'POST' && u.pathname === '/bridge/diag/analyze') uploadCalls.push(req.url());
       });
-      await ctx.route('**/*', (route) => (
-        new URL(route.request().url()).origin === r01ReviewBridge.origin ? route.continue() : route.abort('blockedbyclient')
-      ));
-      const p = await ctx.newPage();
       await p.goto(r01ReviewBridge.origin);
       await p.locator('#dir-left').click();
       await p.locator('#start').click();
@@ -333,42 +405,49 @@ async function verify(screenshotDir) {
           get onmessage() { return super.onmessage; }
         };
       });
+      const reviewLockReceipt = waitWorkbenchReceipt(p, 'trial/abort', 20_000);
       await p.locator('#confirm').click();
       await expect(p.locator('#session-status-badge')).toContainText('LOCKED');
       await expect(p.locator('#session-status')).toContainText('BYSTANDER_OR_UNAUTHORIZED_SUBJECT');
       assert(await p.locator('#start').isDisabled());
       assert.equal(uploadCalls.length, 0, 'R01_REVIEW_MULTIFACE_MUST_NOT_UPLOAD');
+      assert((await reviewLockReceipt).ok(), 'R01_REVIEW_LOCK_NOT_RECORDED');
       const revLedger = await readFile(join(tempEvidenceRoot, 'yixun', 'p2-d4-evidence', r01ReviewBridge.evidenceId), 'utf8');
       const revRows = revLedger.trim().split('\n').map((l) => JSON.parse(l));
       assert(revRows.some((r) => r.kind === 'TRIAL_ABORTED' && r.stopReason === 'BYSTANDER_OR_UNAUTHORIZED_SUBJECT' && r.stopPhase === 'REVIEWING'));
       assert(revRows.some((r) => r.kind === 'SESSION_CLOSED' && r.status === 'LOCKED' && r.reason === 'BYSTANDER_OR_UNAUTHORIZED_SUBJECT'));
+      await checkOnPageAudit(p);
       await ctx.close();
     }
 
-    // 7c. R01-b: Real MediaPipe 0.10.35 Worker + synthetic 2-face input automatically triggers security lock during capture
-    {
-      const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 }, serviceWorkers: 'block', acceptDownloads: false });
+    // Same R01 capture safety path for both the original A and the new PAD-only machine.
+    for (const [captureBridge, padOnly] of [[r01CaptureBridge, false], [padSafetyBridge, true]]) {
+      const [ctx, p] = await openContext(captureBridge.origin);
       const uploadCalls = [];
       ctx.on('request', (req) => {
         const u = new URL(req.url());
-        if (u.origin === r01CaptureBridge.origin && req.method() === 'POST' && u.pathname === '/bridge/diag/analyze') uploadCalls.push(req.url());
+        if (u.origin === captureBridge.origin && req.method() === 'POST' &&
+            ['/bridge/diag/analyze', '/bridge/diag/liveness/analyze'].includes(u.pathname)) uploadCalls.push(req.url());
       });
-      await ctx.route('**/*', (route) => (
-        new URL(route.request().url()).origin === r01CaptureBridge.origin ? route.continue() : route.abort('blockedbyclient')
-      ));
-      const p = await ctx.newPage();
-      await p.goto(r01CaptureBridge.origin);
+      await p.goto(captureBridge.origin);
+      if (padOnly) {
+        await p.locator('.nav-tab[data-module="B_LIVENESS"]').click();
+        await p.locator('#test-type').selectOption(b2);
+      }
       await p.locator('#scenario').selectOption('multi-face');
+      const captureLockReceipt = waitWorkbenchReceipt(p, 'trial/abort', 20_000);
       await p.locator('#start').click();
       await expect(p.locator('#session-status-badge')).toContainText('LOCKED', { timeout: 20_000 });
       await expect(p.locator('#session-status')).toContainText('BYSTANDER_OR_UNAUTHORIZED_SUBJECT');
       assert(await p.locator('#start').isDisabled());
       assert.equal(uploadCalls.length, 0, 'R01_CAPTURE_MULTIFACE_MUST_NOT_UPLOAD');
       await expect.poll(() => p.workers().length, { timeout: 2000 }).toBe(0);
-      const capLedger = await readFile(join(tempEvidenceRoot, 'yixun', 'p2-d4-evidence', r01CaptureBridge.evidenceId), 'utf8');
+      assert((await captureLockReceipt).ok(), 'R01_CAPTURE_LOCK_NOT_RECORDED');
+      const capLedger = await readFile(join(tempEvidenceRoot, 'yixun', 'p2-d4-evidence', captureBridge.evidenceId), 'utf8');
       const capRows = capLedger.trim().split('\n').map((l) => JSON.parse(l));
       assert(capRows.some((r) => r.kind === 'TRIAL_ABORTED' && r.stopReason === 'BYSTANDER_OR_UNAUTHORIZED_SUBJECT'));
       assert(capRows.some((r) => r.kind === 'SESSION_CLOSED' && r.status === 'LOCKED' && r.reason === 'BYSTANDER_OR_UNAUTHORIZED_SUBJECT'));
+      await checkOnPageAudit(p);
       await ctx.close();
     }
 
@@ -388,12 +467,21 @@ async function verify(screenshotDir) {
     assert.deepEqual(external, []);
     assert.deepEqual(sensitive, []);
     assert.deepEqual(pageErrors, []);
+    await checkOnPageAudit(page);
 
     const ledgerRaw = await readFile(join(tempEvidenceRoot, 'yixun', 'p2-d4-evidence', bridge.evidenceId), 'utf8');
     const ledgerRows = ledgerRaw.trim().split('\n').map((line) => JSON.parse(line));
     assert.equal(ledgerRows[0].kind, 'SESSION_OPENED');
     assert.equal(ledgerRows.at(-1).kind, 'SESSION_CLOSED');
     assert.doesNotMatch(ledgerRaw, /rawPose|bbox|embedding|\/9j\//u);
+    assert(!ledgerRaw.includes(token));
+
+    if (screenshot) {
+      await mkdir(screenshotDir, { recursive: true });
+      const path = join(screenshotDir, 'p2-e-workbench-module-b-synthetic.png');
+      await writeFile(path, screenshot);
+      screenshots.push(path);
+    }
 
     await context.close();
     return {
@@ -406,6 +494,7 @@ async function verify(screenshotDir) {
       abortedCount: 1,
       decidedPassRate: '2 / 3 (66.7%)',
       overallSuccessRatio: '2 / 4 (50.0%)',
+      moduleB: { trialsRecorded: bCases.length, cases: bCases, pooledRateSuppressed: true, padOnlyMultiFaceLockedWithoutUpload: true },
       modulesChecked: ['A_POSE_CAPTURE', 'B_LIVENESS', 'C_ENROLL_VERIFY', 'D_FULL_AUTH_FLOW'],
       reloadVerified: true,
       sessionCloseVerified: true,
@@ -416,6 +505,7 @@ async function verify(screenshotDir) {
       },
       storage,
       externalRequests: 0,
+      browserTokenExposures: 0,
       pageErrors: 0,
       screenshots,
     };
@@ -424,7 +514,7 @@ async function verify(screenshotDir) {
     else process.env.LOCALAPPDATA = previousLocalAppData;
     try { await browser?.close(); } finally {
       try { await proxy?.close(); } finally {
-        try { await Promise.allSettled([bridge?.close(), r03Bridge?.close(), r01ReviewBridge?.close(), r01CaptureBridge?.close()]); } finally {
+        try { await Promise.allSettled([bridge?.close(), r03Bridge?.close(), r01ReviewBridge?.close(), r01CaptureBridge?.close(), padSafetyBridge?.close()]); } finally {
           await fixture.close();
           await rm(tempEvidenceRoot, { recursive: true, force: true }).catch(() => {});
         }
