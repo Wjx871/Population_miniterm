@@ -17,6 +17,7 @@ const jpeg = (size = 32, marker = 0) => {
   return new Blob([bytes], { type: 'image/jpeg' });
 };
 const pose = (yaw = 0) => ({ yaw, pitch: 0, roll: 0 });
+const CENTER_BOX = Object.freeze({ x: 0.34, y: 0.28, width: 0.32, height: 0.44 });
 
 function rig({ purpose = 'ENROLL', action = 'TURN_LEFT', p = policy(), ttlMs = 120000 } = {}) {
   let s = createCaptureState();
@@ -34,10 +35,10 @@ function rig({ purpose = 'ENROLL', action = 'TURN_LEFT', p = policy(), ttlMs = 1
   if (s.status === 'LOAD_CAMERA') send('SOURCE_READY', { epoch: s.epoch });
 
   function see({ elapsed = 100, yaw = s.stage === 'TURN' ? (action === 'TURN_LEFT' ? 28 : -28) : 0,
-    smooth = yaw, faceCount = 1, quality = { ok: true }, age = 0, ...overrides } = {}) {
+    smooth = yaw, faceCount = 1, quality = { ok: true }, age = 0, bbox = faceCount === 1 ? CENTER_BOX : null, ...overrides } = {}) {
     const ts = at + elapsed - age;
     const observation = { frameId: ++id, epoch: s.epoch, timestampMs: ts, mediaTimeMs: ts,
-      rawPose: pose(yaw), smoothedPose: pose(smooth), quality, faceCount, ...overrides };
+      rawPose: pose(yaw), smoothedPose: pose(smooth), quality, faceCount, bbox, ...overrides };
     return send('OBSERVATION', { observation }, elapsed).find(x => x.type === 'CAPTURE_FRAME');
   }
   function ack(job, blob = jpeg()) {
@@ -97,7 +98,7 @@ test('EMA resets on missing face, multiple faces, hard quality, gaps, stale fram
   const f = createPoseSmoother();
   let id = 0;
   const smooth = (x, t, more = {}, age = 0) => f.update({ frameId: ++id, mediaTimeMs: t, timestampMs: t,
-    epoch: 1, faceCount: 1, rawPose: pose(x), quality: { ok: true }, ...more }, t + age).smoothedPose?.yaw ?? null;
+    epoch: 1, faceCount: 1, bbox: CENTER_BOX, rawPose: pose(x), quality: { ok: true }, ...more }, t + age).smoothedPose?.yaw ?? null;
   assert.equal(smooth(0, 0), 0);
   assert.equal(smooth(20, 100), 7);
   for (const [i, invalid] of [{ faceCount: 0 }, { faceCount: 2 }, { quality: { ok: false } }].entries()) {
@@ -111,6 +112,105 @@ test('EMA resets on missing face, multiple faces, hard quality, gaps, stale fram
   assert.equal(smooth(0, 1400, { epoch: 2 }), null);
   f.reset();
   assert.equal(smooth(20, 0, { epoch: 3 }), 20);
+});
+
+const JUMPED_BOX = { ...CENTER_BOX, x: 0.54 };
+const SCALED_BOX = { x: 0.24, y: 0.28, width: 0.52, height: 0.44 }; // Same center; ratio 1.625.
+
+for (const [name, nextBox] of [['center jump', JUMPED_BOX], ['symmetric scale jump', SCALED_BOX]]) {
+  test(`${name} resets all kept frames and invalidates in-flight encoding`, () => {
+    const r = rig();
+    r.ack(r.next());
+    const pending = r.next();
+    const epoch = r.s.epoch;
+    assert.equal(r.see({ bbox: nextBox }), undefined);
+    assert.equal(r.s.hint, 'TRACK_BROKEN');
+    assert.equal(r.s.status, 'WAIT_SINGLE');
+    assert.equal(r.s.epoch, epoch + 1);
+    assert.equal(r.s.lastTrackBox, null);
+    assert.equal(r.s.pending, null);
+    assert.deepEqual(r.s.frames, []);
+    r.ack(pending);
+    assert.deepEqual(r.s.frames, []);
+  });
+}
+
+test('short face loss retains an anchor; same position resumes while displaced reacquisition resets group', () => {
+  const r = rig();
+  r.ack(r.next());
+  const [first] = r.s.frames;
+  r.see({ faceCount: 0 });
+  r.see({ faceCount: 0 });
+  r.see({ bbox: { ...CENTER_BOX, x: 0.35 } });
+  assert.equal(r.s.epoch, first.epoch);
+  assert.deepEqual(r.s.frames, [first]);
+  r.see({ faceCount: 0 });
+  r.see({ bbox: JUMPED_BOX });
+  assert.equal(r.s.hint, 'TRACK_BROKEN');
+  assert.equal(r.s.epoch, first.epoch + 1);
+  assert.deepEqual(r.s.frames, []);
+});
+
+test('a displaced but valid box clears the group even when its separate quality gate fails', () => {
+  const r = rig();
+  r.ack(r.next());
+  r.see({ bbox: JUMPED_BOX, quality: { ok: false, offCenter: true } });
+  assert.equal(r.s.hint, 'TRACK_BROKEN');
+  assert.deepEqual(r.s.frames, []);
+});
+
+for (const action of ['TURN_LEFT', 'TURN_RIGHT']) {
+  test(`normal ${action} turn and return preserve continuity across all three stages`, () => {
+    const r = rig({ action, p: policy(3, 500, 3) });
+    let index = 0;
+    const epoch = r.s.epoch;
+    for (; r.s.status !== 'READY' && index < 40; index++) {
+      const sign = action === 'TURN_LEFT' ? 1 : -1;
+      const turned = r.s.stage === 'TURN';
+      const dx = turned ? sign * 0.03 : 0;
+      const bbox = { ...CENTER_BOX, x: CENTER_BOX.x + dx + 0.005 * Math.sin(index), width: turned ? 0.29 : 0.32 };
+      const job = r.see({ bbox });
+      if (job) r.ack(job);
+      assert.equal(r.s.epoch, epoch);
+    }
+    assert.equal(r.s.status, 'READY');
+    assert.deepEqual(r.s.frames.map(frame => frame.stage), ['FRONT', 'TURN', 'RETURN']);
+  });
+}
+
+test('stage switch resets EMA samples but preserves its bbox, and a track break produces no smoothed estimate', () => {
+  const f = createPoseSmoother();
+  let id = 0;
+  const update = (bbox, yaw, faceCount = 1, epoch = 1) => {
+    const frameId = ++id;
+    return f.update({ frameId, mediaTimeMs: frameId * 100, timestampMs: frameId * 100,
+      epoch, faceCount, bbox, rawPose: pose(yaw), quality: { ok: true } });
+  };
+  update(CENTER_BOX, 0);
+  assert.equal(update(CENTER_BOX, 10).smoothedPose.yaw, 3.5);
+  f.reset({ preserveTrack: true });
+  assert.equal(update(CENTER_BOX, 20).smoothedPose.yaw, 20);
+  assert.equal(update(null, 0, 0).smoothedPose, null);
+  const cut = update(JUMPED_BOX, 15);
+  assert.equal(cut.trackBroken, true);
+  assert.equal(cut.smoothedPose, null);
+  assert.equal(update(JUMPED_BOX, 28, 1, 2).smoothedPose.yaw, 28);
+  f.reset({ preserveTrack: true });
+  assert.equal(update(SCALED_BOX, 15, 1, 2).trackBroken, true);
+});
+
+test('missing or invalid single-face box cannot fill the stability window or replace the last valid anchor', () => {
+  const r = rig();
+  r.ack(r.next());
+  for (const bbox of [null, { ...CENTER_BOX, x: Number.NaN }, { ...CENTER_BOX, width: 0 }]) {
+    assert.equal(r.see({ bbox }), undefined);
+    assert.equal(r.s.hint, 'LOW_QUALITY');
+    assert.deepEqual(r.s.lastTrackBox, CENTER_BOX);
+    assert.equal(r.s.frames.length, 1);
+  }
+  r.see({ bbox: JUMPED_BOX });
+  assert.equal(r.s.hint, 'TRACK_BROKEN');
+  assert.deepEqual(r.s.frames, []);
 });
 
 test('after keeping frame one, a short same-stage oscillation only resets the next stability window', () => {

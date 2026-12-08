@@ -1,0 +1,104 @@
+# P2-D.4 同帧诊断与真机启停手册
+
+本轮仅交付离线准备：单脸几何连续性、回环诊断页与独立诊断进程。**未打开真实相机，未连接或启动 Azure，未下载或加载正式认证权重。** 主体、用途和传输路径未另获书面放行前，只运行合成夹具与自动化测试。正式检查点保持 `12 / 28 PASS（42.9%）`，`G0`–`G3` 保持 `BLOCKED`。
+
+## 开始前核对
+
+- 书面确认本次操作者、参与对象、用途、位置、传输与处理端、保留和销毁规则，并单独确认 D.2 的客户端资产可用于此次真机操作。D.2 原结论只覆盖本机回环、无相机合成验证。过去其他自测的批准不自动适用。境内真实人脸向香港 Azure 传输维持 `BLOCKED`，直至本次路径的书面准入和合规门槛齐备；否则保留纯离线流程，不建立隧道或打开相机。
+- 只使用已批准的本人测试对象及受控设备。排除旁观者、公开人脸集和真实人口数据；禁屏幕录制、自动云相册、浏览器同步、DevTools 网络保存和调试截图。双人复核 [D.2 客户端锁版](p2-d2-client-guide-assets-admission.md)、[P2-C 模型、清单与镜像哈希](p2-c-runtime-verification-evidence.md)，并核对本次诊断源码 SHA-256。服务器与公用入口、正式服务 `8870`、日志、模型目录隔离。不要改正式模型、阈值、错误码、健康检查或防火墙。
+- 令牌为至少 32 字符的独立随机 URL 安全值，通过经批准的秘密管理渠道交给操作员；和现有推理令牌分离。不写入历史、文件、命令文本、日志或浏览器。不共享含令牌的进程环境、Docker inspect 全量输出或网络取证。
+
+## 先在本机完成无相机复核
+
+从 `frontend/` 执行 `node tools/p2-d4-diagnostics/verify_d4_diagnostics.mjs`。脚本在两个临时回环端口启动 Python `--synthetic-fixture` 和 Node bridge；Windows 默认复用课程仓外 Python venv，也可设 `FACE_DIAG_PYTHON` 指向同样依赖的解释器。验收使用本机 Chrome、D.2 MediaPipe 0.10.35 CPU/WASM 和程序生成头像，Python 端是确定性假模型，不能验证真实 YuNet、SFace 或被动 PAD，不代表真机方向校准。CLI、自动化不启用 `--allow-camera`。
+
+| 实测（2026-12-08） | 目录与命令 | 结果 |
+| --- | --- | --- |
+| 前端回归 | `frontend/`：`npm.cmd run test:unit` | 265 通过（既有 257 + 新增 8），0 失败、0 跳过，退出 0 |
+| D.3 浏览器回归 | `frontend/`：`node tools/p2-d3-adaptive-capture/verify_prototype.mjs` | 8/8，20 张有序非镜像合成 JPEG，0 外联/相机/持久化，退出 0 |
+| Python 离线 | `services/face-auth/`：仓外 venv 的 `python -B -m pytest -q -p no:cacheprovider tests/test_p2_d4_diagnostics.py`；同一解释器复跑 `tests tools/p2_b2_convert/test_legacy_audit.py tools/p2_c_runtime tools/p2_d_self_test` | 专项 36、全套 463 通过，0 失败、0 跳过，均退出 0；一条 Starlette TestClient 依赖弃用警告 |
+| D.4 回环端到端 | `frontend/`：`node tools/p2-d4-diagnostics/verify_d4_diagnostics.mjs` | Chrome 158.0.8127.108，3/3 场景，52 个同源请求，0 外联/转发/浏览器令牌暴露/相机调用/持久化/页面异常；6 种不安全上游被拒，退出 0 |
+| 生产产物隔离 | `frontend/`：`npm.cmd run build -- --outDir D:/CodexTemp/p2-d4-dist-check` | Vite 8.1.3，2,501 模块，退出 0；无 D.3/D.4 工具入口、`.task` 或 `.wasm` |
+
+Chrome 的左转与右转流程各核对 6/6 张重新解码、重新推理、释放且字节与实际 multipart 一致的 JPEG。左转夹具五项 `PASS`；右转夹具顺序为 `PASS / FAIL / NOT_RUN / NOT_RUN / NOT_RUN`。独立断裂用例保留一帧后模拟单脸瞬移，`1 → 0` 清空，未上传且 Worker 已释放。该轮浏览器后台的 10 次连接试图被拒绝代理拦截，未转发。
+
+## 仅在获书面放行后：远端准备与本机隧道
+
+在 Windows PowerShell 5.1，从本仓库根运行。`ssh-keygen -F` 只查已存的固定记录；出现不一致或未知主机时停止。下例保持 Azure 主机现有防火墙，不开放额外公网端口。工具源码是唯一上传对象，不传模型、令牌或样本到源码目录。
+
+```powershell
+$diagHost = '20.247.49.90'
+$diagPeer = "azureuser@$diagHost"
+$diagKey = Join-Path $env:USERPROFILE '.ssh/yixun_azure_ed25519'
+$diagHosts = Join-Path $env:USERPROFILE '.ssh/known_hosts'
+$diagEd = @(ssh-keygen -F $diagHost -f $diagHosts | Where-Object { $_ -match ' ssh-ed25519 ' })
+if ($diagEd.Count -ne 1) { throw 'Unexpected Ed25519 records' }
+$stamp = $diagEd | ssh-keygen -lf -
+if ($LASTEXITCODE -ne 0 -or $stamp -notmatch '(^|\s)SHA256:Ap0EyLD8gSqbjC6f/bBFvLrOSzG4L1\+VMMnK5YvR978(\s|$)') { throw 'SSH fingerprint mismatch' }
+$diagSsh = @('-i',$diagKey,'-o','IdentitiesOnly=yes','-o','StrictHostKeyChecking=yes','-o','HostKeyAlgorithms=ssh-ed25519','-o',"UserKnownHostsFile=$diagHosts")
+ssh @diagSsh $diagPeer 'mkdir -p "$HOME/p2-d4-stage/tools" && mkdir -m 0755 "$HOME/p2-d4-stage/tools/p2_d4_diagnostics"'
+if ($LASTEXITCODE -ne 0) { throw 'Could not prepare tool-only stage' }
+$diagTools = @('__init__.py','diagnostic_evaluator.py','diag_server.py') | ForEach-Object { "services/face-auth/tools/p2_d4_diagnostics/$_" }
+scp @diagSsh @diagTools "${diagPeer}:p2-d4-stage/tools/p2_d4_diagnostics/"
+if ($LASTEXITCODE -ne 0) { throw 'Tool transfer failed' }
+ssh @diagSsh $diagPeer
+```
+
+在经严格核验的 Linux SSH 会话中启动一次性容器。先对三份 Python 源文件与 `models`/`manifest.json` 用 `sha256sum` 核对本轮交付和已验收 P2-C 的散列；检查 `8879` 不在监听。示例暂存目录已存在时，改用新批准的只含源码目录并同步替换下文路径，不覆盖旧目录。用已就绪镜像而非拉取新镜像；容器采用 host 网络只是为了将进程直接绑定宿主 `127.0.0.1:8879`，禁止以 `0.0.0.0` 或 Docker 公网端口发布代替。不要启动正式 `yixun-face-auth-p2-c` 容器。
+
+```bash
+test "$(hostname)" = yixun-face-auth || exit 1
+stage="$HOME/p2-d4-stage/tools/p2_d4_diagnostics"
+test -d "$stage" && test -z "$(ss -H -ltn 'sport = :8879')" || exit 1
+sha256sum "$stage"/*.py /opt/yixun/face-auth/models/{face_detection_yunet_2023mar.onnx,face_recognition_sface_2021dec.onnx,minifasnet_v1se.onnx,minifasnet_v2.onnx,manifest.json}
+# 核对后才继续。0555/0444 让容器无特权 UID 10001 只读访问工具。
+chmod 0555 "$stage" && chmod 0444 "$stage"/*.py || exit 1
+image=sha256:54d47d0d6ff95f1a9277114ab3f4545b1e69a55761eba903079fa3c3f31e594d
+docker image inspect --format '{{.Id}}' "$image" || exit 1
+read -r -s -p 'P2-D.4 temporary token: ' FACE_DIAG_TOKEN; printf '\n'
+export FACE_DIAG_TOKEN
+trap 'unset FACE_DIAG_TOKEN' EXIT
+docker run --rm --pull=never --name yixun-face-auth-p2-d4-diag --network host \
+  --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --user=10001:10001 \
+  --cpus=2 --memory=1536m --memory-swap=1536m --pids-limit=128 \
+  --tmpfs /tmp:rw,noexec,nosuid,nodev,size=32m --log-driver=none \
+  -v "$stage:/srv/face-auth/tools/p2_d4_diagnostics:ro" \
+  -v /opt/yixun/face-auth/models:/models:ro \
+  -e FACE_DIAG_TOKEN -e FACE_DIAG_ALLOW_ISOLATED_MODELS=1 \
+  -e FACE_DIAG_MODEL_DIR=/models -e FACE_DIAG_MANIFEST_PATH=/models/manifest.json \
+  "$image" python -B -m tools.p2_d4_diagnostics.diag_server --host 127.0.0.1 --port 8879
+unset FACE_DIAG_TOKEN
+```
+
+保持诊断进程前台运行，在第二个已用上述指纹步骤校验的本机 PowerShell 窗口建立独立隧道。核查本地 8879 仅由这条 SSH 进程在 `127.0.0.1` 监听，不使用 `-g`。远端 `ss` 只能发现诊断监听 `127.0.0.1:8879`；其他服务不得因此改变。
+
+```powershell
+ssh @diagSsh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8879:127.0.0.1:8879 $diagPeer
+```
+
+在第三个本机 PowerShell 窗口，从项目根启动 bridge。令牌在本机桥接进程存活时留在环境与进程内存；退出后取消该环境变量，不承诺擦除运行时不可变字符串的底层副本。
+
+```powershell
+$diagSecret = Read-Host '本次 P2-D.4 临时令牌' -AsSecureString
+$env:FACE_DIAG_TOKEN = ([pscredential]::new('p2-d4', $diagSecret)).GetNetworkCredential().Password
+try { node frontend/tools/p2-d4-diagnostics/diag-bridge-server.mjs --port 8766 --allow-camera --upstream http://127.0.0.1:8879 }
+finally { Remove-Item Env:FACE_DIAG_TOKEN -ErrorAction SilentlyContinue; $diagSecret.Dispose() }
+```
+
+访问 `http://127.0.0.1:8766/`。先确认空间内只有获准本人，再勾选已书面放行并手动点击「开启真实摄像头」，允许浏览器一次性权限。桥接须验证上游为 `ISOLATED_MODELS` 才会启动真实帧源；`--allow-camera` 只打开技术权限，不是书面准入。按取景提示正视、向自身指定侧轻转、回正；完成即停轨道。确认前可以重拍或取消；真机重拍须再次手动开启相机。
+
+## 同帧记录与结束条件
+
+采集 Worker 在完成取样时关闭。提交时，使用同一锁版实现的新 Worker，将每张**已经编码且将要上传的同一个非镜像 Blob**重新解码并逐张推理，随后关闭 ImageBitmap 和 Worker。客户端 `frameIndex`、尺寸、字节数、脸数、框、原始姿态、质量码和阶段只在本页临时显示并随同次请求送达。Python 独立进程核对行序、实际尺寸与字节数并基于上传 JPEG 评估门禁，只回传状态、类别、序号及汇总，没有原图、关键点或 128 维向量。
+
+| 轮次匿名编号 | 物理动作 | 左右/阶段/脸数对照 | quality / directionAndAction / continuity / passivePad / alignmentAndEmbedding | 结论或硬停 |
+| --- | --- | --- | --- | --- |
+| （空白） | 正脸 → `TURN_LEFT` → 回正 | （只记一致计数与类别） | （`PASS` / `FAIL` / `NOT_RUN`） | （空白） |
+| （空白） | 正脸 → `TURN_RIGHT` → 回正 | （只记一致计数与类别） | （`PASS` / `FAIL` / `NOT_RUN`） | （空白） |
+
+采集前另行冻结允许次数、动作顺序及硬停规则。若方向、质量、脸数、尺寸或阶段不一致，记录类别并按预注册规则停止，不修改生产阈值、不反复试到通过。早停后的 `NOT_RUN` 不能当作失败，`LIVENESS_FAILED` 不能直接归因给 yaw 映射或 PAD。MediaPipe 矩阵角和 YuNet 几何代理量也不能直接比较为相同角度。只保存经授权的脱敏汇总，不保存页面逐帧坐标、姿态向量、图像或 HAR。连续性框跟踪是采集体验和换脸风险提示，不能验证同一身份。
+
+1. 点击「取消 / 清除」，关页，核对相机指示灯熄灭，撤销本次站点相机权限；不要保存页面、截图或网络记录。若关闭期间已有请求在途，取消浏览器等待不等于远端操作回滚，须先确认远端进程退出。
+2. 停 bridge 并确认本机 `8766` 无监听；`Ctrl+C` 终止该 SSH 转发，核对 `Get-NetTCPConnection -State Listen -LocalPort 8766,8879 -ErrorAction SilentlyContinue` 无输出（测试启动前应已确认这两端口未被其他进程占用）。退出令牌环境所在终端。
+3. 停远端**独立**诊断容器；若前台未响应，从另一条严格 SSH 会话执行 `docker stop yixun-face-auth-p2-d4-diag`（`--rm` 只清理该临时容器）。在停止前可只读核对 `docker diff` 无受写文件，`docker exec ... find /tmp -type f` 无文件；已禁容器日志持久化，不转储内存。停后核对 `docker ps -a --filter name=^/yixun-face-auth-p2-d4-diag$` 无记录、`ss -H -ltn 'sport = :8879'` 无输出；模型/清单只读散列与启动前一致，源码暂存目录没有样本，正式服务状态未变。
+4. 净核时只保存监听/轨道/文件是否释放等脱敏结果，发现任何临时数据或残留先隔离、记录并按书面销毁规程处理。不要清理用途不明的文件；是否停止 Azure VM 由单独授权决定。

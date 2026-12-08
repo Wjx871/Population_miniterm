@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>P2-D.4 同帧诊断</title>
+  <link rel="stylesheet" href="/diag.css">
+</head>
+<body>
+  <main>
+    <h1>P2-D.4 同帧诊断</h1>
+    <p>仅本机回环。默认使用程序生成的头像；真实采集需独立书面放行。</p>
+    <fieldset>
+      <legend>采集</legend>
+      <label>动作 <select id="action"><option value="TURN_LEFT">向自己的左侧</option><option value="TURN_RIGHT">向自己的右侧</option></select></label>
+      <label>合成场景 <select id="scenario"><option value="normal">正常</option><option value="track-break">单脸瞬移后恢复</option></select></label>
+      <button type="button" id="start">开始合成采集</button>
+      <button type="button" id="cancel" disabled>取消 / 清除</button>
+      <button type="button" id="password" disabled>切回密码</button>
+      <div id="camera-controls" hidden>
+        <label><input id="approval" type="checkbox"> 本次本人采集、处理地点和传输路径已经书面放行</label>
+        <button type="button" id="camera" disabled>开启真实摄像头</button>
+      </div>
+    </fieldset>
+    <p>状态：<strong id="state">IDLE</strong> · 进度：<output id="progress" data-count="0">0 / 0</output></p>
+    <p id="hint" role="status">请选择动作。</p>
+    <p id="upstream" aria-live="polite"></p>
+    <div id="viewfinder" aria-label="镜像预览与椭圆取景框">
+      <canvas id="canvas" width="640" height="480" aria-label="合成预览"></canvas>
+      <video id="video" muted playsinline hidden aria-label="相机预览"></video>
+    </div>
+    <section id="confirmation" hidden>
+      <p>预览仅保存在内存。确认后会重新解码并分析每一张最终 JPEG，再把同一组 JPEG 送往诊断服务。</p>
+      <img id="preview" alt="本次正脸预览" width="240" height="180">
+      <button type="button" id="recapture">本地重拍</button>
+      <button type="button" id="confirm">复核并提交诊断</button>
+    </section>
+    <section aria-label="诊断对照">
+      <h2>客户端：编码后 JPEG 同帧复核</h2>
+      <pre id="client-summary"></pre>
+      <h2>服务端：子门禁与逐帧对照</h2>
+      <pre id="result" aria-live="polite"></pre>
+    </section>
+  </main>
+  <script type="module" src="/diag-app.mjs"></script>
+</body>
+</html>

@@ -4,7 +4,7 @@ import { CANDIDATE_CAPTURE_CONFIG } from './candidate-config.js';
 /** @typedef {{x:number,y:number,width:number,height:number}} FaceBox Normalized, unmirrored source coordinates. */
 /** @typedef {{ok:boolean,code:string,brightness:number|null,blurVar:number|null,tooClose:boolean,tooFar:boolean,outOfBounds:boolean,offCenter:boolean}} PoseQuality */
 /** @typedef {{frameId:number,epoch:number,mediaTimeMs:number,timestampMs:number,source:CanvasImageSource}} PoseFrame */
-/** @typedef {{frameId:number,epoch:number,mediaTimeMs:number,timestampMs:number,faceCount:number,bbox:FaceBox|null,quality:PoseQuality,rawPose:Pose|null,smoothedPose:Pose|null,adapterKind:'synthetic'|'mediapipe-worker'}} PoseObservation */
+/** @typedef {{frameId:number,epoch:number,mediaTimeMs:number,timestampMs:number,faceCount:number,bbox:FaceBox|null,quality:PoseQuality,rawPose:Pose|null,smoothedPose:Pose|null,trackBroken?:boolean,adapterKind:'synthetic'|'mediapipe-worker'}} PoseObservation */
 /** @typedef {{faceCount?:number,bbox?:FaceBox|null,quality?:Partial<PoseQuality>,rawPose?:Pose|null}} PoseSample */
 /** @typedef {{analyze:(frame:PoseFrame)=>Promise<PoseObservation>,ready:()=>Promise<unknown>,dispose:()=>void|Promise<void>}} PoseAdapter */
 
@@ -14,40 +14,103 @@ const EMPTY_QUALITY = Object.freeze({
   tooClose: false, tooFar: false, outOfBounds: false, offCenter: false,
 });
 
+/** @param {FaceBox|null|undefined} box @returns {boolean} */
+export function isValidTrackBox(box) {
+  if (!box) return false;
+  const { x, y, width, height } = box;
+  return [x, y, width, height].every(Number.isFinite)
+    && x >= 0 && y >= 0 && width > 0 && height > 0 && x + width <= 1 && y + height <= 1;
+}
+
+/**
+ * Candidate image-space continuity only; a matching box cannot establish identity.
+ * @param {FaceBox|null} previous @param {FaceBox} next
+ * @param {{maxTrackCenterShiftRatio?:number,maxTrackScaleRatio?:number}} [limits]
+ */
+export function trackGeometryBroken(previous, next, {
+  maxTrackCenterShiftRatio = CANDIDATE_CAPTURE_CONFIG.maxTrackCenterShiftRatio,
+  maxTrackScaleRatio = CANDIDATE_CAPTURE_CONFIG.maxTrackScaleRatio,
+} = {}) {
+  if (!isValidTrackBox(previous) || !isValidTrackBox(next)) return false;
+  const centerXShift = (next.x - previous.x) + (next.width - previous.width) / 2;
+  const centerYShift = (next.y - previous.y) + (next.height - previous.height) / 2;
+  const shortestEdge = Math.min(previous.width, previous.height, next.width, next.height);
+  const largestScaleChange = Math.max(next.width / previous.width, previous.width / next.width,
+    next.height / previous.height, previous.height / next.height);
+  return Math.hypot(centerXShift, centerYShift) > maxTrackCenterShiftRatio * shortestEdge
+    || largestScaleChange > maxTrackScaleRatio;
+}
+
 /** External EMA for a continuous, correctly ordered single-face track. */
 export function createPoseSmoother({
   alpha = CANDIDATE_CAPTURE_CONFIG.emaAlpha,
   maxGapMs = CANDIDATE_CAPTURE_CONFIG.resultGapMs,
   maxAgeMs = CANDIDATE_CAPTURE_CONFIG.maxResultAgeMs,
+  faceLostMs = CANDIDATE_CAPTURE_CONFIG.faceLostMs,
+  maxTrackCenterShiftRatio = CANDIDATE_CAPTURE_CONFIG.maxTrackCenterShiftRatio,
+  maxTrackScaleRatio = CANDIDATE_CAPTURE_CONFIG.maxTrackScaleRatio,
 } = {}) {
   if (!(alpha > 0 && alpha <= 1) || !Number.isFinite(maxGapMs) || maxGapMs <= 0
-    || !Number.isFinite(maxAgeMs) || maxAgeMs <= 0) {
+    || !Number.isFinite(maxAgeMs) || maxAgeMs <= 0 || !Number.isFinite(faceLostMs) || faceLostMs <= 0
+    || !Number.isFinite(maxTrackCenterShiftRatio) || maxTrackCenterShiftRatio <= 0
+    || !Number.isFinite(maxTrackScaleRatio) || maxTrackScaleRatio <= 1) {
     throw new TypeError('INVALID_POSE_SMOOTHER_CONFIG');
   }
   let last = null;
   let previous = null;
+  let lastTrackBox = null;
+  let faceLostSinceMs = null;
+  const clearTrack = () => { previous = lastTrackBox = faceLostSinceMs = null; };
   return {
-    reset() { last = previous = null; },
+    /** @param {{preserveTrack?:boolean}} [options] */
+    reset({ preserveTrack = false } = {}) {
+      if (preserveTrack) previous = null;
+      else { last = null; clearTrack(); }
+    },
     /** @param {PoseObservation} observation @param {number} [nowMs] Monotonic observation receipt time. */
     update(observation, nowMs = observation.timestampMs) {
-      const { rawPose, faceCount, quality, epoch, frameId, mediaTimeMs, timestampMs } = observation;
-      const rejected = () => ({ ...observation, smoothedPose: null });
+      const { rawPose, faceCount, quality, epoch, frameId, mediaTimeMs, timestampMs, bbox } = observation;
+      const rejected = (trackBroken = false) => ({ ...observation, smoothedPose: null, trackBroken });
       if (![frameId, epoch, mediaTimeMs, timestampMs, nowMs].every(Number.isFinite)) { previous = null; return rejected(); }
       if (last && (epoch < last.epoch || (last.epoch === epoch && (frameId <= last.frameId
         || mediaTimeMs <= last.mediaTimeMs || timestampMs <= last.timestampMs)))) {
         return rejected();
       }
-      last = { frameId, epoch, mediaTimeMs, timestampMs };
-      if (faceCount !== 1 || quality?.ok !== true || !finitePose(rawPose) || nowMs < timestampMs || nowMs - timestampMs > maxAgeMs) {
+      if (last && (epoch !== last.epoch || timestampMs - last.timestampMs > maxGapMs
+        || mediaTimeMs - last.mediaTimeMs > maxGapMs || nowMs - timestampMs > maxGapMs)) clearTrack();
+      if (nowMs < timestampMs || nowMs - timestampMs > maxAgeMs) {
         previous = null;
         return rejected();
       }
+      last = { frameId, epoch, mediaTimeMs, timestampMs };
+      if (faceCount > 1) { clearTrack(); return rejected(); }
+      if (faceLostSinceMs !== null && nowMs - faceLostSinceMs >= faceLostMs) clearTrack();
+      if (faceCount === 0) {
+        faceLostSinceMs ??= nowMs;
+        previous = null;
+        return rejected();
+      }
+      faceLostSinceMs = null;
+      if (faceCount !== 1 || !isValidTrackBox(bbox)) {
+        previous = null;
+        return rejected();
+      }
+      if (trackGeometryBroken(lastTrackBox, bbox, { maxTrackCenterShiftRatio, maxTrackScaleRatio })) {
+        clearTrack();
+        return rejected(true);
+      }
+      if (quality?.ok !== true || !finitePose(rawPose)) {
+        previous = null;
+        return rejected();
+      }
+      const { x, y, width, height } = bbox;
+      lastTrackBox = { x, y, width, height };
       const continuous = previous?.epoch === epoch && timestampMs - previous.timestampMs <= maxGapMs
         && mediaTimeMs - previous.mediaTimeMs <= maxGapMs;
       const blend = axis => previous.pose[axis] + alpha * (rawPose[axis] - previous.pose[axis]);
       const pose = continuous ? { yaw: blend('yaw'), pitch: blend('pitch'), roll: blend('roll') } : { ...rawPose };
       previous = { frameId, epoch, mediaTimeMs, timestampMs, pose };
-      return { ...observation, smoothedPose: { ...pose } };
+      return { ...observation, smoothedPose: { ...pose }, trackBroken: false };
     },
   };
 }
@@ -90,7 +153,8 @@ function observationFor(frame, adapterKind, result = {}) {
  * @param {{observe?:(frame:PoseFrame)=>PoseSample|Promise<PoseSample>,delayMs?:number|((frame:PoseFrame)=>number)}} [options]
  * @returns {PoseAdapter}
  */
-export function createSyntheticPoseAdapter({ observe = () => ({ rawPose: { yaw: 0, pitch: 0, roll: 0 } }), delayMs = 0 } = {}) {
+export function createSyntheticPoseAdapter({ observe = () => ({ rawPose: { yaw: 0, pitch: 0, roll: 0 },
+  bbox: { x: 0.32, y: 0.26, width: 0.36, height: 0.48 } }), delayMs = 0 } = {}) {
   let closed = false;
   const timers = new Map();
   return {

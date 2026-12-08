@@ -1,5 +1,6 @@
 import { CANDIDATE_CAPTURE_CONFIG } from './candidate-config.js';
 import { validateJpegBudget } from './jpeg-budget.js';
+import { isValidTrackBox, trackGeometryBroken } from './pose-adapter.js';
 
 /** @typedef {'ENROLL'|'UPDATE'|'LOGIN'} CapturePurpose */
 /** @typedef {'FRONT'|'TURN'|'RETURN'} CaptureStage */
@@ -45,7 +46,7 @@ export function createCaptureState(config = CANDIDATE_CAPTURE_CONFIG) {
     status: 'IDLE', config, epoch: 0, nowMs: -Infinity, challenge: null, policy: null, quotas: null,
     username: undefined, stage: 'FRONT', stageSinceMs: null, progressAtMs: null, captureUntilMs: null,
     deadlineMs: null, frames: [], pending: null, lastObservation: null, lastKeptAtMs: null,
-    faceLostSinceMs: null, stable: null, hint: 'IDLE', attention: null, submitted: false, result: null,
+    faceLostSinceMs: null, lastTrackBox: null, stable: null, hint: 'IDLE', attention: null, submitted: false, result: null,
   };
 }
 
@@ -54,13 +55,13 @@ const effect = (type, data) => ({ type, ...data });
 
 function terminate(s, status, hint) {
   return transition({ ...s, status, hint, attention: null, epoch: s.epoch + 1, frames: [], pending: null,
-    stable: null, lastObservation: null, faceLostSinceMs: null, result: null, challenge: null, username: undefined },
+    stable: null, lastObservation: null, faceLostSinceMs: null, lastTrackBox: null, result: null, challenge: null, username: undefined },
   effect('STOP_CAPTURE_RESOURCES'), effect('CLEAR_PREVIEW'), ...(s.submitted ? [effect('ABORT_SUBMISSION')] : []));
 }
 
 function resetGroup(s, now, hint, restartSource = false) {
   return transition({ ...s, status: 'WAIT_SINGLE', stage: 'FRONT', epoch: s.epoch + 1, frames: [], pending: null,
-    stable: null, lastObservation: null, lastKeptAtMs: null, faceLostSinceMs: null, stageSinceMs: now,
+    stable: null, lastObservation: null, lastKeptAtMs: null, faceLostSinceMs: null, lastTrackBox: null, stageSinceMs: now,
     progressAtMs: now, attention: null, hint },
   effect('CLEAR_PREVIEW'), effect('RESET_SMOOTHER'), ...(restartSource ? [effect('START_CAPTURE_RESOURCES')] : []));
 }
@@ -121,21 +122,27 @@ function observe(s, o, now) {
     return resetGroup(s, now, 'ANALYSIS_GAP');
   }
   if (o.faceCount > 1) return resetGroup(s, now, 'MULTIPLE_FACES');
-  if (now - o.timestampMs > c.maxResultAgeMs) return transition({ ...s, stable: null, pending: null }, effect('RESET_SMOOTHER'));
+  if (now - o.timestampMs > c.maxResultAgeMs) {
+    return transition({ ...s, stable: null, pending: null }, effect('RESET_SMOOTHER', { preserveTrack: true }));
+  }
   s = { ...s, lastObservation: { frameId: o.frameId, mediaTimeMs: o.mediaTimeMs, timestampMs: o.timestampMs } };
   if (o.faceCount === 0) {
     const faceLostSinceMs = s.faceLostSinceMs ?? now;
     if (now - faceLostSinceMs >= c.faceLostMs) return resetGroup(s, now, 'FACE_LOST');
     return transition({ ...s, faceLostSinceMs, stable: null, pending: null, hint: 'NO_FACE' });
   }
+  if (s.faceLostSinceMs !== null && now - s.faceLostSinceMs >= c.faceLostMs) return resetGroup(s, now, 'FACE_LOST');
   s = { ...s, faceLostSinceMs: null };
   const stage = s.stage;
   const resetWindow = (hint) => transition({ ...s, status: displayedStatus(stage, false), stable: null, pending: null, hint });
+  if (trackGeometryBroken(s.lastTrackBox, o.bbox, c)) return resetGroup(s, now, 'TRACK_BROKEN');
   if (o.quality?.ok !== true) return resetWindow(qualityHint(o.quality));
   const raw = o.rawPose;
   const smooth = o.smoothedPose;
   const direction = c.yawSignForTurnLeft * (s.challenge.action === 'TURN_LEFT' ? 1 : -1);
-  if (!finitePose(raw)) return resetWindow('LOW_QUALITY');
+  if (!finitePose(raw) || !isValidTrackBox(o.bbox)) return resetWindow('LOW_QUALITY');
+  const { x, y, width, height } = o.bbox;
+  s = { ...s, lastTrackBox: { x, y, width, height } };
   if (stage === 'TURN' && direction * raw.yaw <= -c.reverseYawLimit) {
     return resetGroup(s, now, s.challenge.action === 'TURN_LEFT' ? 'WRONG_LEFT' : 'WRONG_RIGHT');
   }
@@ -173,13 +180,13 @@ function finishEncoding(s, e) {
   }
   const updated = { ...s, frames, pending: null, lastKeptAtMs: p.timestampMs, progressAtMs: s.nowMs, attention: null };
   if (frames.length === s.policy.targetFrames) {
-    const ready = { ...updated, status: 'READY', hint: 'READY', stable: null, lastObservation: null };
+    const ready = { ...updated, status: 'READY', hint: 'READY', stable: null, lastObservation: null, lastTrackBox: null };
     return transition(ready, effect('STOP_CAPTURE_RESOURCES'), effect('ADVANCE_READY', { epoch: s.epoch }));
   }
   if (frames.filter((f) => f.stage === p.stage).length === s.quotas[p.stage]) {
     const stage = STAGES[STAGES.indexOf(p.stage) + 1];
     return transition({ ...updated, status: displayedStatus(stage, false), stage, stable: null, stageSinceMs: s.nowMs,
-      hint: captureHint(stage, s.challenge.action) }, effect('RESET_SMOOTHER'));
+      hint: captureHint(stage, s.challenge.action) }, effect('RESET_SMOOTHER', { preserveTrack: true }));
   }
   return transition(updated);
 }

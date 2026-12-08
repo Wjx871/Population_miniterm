@@ -1,5 +1,5 @@
 // CANDIDATE / UNCALIBRATED (PENDING D.4). Guidance only, never server policy.
-export const GUIDE_CONFIG_VERSION = 'p2-d3-guide-candidate-v1';
+export const GUIDE_CONFIG_VERSION = 'p2-d4-guide-candidate-v1';
 
 export const CANDIDATE_CAPTURE_CONFIG = Object.freeze({
   analysisHz: 10,
@@ -28,6 +28,8 @@ export const CANDIDATE_CAPTURE_CONFIG = Object.freeze({
   resultGapMs: 330,
   maxResultAgeMs: 250,
   faceLostMs: 850,
+  maxTrackCenterShiftRatio: 0.45,
+  maxTrackScaleRatio: 1.50,
   noProgressMs: 8_000,
   stageSoftLimitMs: 18_000,
   captureBudgetMs: 40_000,
