@@ -5,7 +5,8 @@ import { createConnection } from 'node:net';
 import { test } from 'node:test';
 import { CSP, safeStaticPath, selectEncoding, startServer } from './static_harness_server.mjs';
 import { assertExternalRoot, safeRelativePath, validateManifest, verifyBytes } from './fetch_and_verify_assets.mjs';
-import { rejectProxy } from './run_p2_d2_verification.mjs';
+import { evaluateBrowserEntry, evaluateReport, evaluateSoakResult, isPerformanceCandidate,
+  PERFORMANCE_CANDIDATE_THRESHOLDS, rejectProxy } from './run_p2_d2_verification.mjs';
 
 const root = new URL('.', import.meta.url);
 const raw = await readFile(new URL('manifest.lock.json', root));
@@ -47,6 +48,22 @@ test('browser asset mapping is unique, exact same-origin and excludes auth weigh
   assert.ok(names.has('/assets/mediapipe/face_landmarker.task'));
   assert.ok([...names].some(name => name.endsWith('.wasm')));
   assert.ok([...names].some(name => name.endsWith('.mjs') || name.endsWith('.js')));
+});
+
+test('Classic and Module Workers use the locked ESM entry; Classic SIMD totals 15,371,250 B', async () => {
+  const prefix = '/assets/mediapipe/';
+  const minimum = ['vision_bundle.mjs', 'wasm/vision_wasm_internal.js',
+    'wasm/vision_wasm_internal.wasm', 'face_landmarker.task'].map((name) => prefix + name);
+  assert.deepEqual(manifest.runtimeSelection.classicSimdMinimum, minimum);
+  const deployed = new Map([manifest.model, ...manifest.files].map((entry) => [entry.deployPath, entry]));
+  assert.equal(minimum.reduce((total, entry) => total + deployed.get(entry).bytes, 0), 15371250);
+  assert.equal(deployed.get(prefix + 'vision_bundle.cjs').role, 'commonjs-alternate');
+  assert.equal(deployed.get(prefix + 'vision_bundle.mjs').role, 'esm-worker-entry');
+  for (const file of ['worker-classic.js', 'worker-module.mjs']) {
+    const source = await readFile(new URL('harness/' + file, root), 'utf8');
+    assert.ok(source.includes(prefix + 'vision_bundle.mjs'), file);
+    assert.doesNotMatch(source, /vision_bundle\.cjs/u, file);
+  }
 });
 
 test('static paths reject ambiguous URL and Windows path escapes', () => {
@@ -92,6 +109,148 @@ test('manifest validator rejects mutated sources, targets and archive inventory'
     mutate(lock);
     assert.throws(() => validateManifest(lock), /INVALID_/);
   }
+});
+
+test('manifest validator rejects legacy roles and incomplete or incorrect runtime selections', () => {
+  for (const [mutate, expected] of [
+    [lock => { lock.files.find((file) => file.archivePath.endsWith('/vision_bundle.cjs')).role = 'classic-worker-entry'; }, 'INVALID_ASSET_ROLE'],
+    [lock => { delete lock.files.find((file) => file.archivePath.endsWith('/vision_bundle.mjs')).role; }, 'INVALID_ASSET_ROLE'],
+    [lock => { lock.runtimeSelection.classicSimdMinimum[0] = '/assets/mediapipe/vision_bundle.cjs'; }, 'INVALID_RUNTIME_SELECTION'],
+    [lock => { lock.runtimeSelection.classicScalarCompatibility.reverse(); }, 'INVALID_RUNTIME_SELECTION'],
+    [lock => { lock.runtimeSelection.moduleSimdTest.pop(); }, 'INVALID_RUNTIME_SELECTION'],
+    [lock => { lock.runtimeSelection.moduleScalarArtifactPublished = true; }, 'INVALID_RUNTIME_SELECTION'],
+  ]) {
+    const lock = structuredClone(manifest);
+    mutate(lock);
+    assert.throws(() => validateManifest(lock), { message: expected });
+  }
+});
+
+function passingReport() {
+  const summary = (n, layerB = true) => ({
+    n, valid: n, label: layerB ? 'PROCEDURAL_3D_FACE_CASCADE' : 'NO_FACE_SMOKE_STAGE_2_NOT_EXERCISED',
+    validHz: 6, resultAgeMs: { p95: 250 }, queuePeak: 1, candidate: layerB,
+  });
+  const clean = () => ({
+    pageErrors: [],
+    network: { appOutsideOriginAttemptCount: 0, forwardedOutsideOriginCount: 0 },
+    policy: { page: [], worker: { count: 0, externalAttemptCount: 0, byDirective: {} } },
+  });
+  const close = { closed: true, terminated: true };
+  const cleanup = { closed: false, terminated: false };
+  const transfer = (n) => ({ ...clean(), layerA: summary(n, false), hotLayerA: summary(1, false) });
+  const delegate = (delegateUsed, fallbackReason) => ({
+    startup: { delegateUsed, fallbackReason }, noFace: summary(1, false), fullCascade: summary(3), close: { ...close },
+  });
+  const browser = {
+    encodings: { identity: { ...transfer(12), layerBSingle: summary(30), layerBDual: summary(30) },
+      gzip: transfer(1), br: transfer(1) },
+    workersAndDelegates: { ...clean(),
+      moduleWorker: { status: 'RUNNABLE', startup: { delegateUsed: 'CPU' }, observation: summary(1, false), close },
+      moduleLegacyGlue: { rejected: 'WORKER_INIT_FAILED' },
+      realGpuAttempt: delegate('GPU', null), deterministicFallback: delegate('CPU', 'GPU_UNAVAILABLE_INJECTED') },
+    assetFaults: Object.fromEntries(['missing', 'corrupt', 'no-wasm-policy'].map((kind) =>
+      [kind, { ...clean(), cleanup, fault: { kind, rejected: true, code: 'WORKER_INIT_FAILED', inferenceRefused: 'HARNESS_NOT_READY' } }])),
+  };
+  return {
+    options: { browsers: ['chrome', 'msedge'], soakSec: 600 },
+    browsers: { chrome: browser, msedge: structuredClone(browser) },
+    thermalSoak: { ...clean(), warmup: summary(12), close,
+      soak: { ...summary(3600), seconds: 600, attempted: 3600, errorCount: 0, invalidCount: 0,
+        sections: { first: { valid: 1200 }, middle: { valid: 1200 }, last: { valid: 1200 } } } },
+  };
+}
+
+test('browser and soak admission accepts a complete report at the exact candidate thresholds', () => {
+  const input = passingReport();
+  const report = evaluateReport(input);
+  assert.equal(report.status, 'PASS');
+  assert.deepEqual(report.admission, { functionalPassed: true, performanceCandidatePassed: true,
+    overallPassed: true, thresholds: PERFORMANCE_CANDIDATE_THRESHOLDS, reasons: [] });
+  assert.equal(report.browsers.chrome.status, 'PASS');
+  assert.equal(report.thermalSoak.status, 'PASS');
+  assert.equal(input.status, undefined);
+  assert.equal(input.browsers.chrome.admission, undefined);
+});
+
+test('Layer A remains ineligible even at 120 Hz and 4 ms result age', () => {
+  assert.equal(isPerformanceCandidate({ label: 'NO_FACE_SMOKE_STAGE_2_NOT_EXERCISED', n: 12,
+    valid: 12, validHz: 120, resultAgeMs: { p95: 4 }, queuePeak: 1 }), false);
+});
+
+for (const [name, change, reason] of [
+  ['single face frequency', raw => { raw.layerBSingle.validHz = 5.99; }, 'layerBSingle.validHz'],
+  ['dual face result age', raw => { raw.layerBDual.resultAgeMs.p95 = 250.1; }, 'layerBDual.resultAgeMs.p95'],
+  ['single face queue', raw => { raw.layerBSingle.queuePeak = 2; }, 'layerBSingle.queuePeak'],
+  ['nonfinite result age', raw => { raw.layerBSingle.resultAgeMs.p95 = NaN; }, 'layerBSingle.resultAgeMs.p95'],
+  ['nonfinite frequency', raw => { raw.layerBSingle.validHz = Infinity; }, 'layerBSingle.validHz'],
+  ['unset candidate flag', raw => { raw.layerBSingle.candidate = false; }, 'layerBSingle.candidate'],
+]) {
+  test(`browser rejects performance candidate: ${name}`, () => {
+    const input = passingReport();
+    const chrome = input.browsers.chrome;
+    change(chrome.encodings.identity);
+    const browser = evaluateBrowserEntry(chrome);
+    assert.equal(browser.status, 'PERFORMANCE_CANDIDATE_NOT_MET');
+    assert.deepEqual(browser.admission, { functionalPassed: true, performanceCandidatePassed: false, reasons: [reason] });
+    const report = evaluateReport(input);
+    assert.equal(report.status, 'PERFORMANCE_CANDIDATE_NOT_MET');
+    assert.equal(report.admission.overallPassed, false);
+    assert.deepEqual(report.admission.reasons, [`chrome.${reason}`]);
+  });
+}
+
+for (const [name, change] of [
+  ['validHz', soak => { soak.validHz = 5.99; }],
+  ['resultAgeMs.p95', soak => { soak.resultAgeMs.p95 = 250.1; }],
+  ['queuePeak', soak => { soak.queuePeak = 2; }],
+  ['candidate', soak => { soak.candidate = false; }],
+]) {
+  test(`soak rejects performance candidate: ${name}`, () => {
+    const input = passingReport();
+    change(input.thermalSoak.soak);
+    const verdict = evaluateSoakResult(input.thermalSoak, { requestedSoakSec: 600 });
+    assert.equal(verdict.status, 'PERFORMANCE_CANDIDATE_NOT_MET');
+    assert.deepEqual(verdict.admission, { functionalPassed: true, performanceCandidatePassed: false, reasons: [`soak.${name}`] });
+    const report = evaluateReport(input);
+    assert.equal(report.status, 'PERFORMANCE_CANDIDATE_NOT_MET');
+    assert.equal(report.thermalSoak.status, verdict.status);
+    assert.ok(report.admission.reasons.includes(`thermalSoak.soak.${name}`));
+  });
+}
+
+for (const [name, change, reason] of [
+  ['no-face result invalid', fallback => { fallback.noFace.valid = 0; }, 'noFace'],
+  ['full cascade missing', fallback => { delete fallback.fullCascade; }, 'fullCascade'],
+  ['only two valid cascade frames', fallback => { fallback.fullCascade.valid = 2; }, 'fullCascade'],
+  ['delegate was not CPU', fallback => { fallback.startup.delegateUsed = 'GPU'; }, 'delegateOrFallbackReason'],
+  ['reason missing', fallback => { delete fallback.startup.fallbackReason; }, 'delegateOrFallbackReason'],
+  ['worker was not terminated', fallback => { fallback.close.terminated = false; }, 'close'],
+]) {
+  test(`functional admission blocks invalid deterministic CPU fallback: ${name}`, () => {
+    const input = passingReport();
+    change(input.browsers.chrome.workersAndDelegates.deterministicFallback);
+    const report = evaluateReport(input);
+    assert.equal(report.status, 'BLOCKED');
+    assert.equal(report.browsers.chrome.status, 'BLOCKED');
+    assert.equal(report.admission.functionalPassed, false);
+    assert.equal(report.admission.performanceCandidatePassed, true);
+    assert.deepEqual(report.admission.reasons, [`chrome.deterministicFallback.${reason}`]);
+  });
+}
+
+test('functional admission also requires clean network, valid Module Worker smoke, and a complete soak', () => {
+  const input = passingReport();
+  input.browsers.chrome.encodings.gzip.network.appOutsideOriginAttemptCount = 1;
+  input.browsers.msedge.workersAndDelegates.moduleWorker.observation.valid = 0;
+  input.thermalSoak.soak.seconds = 599.9;
+  input.thermalSoak.soak.sections.middle.valid = 0;
+  const report = evaluateReport(input);
+  assert.equal(report.status, 'BLOCKED');
+  assert.equal(report.thermalSoak.status, 'BLOCKED');
+  assert.deepEqual(report.admission.reasons, [
+    'chrome.gzip.uncleanCase', 'msedge.moduleWorker.observationOrCleanup', 'thermalSoak.soak.duration', 'thermalSoak.soak.sections',
+  ]);
 });
 
 test('byte validation rejects both wrong length and same-length content changes', () => {

@@ -20,6 +20,19 @@ const RUNTIME_FILES = [
 ];
 const PACKAGE_FILES = [...RUNTIME_FILES, 'package.json', 'README.md', 'vision.d.ts',
   'vision_bundle.cjs.map', 'vision_bundle.mjs.map'];
+const ASSET_ROLES = new Map([
+  ['vision_bundle.cjs', 'commonjs-alternate'],
+  ['vision_bundle.mjs', 'esm-worker-entry'],
+  ...[['internal', 'classic-simd'], ['nosimd_internal', 'classic-scalar'], ['module_internal', 'module-simd']]
+    .flatMap(([tag, role]) => ['js', 'wasm'].map((ext) => [`wasm/vision_wasm_${tag}.${ext}`, role])),
+]);
+const RUNTIME_SELECTION = {
+  classicSimdMinimum: ['vision_bundle.mjs', 'wasm/vision_wasm_internal.js',
+    'wasm/vision_wasm_internal.wasm', 'face_landmarker.task'],
+  classicScalarCompatibility: ['wasm/vision_wasm_nosimd_internal.js', 'wasm/vision_wasm_nosimd_internal.wasm'],
+  moduleSimdTest: ['vision_bundle.mjs', 'wasm/vision_wasm_module_internal.js',
+    'wasm/vision_wasm_module_internal.wasm', 'face_landmarker.task'],
+};
 const MODEL_FILES = ['face_detector.tflite', 'face_landmarks_detector.tflite',
   'geometry_pipeline_metadata_landmarks.binarypb', 'face_blendshapes.tflite'];
 const TAR_LIMIT = 40 * 1024 * 1024;
@@ -87,6 +100,7 @@ export function validateManifest(lock) {
     throw new Error('INVALID_ASSET_INVENTORY');
   }
   const archiveNames = new Set(PACKAGE_FILES.map((name) => `package/${name}`));
+  const deployPaths = new Set([lock.model.deployPath]);
   for (const file of lock.files) {
     validFingerprint(file);
     if (!archiveNames.delete(safeRelativePath(file.archivePath)) ||
@@ -96,6 +110,18 @@ export function validateManifest(lock) {
     const name = file.archivePath.slice('package/'.length);
     const expectedPath = RUNTIME_FILES.includes(name) ? `${PREFIX}${name}` : null;
     if (file.deployPath !== expectedPath) throw new Error('INVALID_DEPLOY_PATH');
+    if (file.role !== (ASSET_ROLES.get(name) ?? 'evidence-only')) throw new Error('INVALID_ASSET_ROLE');
+    if (file.deployPath !== null) deployPaths.add(file.deployPath);
+  }
+  const selection = lock.runtimeSelection;
+  if (selection?.moduleScalarArtifactPublished !== false ||
+      Object.keys(selection).length !== Object.keys(RUNTIME_SELECTION).length + 1 ||
+      !Object.entries(RUNTIME_SELECTION).every(([key, files]) => {
+        const paths = selection[key];
+        return Array.isArray(paths) && paths.length === files.length
+          && files.every((name, index) => paths[index] === `${PREFIX}${name}` && deployPaths.has(paths[index]));
+      })) {
+    throw new Error('INVALID_RUNTIME_SELECTION');
   }
   if (lock.files.reduce((n, entry) => n + entry.bytes, 0) !== lock.tarball.registryUnpackedBytes) {
     throw new Error('INVALID_ASSET_INVENTORY');

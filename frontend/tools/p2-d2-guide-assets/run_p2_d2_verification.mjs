@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { mkdir, realpath, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
+import { isIP } from 'node:net';
 import { arch, cpus, platform, release, totalmem } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -13,6 +15,12 @@ const REPO_ROOT = fileURLToPath(new URL('../../../', import.meta.url));
 const SOAK_SAMPLE_SEC = 5;
 const LEAN_COUNT = 12;
 const FULL_COUNT = 30;
+export const PERFORMANCE_CANDIDATE_THRESHOLDS = Object.freeze({
+  minValidHz: 6, maxResultAgeP95Ms: 250, maxQueuePeak: 1,
+});
+const CASCADE_LABEL = 'PROCEDURAL_3D_FACE_CASCADE';
+const ENCODINGS = ['identity', 'gzip', 'br'];
+const FAULTS = ['missing', 'corrupt', 'no-wasm-policy'];
 
 /** @param {string[]} argv */
 export function parseArgs(argv) {
@@ -46,7 +54,8 @@ export function stats(numbers) {
 
 /** @param {URL} url */
 function authority(url) {
-  return { scheme: url.protocol, host: url.host };
+  const literal = isIP(url.hostname.replace(/^\[|\]$/gu, ''));
+  return { scheme: url.protocol, host: literal ? 'IP_LITERAL_REDACTED' : url.host };
 }
 
 /**
@@ -216,7 +225,7 @@ async function inBrowser(channel, encoding, options, run) {
     const pageErrors = [];
     page.on('pageerror', () => pageErrors.push('UNHANDLED_PAGE_ERROR'));
     page.on('crash', () => pageErrors.push('PAGE_CRASH'));
-    const result = { version, origin: site.origin };
+    const result = { version, originKind: 'loopback', originPort: Number(new URL(site.origin).port) };
     try {
       await run({ site, browser, page, cdp, cache, result, pageErrors });
     } catch (error) {
@@ -339,7 +348,7 @@ function correctResult(result, faceCount) {
       && matrix.length === 16 && matrix.finite === true)
     && Number.isFinite(result.detectionMs) && result.detectionMs >= 0
     && Number.isFinite(result.resultAgeMs) && result.resultAgeMs >= 0
-    && Number.isInteger(result.queuePeak) && result.queuePeak <= 1;
+    && Number.isInteger(result.queuePeak) && result.queuePeak >= 0;
 }
 
 /** @param {import('playwright').Page} page @param {'A'|'B'} layer @param {number} faces @param {number} n */
@@ -355,7 +364,7 @@ async function layerRun(page, layer, faces, n) {
   const valid = run.samples.filter((sample) => correctResult(sample, faces));
   const candidates = run.samples.every((sample) => Number.isFinite(sample.resultAgeMs) && Number.isInteger(sample.queuePeak));
   const summary = {
-    label: layer === 'A' ? 'NO_FACE_SMOKE_STAGE_2_NOT_EXERCISED' : 'PROCEDURAL_3D_FACE_CASCADE',
+    label: layer === 'A' ? 'NO_FACE_SMOKE_STAGE_2_NOT_EXERCISED' : CASCADE_LABEL,
     expectedFaceCount: faces, n, valid: valid.length, seconds: run.seconds,
     detectionMs: stats(valid.map((sample) => sample.detectionMs)),
     resultAgeMs: stats(valid.map((sample) => sample.resultAgeMs)),
@@ -364,8 +373,7 @@ async function layerRun(page, layer, faces, n) {
     observedFaceCounts: [...new Set(run.samples.map((sample) => sample.faceCount))],
     firstValidResult: valid[0] ?? null,
   };
-  summary.candidate = layer === 'B' && valid.length === n
-    && summary.validHz >= 6 && summary.resultAgeMs.p95 <= 250 && summary.queuePeak <= 1;
+  summary.candidate = isPerformanceCandidate(summary, { expectedCount: n });
   return summary;
 }
 
@@ -444,16 +452,20 @@ function workersAndDelegates(channel) {
     } finally {
       await browserSession.detach();
     }
+    let moduleStartup;
     try {
-      const startup = await init(page, { workerType: 'module' });
-      const observation = await layerRun(page, 'A', 0, 1);
-      result.moduleWorker = { status: 'RUNNABLE', startup, observation, close: await dispose(page) };
+      moduleStartup = await init(page, { workerType: 'module' });
     } catch (error) {
       result.moduleWorker = {
         status: 'INCOMPATIBLE_IN_TESTED_CONFIGURATION',
         code: concise(error),
         cleanup: await page.evaluate(() => globalThis.guideHarness.destroy()),
       };
+    }
+    if (moduleStartup) {
+      const observation = await layerRun(page, 'A', 0, 1);
+      result.moduleWorker = { status: 'RUNNABLE', startup: moduleStartup, observation, close: await dispose(page) };
+      assert.equal(observation.valid, 1, 'D2_MODULE_WORKER_SMOKE_FAILED');
     }
     let legacyModuleRejected;
     try {
@@ -475,9 +487,14 @@ function workersAndDelegates(channel) {
     const fallback = await init(page, { delegate: 'GPU', fallbackToCpu: true, simulateGpuUnavailable: true });
     assert.equal(fallback.delegateUsed, 'CPU', 'D2_GPU_FALLBACK_MUST_USE_CPU');
     assert.equal(fallback.fallbackReason, 'GPU_UNAVAILABLE_INJECTED', 'D2_EXPECTED_GPU_FAILURE_NOT_EXERCISED');
+    const fallbackNoFace = await layerRun(page, 'A', 0, 1);
+    assert.equal(fallbackNoFace.valid, 1, 'D2_CPU_FALLBACK_SMOKE_FAILED');
+    const fallbackFullCascade = await layerRun(page, 'B', 1, 3);
+    assert.equal(fallbackFullCascade.valid, 3, 'D2_CPU_FALLBACK_FULL_CASCADE_FAILED');
     result.deterministicFallback = {
       startup: fallback,
-      noFace: await layerRun(page, 'A', 0, 1),
+      noFace: fallbackNoFace,
+      fullCascade: fallbackFullCascade,
       close: await dispose(page),
     };
     result.mainThread = await page.evaluate(() => globalThis.p2D2Instrumentation);
@@ -558,7 +575,7 @@ function thermalSoak(channel, soakSec) {
               || matrix.length !== 16 || matrix.finite !== true
               || !Number.isFinite(sample.detectionMs) || sample.detectionMs < 0
               || !Number.isFinite(sample.resultAgeMs) || sample.resultAgeMs < 0
-              || !Number.isInteger(sample.queuePeak) || sample.queuePeak > 1) {
+              || !Number.isInteger(sample.queuePeak) || sample.queuePeak < 0) {
             invalidCount++;
             continue;
           }
@@ -615,7 +632,7 @@ function thermalSoak(channel, soakSec) {
       },
     };
     result.close = await dispose(page);
-    result.soak.candidate = result.soak.validHz >= 6 && result.soak.resultAgeMs.p95 <= 250 && run.queuePeak <= 1;
+    result.soak.candidate = isPerformanceCandidate(result.soak, { requireLayerB: false });
     assert(run.elapsedMs >= soakSec * 1000 && run.errorCount === 0 && run.invalidCount === 0
       && all.length === run.attempted && run.buckets.every((section) => section.length > 0),
     'SOAK_DID_NOT_COMPLETE_WITH_VALID_CASCADE');
@@ -630,16 +647,164 @@ async function recorded(run) {
 
 /** @param {object} result */
 function cleanNetwork(result) {
+  if (!result) return false;
   const policies = [result.policy, result.coldPolicy].filter(Boolean);
   const expectedFault = result.fault?.kind === 'no-wasm-policy';
   return result.network?.appOutsideOriginAttemptCount === 0
     && result.network?.forwardedOutsideOriginCount === 0
     && policies.length > 0
-    && policies.every((row) => row.worker?.externalAttemptCount === 0
+    && policies.every((row) => Array.isArray(row.page) && row.worker?.externalAttemptCount === 0
       && (expectedFault
         ? row.page.every((directive) => directive === 'script-src')
-          && Object.keys(row.worker.byDirective).every((directive) => directive === 'script-src')
+          && Object.keys(row.worker.byDirective ?? {}).every((directive) => directive === 'script-src')
         : row.page.length === 0 && row.worker.count === 0));
+}
+
+/** @param {any} summary @param {{expectedCount?:number, requireLayerB?:boolean}} options */
+function performanceReasons(summary, { expectedCount, requireLayerB = true } = {}) {
+  const reasons = [];
+  const { minValidHz, maxResultAgeP95Ms, maxQueuePeak } = PERFORMANCE_CANDIDATE_THRESHOLDS;
+  if (requireLayerB && summary?.label !== CASCADE_LABEL) reasons.push('layerBRequired');
+  if (!(Number.isInteger(summary?.valid) && summary.valid > 0)
+    || (expectedCount !== undefined && summary.valid !== expectedCount)
+    || (summary?.n !== undefined && summary.valid !== summary.n)
+    || (summary?.attempted !== undefined
+      && (summary.valid !== summary.attempted || summary.errorCount !== 0 || summary.invalidCount !== 0))
+    || (expectedCount === undefined && summary?.n === undefined && summary?.attempted === undefined)) {
+    reasons.push('validCount');
+  }
+  if (!(Number.isFinite(summary?.validHz) && summary.validHz >= minValidHz)) reasons.push('validHz');
+  if (!(Number.isFinite(summary?.resultAgeMs?.p95) && summary.resultAgeMs.p95 <= maxResultAgeP95Ms)) {
+    reasons.push('resultAgeMs.p95');
+  }
+  if (!(Number.isInteger(summary?.queuePeak) && summary.queuePeak >= 0 && summary.queuePeak <= maxQueuePeak)) {
+    reasons.push('queuePeak');
+  }
+  return reasons;
+}
+
+/** @param {any} summary @param {{expectedCount?:number, requireLayerB?:boolean}} [options] */
+export function isPerformanceCandidate(summary, options) {
+  return performanceReasons(summary, options).length === 0;
+}
+
+/** @param {any} item */
+const cleanCase = (item) => !item?.error && Array.isArray(item?.pageErrors)
+  && item.pageErrors.length === 0 && cleanNetwork(item);
+/** @param {any} close */
+const closed = (close) => close?.closed === true && close?.terminated === true;
+/** @param {any} close */
+const idle = (close) => close?.closed === false && close?.terminated === false;
+/** @param {any} summary @param {number} count */
+const hasFrames = (summary, count) => summary?.n === count && summary.valid === count;
+const initRejected = (code) => ['WORKER_INIT_FAILED', 'WORKER_LOAD_FAILED'].includes(code);
+
+function verdict(functionalReasons, candidateReasons) {
+  const functionalPassed = functionalReasons.length === 0;
+  const performanceCandidatePassed = candidateReasons.length === 0;
+  return {
+    status: !functionalPassed ? 'BLOCKED' : performanceCandidatePassed ? 'PASS' : 'PERFORMANCE_CANDIDATE_NOT_MET',
+    admission: { functionalPassed, performanceCandidatePassed, reasons: [...functionalReasons, ...candidateReasons] },
+  };
+}
+
+/** @param {any} entry @param {{fullCount?:number}} [options] */
+export function evaluateBrowserEntry(entry, { fullCount = FULL_COUNT } = {}) {
+  const functional = [];
+  const performance = [];
+  for (const encoding of ENCODINGS) {
+    const row = entry?.encodings?.[encoding];
+    if (!cleanCase(row)) functional.push(`${encoding}.uncleanCase`);
+    if (!hasFrames(row?.layerA, encoding === 'identity' ? LEAN_COUNT : 1) || !hasFrames(row?.hotLayerA, 1)) {
+      functional.push(`${encoding}.layerA`);
+    }
+  }
+  const raw = entry?.encodings?.identity;
+  for (const name of ['layerBSingle', 'layerBDual']) {
+    const summary = raw?.[name];
+    if (!hasFrames(summary, fullCount) || summary.label !== CASCADE_LABEL) functional.push(`${name}.fullCascade`);
+    performance.push(...performanceReasons(summary, { expectedCount: fullCount }).map((reason) => `${name}.${reason}`));
+    if (summary?.candidate !== true) performance.push(`${name}.candidate`);
+  }
+  const workers = entry?.workersAndDelegates;
+  if (!cleanCase(workers)) functional.push('workersAndDelegates.uncleanCase');
+  const module = workers?.moduleWorker;
+  const moduleOK = module?.status === 'RUNNABLE'
+    ? module.startup?.delegateUsed === 'CPU' && hasFrames(module.observation, 1) && closed(module.close)
+    : module?.status === 'INCOMPATIBLE_IN_TESTED_CONFIGURATION' && initRejected(module.code) && idle(module.cleanup);
+  if (!moduleOK) functional.push('moduleWorker.observationOrCleanup');
+  if (workers?.moduleLegacyGlue?.rejected !== 'WORKER_INIT_FAILED') functional.push('moduleLegacyGlue.rejection');
+
+  for (const name of ['realGpuAttempt', 'deterministicFallback']) {
+    const attempt = workers?.[name];
+    const used = attempt?.startup?.delegateUsed;
+    const reason = attempt?.startup?.fallbackReason;
+    const expectedStartup = name === 'deterministicFallback'
+      ? used === 'CPU' && reason === 'GPU_UNAVAILABLE_INJECTED'
+      : (used === 'GPU' && reason === null) || (used === 'CPU' && typeof reason === 'string' && reason.trim().length > 0);
+    if (!expectedStartup) functional.push(`${name}.delegateOrFallbackReason`);
+    if (!hasFrames(attempt?.noFace, 1)) functional.push(`${name}.noFace`);
+    if (!hasFrames(attempt?.fullCascade, 3) || attempt.fullCascade.label !== CASCADE_LABEL) {
+      functional.push(`${name}.fullCascade`);
+    }
+    if (!closed(attempt?.close)) functional.push(`${name}.close`);
+  }
+  for (const name of FAULTS) {
+    const row = entry?.assetFaults?.[name];
+    if (!cleanCase(row)) functional.push(`${name}.uncleanCase`);
+    if (row?.fault?.kind !== name || row.fault.rejected !== true || !initRejected(row.fault.code)
+      || row.fault.inferenceRefused !== 'HARNESS_NOT_READY' || !idle(row.cleanup)) {
+      functional.push(`${name}.failClosed`);
+    }
+  }
+  return verdict(functional, performance);
+}
+
+/** @param {any} thermalSoak @param {{requestedSoakSec?:number}} [options] */
+export function evaluateSoakResult(thermalSoak, { requestedSoakSec = thermalSoak?.soak?.requestedSeconds } = {}) {
+  const functional = [];
+  const soak = thermalSoak?.soak;
+  if (!cleanCase(thermalSoak)) functional.push('soak.uncleanCase');
+  if (!hasFrames(thermalSoak?.warmup, LEAN_COUNT)) functional.push('soak.warmup');
+  if (!(Number.isInteger(soak?.valid) && soak.valid > 0 && soak.valid === soak.attempted
+    && soak.errorCount === 0 && soak.invalidCount === 0)) functional.push('soak.validCountOrErrors');
+  if (!(Number.isFinite(requestedSoakSec) && requestedSoakSec > 0
+    && Number.isFinite(soak?.seconds) && soak.seconds >= requestedSoakSec)) functional.push('soak.duration');
+  if (!['first', 'middle', 'last'].every((name) => Number.isInteger(soak?.sections?.[name]?.valid)
+    && soak.sections[name].valid > 0)) functional.push('soak.sections');
+  if (!closed(thermalSoak?.close)) functional.push('soak.close');
+  const performance = performanceReasons(soak, { requireLayerB: false }).map((reason) => `soak.${reason}`);
+  if (soak?.candidate !== true) performance.push('soak.candidate');
+  return verdict(functional, performance);
+}
+
+/** Return a report with independent functional and performance verdicts. @param {any} report */
+export function evaluateReport(report) {
+  const channels = new Set([...Object.keys(report.browsers ?? {}), ...(report.options?.browsers ?? [])]);
+  const browsers = Object.fromEntries([...channels].map((name) => {
+    const entry = report.browsers?.[name];
+    return [name, { ...entry, ...evaluateBrowserEntry(entry) }];
+  }));
+  const thermalSoak = { ...report.thermalSoak,
+    ...evaluateSoakResult(report.thermalSoak, { requestedSoakSec: report.options?.soakSec }) };
+  const entries = [...Object.entries(browsers), ['thermalSoak', thermalSoak]];
+  const functionalPassed = channels.size > 0 && entries.every(([, entry]) => entry.admission.functionalPassed);
+  const performanceCandidatePassed = channels.size > 0 && entries.every(([, entry]) => entry.admission.performanceCandidatePassed);
+  const overallPassed = functionalPassed && performanceCandidatePassed;
+  return {
+    ...report, browsers, thermalSoak,
+    status: !functionalPassed ? 'BLOCKED' : overallPassed ? 'PASS' : 'PERFORMANCE_CANDIDATE_NOT_MET',
+    admission: { functionalPassed, performanceCandidatePassed, overallPassed, thresholds: PERFORMANCE_CANDIDATE_THRESHOLDS,
+      reasons: channels.size === 0 ? ['noBrowserEntries'] : entries.flatMap(([name, entry]) =>
+        entry.admission.reasons.map((reason) => `${name}.${reason}`)) },
+  };
+}
+
+/** @param {URL} source */
+async function fingerprint(source) {
+  const bytes = await readFile(source);
+  return { relativePath: path.relative(REPO_ROOT, fileURLToPath(source)).split(path.sep).join('/'),
+    bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') };
 }
 
 /** @param {string[]} argv */
@@ -655,10 +820,17 @@ export async function main(argv) {
   const canonicalReports = await realpath(directory);
   assert.equal(canonicalReports.toLowerCase(), directory.toLowerCase(), 'D2_REPORT_DIRECTORY_MUST_NOT_BE_A_LINK');
   const filename = path.join(directory, `verification-${new Date().toISOString().replaceAll(/[:.]/gu, '-')}-${process.pid}.json`);
+  const [runner, lock] = await Promise.all([
+    fingerprint(new URL(import.meta.url)), fingerprint(new URL('manifest.lock.json', import.meta.url)),
+  ]);
   const report = {
     round: 'P2-D.2',
     runtime: { os: platform(), build: release(), architecture: arch(), cpu: cpus()[0].model, logicalCpus: cpus().length, memoryBytes: totalmem(), node: process.version },
     options,
+    evidence: {
+      runnerScriptPath: runner.relativePath, runnerScriptBytes: runner.bytes, runnerScriptSha256: runner.sha256,
+      manifestLockPath: lock.relativePath, manifestLockBytes: lock.bytes, manifestLockSha256: lock.sha256,
+    },
     input: 'procedural-only; no camera, images from datasets, network image inputs or authentication models',
     methodology: {
       cache: 'same browser context reload; asset payload sums exclude response headers; same-origin request journal with real 304; CDP page cache visibility is supplemental',
@@ -668,45 +840,33 @@ export async function main(argv) {
     },
     browsers: {},
   };
-  let anyFailed = false;
   for (const channel of options.browsers) {
     const entry = report.browsers[channel] = { encodings: {} };
     process.stdout.write(`${channel}: raw cold/hot and Layer A/B\n`);
     entry.encodings.identity = await recorded(() => transfers(channel, 'identity'));
     if (entry.encodings.identity.error === 'BROWSER_CHANNEL_UNAVAILABLE') {
-      entry.status = 'NOT_RUN_CHANNEL_UNAVAILABLE';
-      anyFailed = true;
       continue;
     }
-    for (const encoding of ['gzip', 'br']) {
+    for (const encoding of ENCODINGS.slice(1)) {
       process.stdout.write(`${channel}: ${encoding} cold/hot\n`);
       entry.encodings[encoding] = await recorded(() => transfers(channel, encoding));
     }
     entry.workersAndDelegates = await recorded(() => workersAndDelegates(channel));
     entry.assetFaults = {};
-    for (const fault of ['missing', 'corrupt', 'no-wasm-policy']) entry.assetFaults[fault] = await recorded(() => assetFault(channel, fault));
-    const cases = [...Object.values(entry.encodings), entry.workersAndDelegates, ...Object.values(entry.assetFaults)];
-    const raw = entry.encodings.identity;
-    const functional = cases.every((item) => !item.error && !item.pageErrors?.length && cleanNetwork(item))
-      && Object.values(entry.encodings).every((item) => item.layerA?.valid === item.layerA?.n && item.hotLayerA?.valid === 1)
-      && raw.layerBSingle?.valid === FULL_COUNT && raw.layerBDual?.valid === FULL_COUNT;
-    entry.status = functional ? 'PASS' : 'BLOCKED';
-    if (!functional) anyFailed = true;
+    for (const fault of FAULTS) entry.assetFaults[fault] = await recorded(() => assetFault(channel, fault));
   }
   const eligible = options.browsers.find((channel) =>
     report.browsers[channel].encodings.identity.layerBSingle?.valid === FULL_COUNT);
   if (eligible) {
     process.stdout.write(`${eligible}: ${options.soakSec}s continuous valid Layer B soak\n`);
     report.thermalSoak = { channel: eligible, ...await recorded(() => thermalSoak(eligible, options.soakSec)) };
-    if (report.thermalSoak.error || !cleanNetwork(report.thermalSoak) || report.thermalSoak.pageErrors?.length) anyFailed = true;
   } else {
-    report.thermalSoak = { status: 'BLOCKED_NO_VALID_LAYER_B' };
-    anyFailed = true;
+    report.thermalSoak = { error: 'BLOCKED_NO_VALID_LAYER_B' };
   }
-  report.status = anyFailed ? 'BLOCKED' : 'PASS';
-  await writeFile(filename, `${JSON.stringify(report, null, 2)}\n`, { encoding: 'utf8', flag: 'wx' });
-  process.stdout.write(`${report.status}; report: ${filename}\n`);
-  return anyFailed ? 1 : 0;
+  const evaluated = evaluateReport(report);
+  await writeFile(filename, `${JSON.stringify(evaluated, null, 2)}\n`, { encoding: 'utf8', flag: 'wx' });
+  process.stdout.write(`${evaluated.status}; report: ${filename}\n`);
+  return evaluated.status === 'PASS' ? 0 : 1;
 }
 
 if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {

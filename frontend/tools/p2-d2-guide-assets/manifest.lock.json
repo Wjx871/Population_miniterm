@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "purpose": "P2-D.2 isolated procedural synthetic guidance only; no camera and no authentication decision",
-  "reviewedOn": "2026-12-07",
+  "reviewedOn": "2026-12-08",
   "assetStatus": "LOCAL_ISOLATED_VERIFICATION_ONLY",
   "siteDirectory": "site-0.10.35",
   "packageName": "@mediapipe/tasks-vision",
@@ -86,7 +86,7 @@
       "archivePath": "package/vision_bundle.cjs",
       "path": "sources/stable-0.10.35/package/vision_bundle.cjs",
       "deployPath": "/assets/mediapipe/vision_bundle.cjs",
-      "role": "classic-worker-entry",
+      "role": "commonjs-alternate",
       "bytes": 137566,
       "sha256": "7fba4f9807297e229371318df577e96fc9f1b3d93e79075e3798ade2fc790c9e"
     },
@@ -102,7 +102,7 @@
       "archivePath": "package/vision_bundle.mjs",
       "path": "sources/stable-0.10.35/package/vision_bundle.mjs",
       "deployPath": "/assets/mediapipe/vision_bundle.mjs",
-      "role": "esm-entry",
+      "role": "esm-worker-entry",
       "bytes": 136993,
       "sha256": "55d7ab624fbb70dcc5adc4ae6d7ea9cfcb569139d3dbfbf2b1deafcb966bc0fe"
     },
@@ -165,7 +165,7 @@
   ],
   "runtimeSelection": {
     "classicSimdMinimum": [
-      "/assets/mediapipe/vision_bundle.cjs",
+      "/assets/mediapipe/vision_bundle.mjs",
       "/assets/mediapipe/wasm/vision_wasm_internal.js",
       "/assets/mediapipe/wasm/vision_wasm_internal.wasm",
       "/assets/mediapipe/face_landmarker.task"
