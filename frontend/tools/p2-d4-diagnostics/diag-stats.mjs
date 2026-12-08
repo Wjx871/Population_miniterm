@@ -97,6 +97,7 @@ const STOP_REASON_ALLOWLIST = new Set([
   'CLIENT_TIMEOUT',
   'CLIENT_INTERRUPTED',
   'BRIDGE_INTERRUPTED',
+  'BRIDGE_SHUTDOWN',
   'UPSTREAM_UNREACHABLE',
   'UPSTREAM_PROTOCOL_ERROR',
   'BYSTANDER_OR_UNAUTHORIZED_SUBJECT',
@@ -104,6 +105,7 @@ const STOP_REASON_ALLOWLIST = new Set([
   'ASSET_INTEGRITY_MISMATCH',
   'EVIDENCE_WRITE_FAILED',
   'SESSION_EXPIRED',
+  'MAX_TRIALS_REACHED',
   'GATE_FAILED',
   'SAME_FRAME_DISAGREEMENT',
   'COMPLETED',
@@ -385,7 +387,7 @@ export function computeWorkbenchStats(trials, templateEvents = []) {
 function projectTemplateEvents(events) {
   return Array.isArray(events) ? events.filter((event) => event?.kind === 'TEMPLATE_CLEARED' && safeIso(event.timeUtc))
     .map((event) => ({ kind: 'TEMPLATE_CLEARED', timeUtc: safeIso(event.timeUtc),
-      reason: ['OPERATOR', 'SESSION_CLOSED', 'SESSION_EXPIRED', 'SECURITY_LOCK', 'BRIDGE_SHUTDOWN'].includes(event.reason)
+      reason: ['OPERATOR', 'SESSION_CLOSED', 'SESSION_EXPIRED', 'MAX_TRIALS_REACHED', 'SECURITY_LOCK', 'BRIDGE_SHUTDOWN'].includes(event.reason)
         ? event.reason : null })) : [];
 }
 

@@ -156,6 +156,14 @@ let allowCamera = false;
 let calibration = null;
 let workbench = null;
 let upstreamGate = { inFlight: 0, busy: false, recoveryRequired: false, lastFaultCode: null };
+let operatorScope = null;
+let bridgeSecurityLocked = false;
+let bridgeShuttingDown = false;
+let sessionAuthorityUnavailable = false;
+let sessionOperation = null;
+let expiryRefreshSessionId = null;
+let exploratoryPreview = null;
+let exploratoryPreviewError = null;
 let preregHistory = { stats: computeWorkbenchStats([]), trials: [] };
 let evidenceId = null;
 let lastHealth = null;
@@ -214,9 +222,51 @@ function canStartIdentityTrial(testType) {
 
 function isSessionLocked() {
   if (isExploratory()) {
-    return !!workbench && workbench.status !== 'ACTIVE';
+    return workbench?.status !== 'ACTIVE' || exploratorySessionExpired() || bridgeSecurityLocked || bridgeShuttingDown;
   }
   return !!calibration?.stopped;
+}
+
+function exploratorySessionExpired() {
+  return Date.parse(workbench?.expiresAtUtc) <= Date.now();
+}
+
+function upstreamUnavailable() {
+  return upstreamGate.busy === true || upstreamGate.recoveryRequired === true
+    || upstreamGate.remoteCompletionUnverified === true || sessionAuthorityUnavailable;
+}
+
+function canRenewSession() {
+  const ordinaryEnd = ['CLOSED', 'EXPIRED'].includes(workbench?.status)
+    || (workbench?.status === 'LOCKED' && workbench.lockReason === 'MAX_TRIALS_REACHED');
+  return isExploratory() && ordinaryEnd && !bridgeSecurityLocked && !bridgeShuttingDown
+    && !SECURITY_LOCK_REASONS.has(workbench?.lockReason) && !upstreamUnavailable()
+    && !disposed && !sessionOperation && !pendingAbort && !trialBusy();
+}
+
+function cameraScopeConfirmed() {
+  return operatorScope?.subjectScope === 'SELF_ONLY' && operatorScope.confirmed === true;
+}
+
+function canUseExploratoryCamera() {
+  return isExploratory() && allowCamera && cameraScopeConfirmed() && hasCapturePanel() && !document.hidden
+    && !disposed && !sessionOperation && !isSessionLocked() && !upstreamUnavailable();
+}
+
+function sessionSettings(report = false) {
+  const ttl = $('session-ttl-min');
+  const max = $('session-max-trials');
+  const sessionTtlMin = ttl.valueAsNumber;
+  const maxTrials = max.valueAsNumber;
+  if (!Number.isInteger(sessionTtlMin) || sessionTtlMin < 5 || sessionTtlMin > 720) {
+    if (report) ttl.reportValidity();
+    return null;
+  }
+  if (!Number.isInteger(maxTrials) || maxTrials < 1 || maxTrials > 500) {
+    if (report) max.reportValidity();
+    return null;
+  }
+  return { sessionTtlMin, maxTrials };
 }
 
 function currentTrials() {
@@ -266,21 +316,47 @@ function paintModeAndSession() {
   const badge = $('mode-badge');
   const notice = $('mode-notice');
   const sessionBadge = $('session-status-badge');
+  $('session-controls').hidden = !isExploratory();
 
   if (isExploratory()) {
     badge.className = 'badge badge-exploratory';
     badge.textContent = 'EXPLORATORY 自由调试模式';
-    const status = workbench?.status ?? 'ACTIVE';
-    $('session-status').textContent = status === 'ACTIVE'
-      ? `ACTIVE（已记录 ${workbench?.trialCount ?? 0} / ${workbench?.maxTrials ?? 200} 试次）`
-      : `${status}${workbench?.lockReason ? ` · ${workbench.lockReason}` : ''}`;
+    const status = workbench?.status === 'ACTIVE' && exploratorySessionExpired() ? 'EXPIRED' : workbench?.status ?? 'UNKNOWN';
+    const lockReason = workbench?.lockReason ?? (status === 'EXPIRED' ? 'SESSION_EXPIRED' : null);
+    const usedTrials = Math.max(workbench?.trialCount ?? 0, workbench?.activeTrial?.number ?? 0);
+    $('session-status').textContent = `${status}${lockReason ? ` · ${lockReason}` : ''}（已使用 ${usedTrials} / ${workbench?.maxTrials ?? '—'} 试次）`;
     sessionBadge.className = status === 'ACTIVE' ? 'badge badge-pass'
       : status === 'CLOSED' ? 'badge badge-neutral' : 'badge badge-reject';
-    sessionBadge.textContent = status === 'ACTIVE' ? '会话活跃' : `会话 ${status}`;
+    sessionBadge.textContent = `会话 ${status}`;
     notice.className = status === 'ACTIVE' ? 'mode-notice is-exploratory' : 'mode-notice is-locked';
     notice.textContent = status === 'ACTIVE'
       ? '自由调试模式：支持任意顺序与连续独立试次；自由调试结果仅供开发定位，不计入正式检查点（CP）、预注册统计或最终验收。运行模式由 Bridge 启动参数锁定。'
-      : `当前自由调试会话已进入 ${status} 状态（${workbench?.lockReason ?? '已停止'}），不会自动恢复。如需新会话请重启本地 Bridge。`;
+      : canRenewSession() ? '当前会话已结束。可设置时长与试次数并手动创建新会话。'
+        : '当前会话无法继续；请检查会话的安全锁和上游状态。';
+    $('session-short-id').textContent = workbench?.sessionId?.slice(0, 8) ?? '—';
+    $('session-expiry').textContent = workbench?.expiresAtUtc ?? '—';
+    $('session-lock-status').textContent = bridgeSecurityLocked || SECURITY_LOCK_REASONS.has(lockReason)
+      ? `安全锁定${lockReason ? ` · ${lockReason}` : ''}` : '无安全锁';
+    $('session-upstream-status').textContent = [
+      sessionAuthorityUnavailable ? '会话状态暂无法确认' : upstreamGate.busy ? '有请求尚未退出' : '桥接无在途请求',
+      upstreamGate.recoveryRequired ? '需要恢复检查' : null,
+      upstreamGate.remoteCompletionUnverified ? 'remoteCompletionUnverified：是（远端完成未确认）' : 'remoteCompletionUnverified：否',
+      upstreamGate.healthUpDoesNotConfirmRemoteIdle ? '健康 UP 不代表远端已退出' : null,
+      bridgeShuttingDown ? 'Bridge 正在关闭' : null,
+    ].filter(Boolean).join(' · ');
+    $('new-session').disabled = !canRenewSession() || !sessionSettings();
+    const mayConfirm = allowCamera && !cameraScopeConfirmed() && !isSessionLocked() && !upstreamUnavailable()
+      && !disposed && !sessionOperation && !trialBusy();
+    const settingsEditable = mayConfirm || canRenewSession();
+    $('session-ttl-min').disabled = !settingsEditable;
+    $('session-max-trials').disabled = !settingsEditable;
+    $('session-scope-controls').hidden = !allowCamera;
+    if (cameraScopeConfirmed() && !isSessionLocked()) $('scope-self-only').checked = true;
+    $('scope-self-only').disabled = !mayConfirm;
+    $('confirm-scope').disabled = !mayConfirm || !$('scope-self-only').checked || !sessionSettings();
+    $('session-scope-status').textContent = isSessionLocked() ? '当前会话不可采集。' : cameraScopeConfirmed()
+      ? `本人采集范围已确认${operatorScope.confirmedAtUtc ? ` · ${operatorScope.confirmedAtUtc}` : ''}`
+      : '尚未确认，无法打开摄像头';
   } else {
     badge.className = 'badge badge-prereg';
     badge.textContent = 'PREREGISTERED 正式预注册验收';
@@ -301,6 +377,7 @@ function paintModeAndSession() {
 function paint() {
   const busy = trialBusy();
   const locked = isSessionLocked();
+  const exploratoryCamera = isExploratory() && allowCamera;
   const upstreamBusy = isExploratory() && upstreamGate?.busy === true;
   const testType = testTypeSelected();
   const moduleB = isExploratory() && activeModule === 'B_LIVENESS';
@@ -323,7 +400,7 @@ function paint() {
   $('test-type').disabled = !moduleB || busy || disposed || locked;
   $('test-scope-note').textContent = TEST_SCOPE_NOTE[testType] ?? '';
   $('b-sample-notice').textContent = allowCamera
-    ? 'LIVE_HUMAN · 样本类别仅用于统计。真人运行还须启用 --allow-camera、上游为 ISOLATED_MODELS 并获得书面授权。'
+    ? 'LIVE_HUMAN · 样本类别仅用于统计。真人运行需使用隔离模型、获得书面授权并确认本人采集范围。'
     : 'SYNTHETIC_FIXTURE · 离线仅允许合成样本，结果仅供流程验证。样本类别不代表运行授权。';
   $('module-c-controls').hidden = !moduleC;
   $('c-sample-notice').textContent = $('b-sample-notice').textContent;
@@ -378,23 +455,27 @@ function paint() {
 
   $('start').hidden = allowCamera;
   const identityReady = !moduleC || (awaitingCamera && !!activeTrialId) || canStartIdentityTrial(testType);
-  $('start').disabled = !capturePanelVisible || busy || disposed || allowCamera || locked || upstreamBusy || !identityReady;
+  $('start').disabled = !capturePanelVisible || busy || disposed || allowCamera || locked || upstreamBusy || !!sessionOperation || !identityReady;
 
-  $('camera-controls').hidden = !allowCamera;
-  $('camera').hidden = !allowCamera;
-  const cameraAllowedNow = capturePanelVisible && allowCamera && $('approval').checked && (!busy || awaitingCamera) && !disposed && !locked && !upstreamBusy
-    && identityReady && (isExploratory() || !!calibration?.nextAction);
+  $('camera-controls').hidden = !allowCamera || isExploratory();
+  $('camera').hidden = $('camera-controls').hidden;
+  const cameraAllowedNow = !isExploratory() && capturePanelVisible && allowCamera && $('approval').checked && (!busy || awaitingCamera)
+    && !disposed && !locked && !upstreamBusy && identityReady && !!calibration?.nextAction;
   $('camera').disabled = !cameraAllowedNow;
   $('approval').disabled = busy && !awaitingCamera;
 
-  $('camera-rule-text').textContent = padOnly
-    ? '非镜像预览。请保持正视镜头。每次测试须主动发起，旁人入镜须立即安全锁定。'
-    : isExploratory()
-    ? '非镜像预览。左右按操作者自身身体肩侧。自由调试允许任意顺序与连续试次，但每次须主动发起，禁止自动重试；旁人入镜须立即安全锁定。'
-    : '非镜像预览。左右按你自己的身体方向。先做左转；只有第一组全部通过且同帧一致，才会开放右转。';
-
+  $('exploratory-camera-controls').hidden = !exploratoryCamera;
+  $('open-preview').disabled = !canUseExploratoryCamera() || !!exploratoryPreview || busy || !!workbench?.activeTrial;
+  $('close-preview').disabled = !exploratoryPreview || disposed;
+  $('start-camera-trial').hidden = !exploratoryCamera;
+  $('start-camera-trial').disabled = !canUseExploratoryCamera() || busy || !!workbench?.activeTrial
+    || exploratoryPreview?.status !== 'OPEN' || !identityReady;
+  $('camera-preview-status').dataset.state = exploratoryPreview?.status ?? 'CLOSED';
+  $('camera-preview-status').textContent = exploratoryPreview?.status === 'OPEN' ? '非镜像预览已开启'
+    : exploratoryPreview?.status === 'OPENING' ? '正在等待摄像头权限或画面' : (exploratoryPreviewError ?? '预览已关闭');
+  $('recapture').textContent = exploratoryCamera ? '放弃这组，重新准备' : '本地重拍';
   $('recapture').disabled = allowCamera && !isExploratory();
-  $('cancel').disabled = (!busy && state.status === 'IDLE') || disposed;
+  $('cancel').disabled = (!busy && state.status === 'IDLE' && !exploratoryPreview) || disposed;
   $('password').disabled = $('cancel').disabled;
 
   $('stop-calibration').disabled = isExploratory()
@@ -406,12 +487,12 @@ function paint() {
   $('security-lock').disabled = !isExploratory() || locked || disposed;
 
   $('close-session').hidden = !isExploratory();
-  $('close-session').disabled = !isExploratory() || locked || disposed;
+  $('close-session').disabled = !isExploratory() || locked || disposed || !!sessionOperation;
 
-  $('check-health').disabled = busy || disposed;
+  $('check-health').disabled = busy || disposed || !!sessionOperation;
 
   for (const tab of document.querySelectorAll('.module-nav .nav-tab')) {
-    tab.disabled = busy || disposed;
+    tab.disabled = busy || disposed || !!sessionOperation;
     const active = tab.dataset.module === activeModule;
     tab.classList.toggle('is-active', active);
     tab.setAttribute('aria-selected', String(active));
@@ -432,7 +513,7 @@ function paint() {
     $('hint').textContent = STOP_HINTS[workbench?.lockReason] ?? HINT.SESSION_LOCKED;
   } else if (upstreamBusy) {
     $('hint').textContent = HINT.UPSTREAM_BUSY;
-  } else if (isExploratory() && upstreamGate?.recoveryRequired && !busy) {
+  } else if (isExploratory() && (upstreamGate?.recoveryRequired || upstreamGate?.remoteCompletionUnverified) && !busy) {
     $('hint').textContent = HINT.UPSTREAM_RECOVERY_REQUIRED;
   }
 
@@ -471,6 +552,98 @@ function clearReports() {
   $('result').textContent = '';
 }
 
+function closeExploratoryPreview(message = null) {
+  const previous = exploratoryPreview;
+  exploratoryPreview = null;
+  if (previous || message) exploratoryPreviewError = message;
+  if (!previous) return;
+  previous.authorityCheck?.abort();
+  previous.source.stop();
+  $('video').hidden = true;
+  $('canvas').hidden = false;
+}
+
+async function openExploratoryPreview() {
+  if ($('open-preview').disabled || !canUseExploratoryCamera() || exploratoryPreview || trialBusy()) return;
+  const video = $('video');
+  const source = createCameraFrameSource({ facingMode: { ideal: 'user' }, width: { ideal: 640 }, height: { ideal: 480 } }, { video });
+  const opening = { source, status: 'OPENING', onFrame: null, onDiscontinuity: null,
+    authorityCheck: null, nextAuthorityCheckAt: now() };
+  exploratoryPreview = opening;
+  exploratoryPreviewError = null;
+  paint();
+  try {
+    // The source is requested only here, in the trusted preview click handler. While
+    // previewing, decoded video reaches the screen without any trial or analysis.
+    await source.start((frame) => opening.onFrame?.(frame), (reason) => {
+      if (exploratoryPreview !== opening) return;
+      if (opening.onDiscontinuity) {
+        opening.onDiscontinuity(reason);
+      } else if (['PAGE_HIDDEN', 'STREAM_ENDED', 'STREAM_INTERRUPTED'].includes(reason)) {
+        if (healthCall || activeTrialId) void abortExploratoryTrial('CLIENT_INTERRUPTED');
+        else {
+          closeExploratoryPreview();
+          paint();
+        }
+      }
+    });
+    if (exploratoryPreview !== opening) return;
+    if (!canUseExploratoryCamera() || !video.srcObject) {
+      closeExploratoryPreview();
+    } else {
+      opening.status = 'OPEN';
+      video.hidden = false;
+      $('canvas').hidden = true;
+    }
+  } catch (error) {
+    if (exploratoryPreview !== opening) return;
+    closeExploratoryPreview(error?.name === 'NotAllowedError' ? '没有取得摄像头权限' : '摄像头预览不可用');
+  }
+  paint();
+}
+
+async function watchExploratoryPreview() {
+  const preview = exploratoryPreview;
+  if (!preview || preview.authorityCheck || now() < preview.nextAuthorityCheckAt) return;
+  const controller = new AbortController();
+  preview.authorityCheck = controller;
+  preview.nextAuthorityCheckAt = now() + 1000;
+  const timeout = setTimeout(() => controller.abort(), 1000);
+  let message;
+  try {
+    const response = await fetch('/bridge/config', {
+      cache: 'no-store', redirect: 'error', signal: controller.signal, headers: { 'X-D4-Page': pageId },
+    });
+    if (!response.ok) throw new Error('D4_CONFIG_UNAVAILABLE');
+    const config = await response.json();
+    if (exploratoryPreview !== preview || disposed) return;
+    if (config.mode !== 'EXPLORATORY' || config.workbench?.sessionId !== workbench?.sessionId) {
+      sessionAuthorityUnavailable = true;
+      message = '会话已变更，已关闭摄像头。';
+    } else if (config.workbench.status !== 'ACTIVE' || config.bridgeSecurityLocked || config.shuttingDown
+      || config.upstreamGate?.remoteCompletionUnverified || config.upstreamGate?.recoveryRequired || config.upstreamGate?.busy) {
+      // Adopt terminal or blocking state, never a normal poll response that
+      // could race a trial's start acknowledgement.
+      applyConfig(config);
+      message = '会话或上游已停止，已关闭摄像头。';
+    } else if (config.pageAuthority !== true || config.operatorScope?.confirmed !== true) {
+      sessionAuthorityUnavailable = true;
+      message = '当前页面的采集授权已失效，已关闭摄像头。';
+    } else return;
+  } catch {
+    if (exploratoryPreview !== preview || disposed) return;
+    sessionAuthorityUnavailable = true;
+    message = '与本地 Bridge 的连接已断开，已关闭摄像头。';
+  } finally {
+    clearTimeout(timeout);
+    preview.authorityCheck = null;
+  }
+  if (exploratoryPreview === preview) closeExploratoryPreview(message);
+  else exploratoryPreviewError = message;
+  if (healthCall || activeTrialId || LIVE.includes(state.status)) void abortExploratoryTrial('CLIENT_INTERRUPTED');
+  else paint();
+}
+
 function stopCapture() {
   const old = resources;
   resources = null;
@@ -481,6 +654,7 @@ function stopCapture() {
     void old.adapter?.dispose();
     old.smoother.reset();
   }
+  closeExploratoryPreview();
   draw.clearRect(0, 0, draw.canvas.width, draw.canvas.height);
   $('video').hidden = true;
   $('canvas').hidden = false;
@@ -654,16 +828,27 @@ function tintSyntheticIdentity(ctx, width, height, direction) {
 }
 
 function startCapture() {
-  stopCapture();
   const mode = session.mode;
   const fromCamera = mode === 'camera';
+  const preview = isExploratory() && fromCamera ? session.cameraPreview : null;
+  if (!preview) stopCapture();
   const permitted = !fromCamera || (
-    allowCamera && cameraArmed && $('approval').checked && !isSessionLocked()
-    && (isExploratory() ? !!activeTrialId : !!calibration?.captureInProgress)
+    allowCamera && cameraArmed && !isSessionLocked() && (isExploratory()
+      ? !!activeTrialId && canUseExploratoryCamera() && exploratoryPreview === preview && preview?.status === 'OPEN'
+      : $('approval').checked && !!calibration?.captureInProgress)
   );
   cameraArmed = awaitingCamera = false;
   if (!permitted) { dispatch('RESOURCE_ERROR', { reason: 'CAMERA_PERMISSION_DENIED' }); return; }
-  const source = fromCamera
+  const source = preview ? {
+    start(onFrame, onDiscontinuity) {
+      if (exploratoryPreview !== preview) throw new Error('CAPTURE_UNAVAILABLE');
+      preview.onFrame = onFrame;
+      preview.onDiscontinuity = onDiscontinuity;
+    },
+    stop() {
+      if (exploratoryPreview === preview) closeExploratoryPreview();
+    },
+  } : fromCamera
     ? createCameraFrameSource({ facingMode: { ideal: 'user' }, width: { ideal: 640 }, height: { ideal: 480 } }, { video: $('video') })
     : createSyntheticFrameSource();
   const job = { source, smoother: createPoseSmoother(), variant: 0, timer: null };
@@ -1020,6 +1205,8 @@ async function checkUpstreamHealth(signal) {
       ...upstreamGate,
       busy: health.upstreamBusy === true,
       recoveryRequired: health.recoveryRequired === true,
+      remoteCompletionUnverified: health.remoteCompletionUnverified ?? upstreamGate.remoteCompletionUnverified,
+      healthUpDoesNotConfirmRemoteIdle: health.healthUpDoesNotConfirmRemoteIdle ?? upstreamGate.healthUpDoesNotConfirmRemoteIdle,
     };
   }
   $('upstream').textContent = health.upstreamBusy
@@ -1029,9 +1216,12 @@ async function checkUpstreamHealth(signal) {
 }
 
 async function startSession(mode) {
-  if (disposed || trialBusy() || isSessionLocked() || !hasCapturePanel()) return;
-  if (isExploratory() && upstreamGate?.busy) return;
-  if (mode === 'camera' && (!allowCamera || !$('approval').checked || (!isExploratory() && !calibration?.nextAction))) return;
+  if (disposed || trialBusy() || sessionOperation || isSessionLocked() || !hasCapturePanel()) return;
+  if (isExploratory() && upstreamUnavailable()) return;
+  const cameraPreview = isExploratory() && mode === 'camera' ? exploratoryPreview : null;
+  if (mode === 'camera' && (!allowCamera || (isExploratory()
+    ? !canUseExploratoryCamera() || cameraPreview?.status !== 'OPEN'
+    : !$('approval').checked || !calibration?.nextAction))) return;
   if (mode === 'synthetic' && allowCamera) return;
   const testType = testTypeSelected();
   if (!canStartIdentityTrial(testType)) return;
@@ -1049,7 +1239,7 @@ async function startSession(mode) {
   const sampleCategory = mode === 'camera' ? 'LIVE_HUMAN' : 'SYNTHETIC_FIXTURE';
   const action = padOnly ? 'NONE'
     : !isExploratory() && mode === 'camera' ? calibration.nextAction : $('action').value;
-  session = { action, mode, module, testType, sampleCategory, replaceExisting,
+  session = { action, mode, module, testType, sampleCategory, replaceExisting, cameraPreview,
     scenario: mode === 'camera' ? 'normal' : $('scenario').value, shifted: false };
   trackResets = lastResetRetained = lastResetFrames = 0;
   captureStartedAt = null;
@@ -1071,7 +1261,7 @@ async function startSession(mode) {
     if (healthCall !== controller || token !== activeTrialToken) return;
     const expectedUpstream = mode === 'camera' ? 'ISOLATED_MODELS' : 'SYNTHETIC_FIXTURE';
     if (!health || health.mode !== expectedUpstream) throw new Error('DIAG_MODE_UNAVAILABLE');
-    if (isExploratory() && (health.upstreamBusy || health.recoveryRequired)) {
+    if (isExploratory() && upstreamUnavailable()) {
       throw new Error('DIAG_UPSTREAM_BUSY');
     }
 
@@ -1097,7 +1287,15 @@ async function startSession(mode) {
       if (!reservedTrialId || reserved.workbench.status !== 'ACTIVE') {
         throw new Error('DIAG_CAPTURE_NOT_RESERVED');
       }
-      applyConfig(reserved, startSeq);
+      if (!applyConfig(reserved, startSeq) || healthCall !== controller || token !== activeTrialToken) {
+        void postWorkbench('trial/abort', {
+          'X-D4-Trial-Id': reservedTrialId,
+          'X-D4-Stop-Reason': 'OPERATOR_STOPPED',
+          'X-D4-Stop-Phase': 'STARTING',
+        }, { keepalive: true }).catch(() => {});
+        if (healthCall !== controller || token !== activeTrialToken) return;
+        throw new Error('DIAG_CAPTURE_NOT_RESERVED');
+      }
       activeTrialId = reservedTrialId;
     } else if (mode === 'camera') {
       const startSeq = ++configSeq;
@@ -1125,6 +1323,7 @@ async function startSession(mode) {
     if (controller.signal.aborted || token !== activeTrialToken) return;
     healthCall = null;
     activeTrialId = null;
+    if (cameraPreview) closeExploratoryPreview();
     trialPhase = 'IDLE';
     if (!isExploratory()) $('approval').checked = false;
     state = {
@@ -1157,25 +1356,40 @@ function leave(type) {
   paint();
 }
 
-function applyConfig(value, seq = ++configSeq) {
-  if (disposed || seq < lastAppliedConfigSeq) return;
+function applyConfig(value, seq = ++configSeq, replacesSessionId = null) {
+  if (disposed || seq < lastAppliedConfigSeq) return false;
   const incomingMode = value?.mode === 'EXPLORATORY' ? 'EXPLORATORY' : 'PREREGISTERED';
-  if (incomingMode === 'PREREGISTERED' && calibration?.stopped) return;
-  if (value?.upstreamGate) upstreamGate = value.upstreamGate;
+  if (incomingMode === 'PREREGISTERED' && calibration?.stopped) return false;
   if (incomingMode === 'EXPLORATORY') {
-    const incomingStatus = value?.workbench?.status;
-    // R03-2: One-way terminal ratchet — a late ACTIVE response can never unlock a locally LOCKED/CLOSED/EXPIRED session.
-    if (TERMINAL_WORKBENCH_STATUSES.has(workbench?.status) && incomingStatus === 'ACTIVE') return;
-    workbench = value?.workbench ?? workbench;
-    if (workbench?.status !== 'ACTIVE') {
-      activeTrialId = null;
-      identityTemplate = null;
-      $('identity-replace').checked = false;
+    const incoming = value?.workbench;
+    if (!incoming?.sessionId) return false;
+    const differentSession = workbench?.sessionId && incoming.sessionId !== workbench.sessionId;
+    const replacement = differentSession && workbench.sessionId === replacesSessionId && incoming.status === 'ACTIVE';
+    // A terminal session cannot be rearmed by a late ACTIVE response. Only our
+    // explicit new-session request may replace its ID and reset the browser view.
+    if (differentSession && !replacement) {
+      sessionAuthorityUnavailable = true;
+      if (healthCall || activeTrialId || LIVE.includes(state.status)) {
+        activeTrialId = null;
+        leave('CANCEL');
+      } else {
+        closeExploratoryPreview();
+        paint();
+      }
+      return false;
     }
+    if (!replacement && TERMINAL_WORKBENCH_STATUSES.has(workbench?.status) && incoming.status === 'ACTIVE') return false;
+    if (replacement) resetExploratorySessionView();
+    workbench = incoming;
+    operatorScope = value.operatorScope ?? null;
+    bridgeSecurityLocked = value.bridgeSecurityLocked === true;
+    bridgeShuttingDown = value.shuttingDown === true;
+    sessionAuthorityUnavailable = incoming.status === 'ACTIVE' && value.pageAuthority === false;
   } else {
     calibration = value?.calibration ?? null;
     if (value?.history) preregHistory = value.history;
   }
+  if (value?.upstreamGate) upstreamGate = value.upstreamGate;
   lastAppliedConfigSeq = seq;
   runMode = incomingMode;
   allowCamera = value?.allowCamera === true;
@@ -1183,10 +1397,25 @@ function applyConfig(value, seq = ++configSeq) {
     $('meta-client-model').textContent = `MediaPipe ${value.clientAssets.mediaPipeVersion} / ${value.clientAssets.faceLandmarker}`;
   }
   if (value?.serverModels) {
-    $('meta-server-model').textContent = `${value.serverModels.modelBundleVersion} / ${value.serverModels.policyVersion}`;
+    const modelLabel = isExploratory() && value.serverModels.modelVersion ? `${value.serverModels.modelVersion} · ` : '';
+    $('meta-server-model').textContent = `${modelLabel}${value.serverModels.modelBundleVersion} / ${value.serverModels.policyVersion}`;
   }
   evidenceId = value?.evidenceId ?? null;
+  if (isExploratory() && isSessionLocked()) {
+    const wasRunning = healthCall || activeTrialId || LIVE.includes(state.status);
+    activeTrialId = null;
+    identityTemplate = null;
+    $('identity-replace').checked = false;
+    $('scope-self-only').checked = false;
+    if (wasRunning) {
+      trialPhase = 'ABORTED';
+      leave('CANCEL');
+    } else closeExploratoryPreview();
+  } else if (exploratoryPreview && !canUseExploratoryCamera()) {
+    closeExploratoryPreview();
+  }
   paint();
+  return true;
 }
 
 async function postCalibration(operation, headers = {}, options = {}) {
@@ -1243,10 +1472,13 @@ async function runIdentityTemplateOperation(operation) {
   }
 }
 
-async function refreshConfig(initial = false, expectedToken = null) {
+async function refreshConfig(initial = false, expectedToken = null, replacesSessionId = null) {
   const reqSeq = ++configSeq;
   try {
-    const r = await fetch('/bridge/config', { cache: 'no-store', redirect: 'error' });
+    const r = await fetch('/bridge/config', {
+      cache: 'no-store', redirect: 'error',
+      ...(isExploratory() && allowCamera ? { headers: { 'X-D4-Page': pageId } } : {}),
+    });
     if (!r.ok || disposed) return;
     const config = await r.json();
     if (disposed) return;
@@ -1255,13 +1487,13 @@ async function refreshConfig(initial = false, expectedToken = null) {
     }
     if (config.mode === 'EXPLORATORY') {
       const value = initial ? await postWorkbench('page') : config;
-      if (value) applyConfig(value, reqSeq);
-      return;
+      return !!value && applyConfig(value, reqSeq, replacesSessionId);
     }
     if (calibration?.stopped) return;
     const value = initial && config.allowCamera ? await postCalibration('page') : config;
-    if (value) applyConfig(value, reqSeq);
+    return !!value && applyConfig(value, reqSeq);
   } catch { /* No live camera can start without the initial Bridge plan. */ }
+  return false;
 }
 
 function stopCalibration(reason, at = state) {
@@ -1317,18 +1549,107 @@ async function abortExploratoryTrial(reason, at = state, {
   })();
   pendingAbort = task;
   try { await task; }
-  finally { if (pendingAbort === task) pendingAbort = null; }
+  finally {
+    if (pendingAbort === task) {
+      pendingAbort = null;
+      if (!disposed) paint();
+    }
+  }
 }
 
 async function closeExploratorySession() {
-  if (!isExploratory() || isSessionLocked()) return;
+  if (!isExploratory() || isSessionLocked() || disposed || sessionOperation) return;
+  sessionOperation = 'CLOSE';
   activeTrialId = null;
   trialPhase = 'IDLE';
   workbench = { ...(workbench ?? {}), status: 'CLOSED', lockReason: 'OPERATOR_CLOSED_SESSION', activeTrial: null };
+  identityTemplate = null;
+  $('scope-self-only').checked = false;
   leave('CANCEL');
   const reqSeq = ++configSeq;
-  const updated = await postWorkbench('session/close');
-  if (updated) applyConfig(updated, reqSeq);
+  try {
+    const updated = await postWorkbench('session/close');
+    if (!updated || !applyConfig(updated, reqSeq)) throw new Error('SESSION_CLOSE_UNCONFIRMED');
+    $('session-action-status').textContent = '已结束会话。';
+  } catch {
+    sessionAuthorityUnavailable = true;
+    await refreshConfig();
+    $('session-action-status').textContent = sessionAuthorityUnavailable ? '无法确认会话是否已结束。' : '会话状态已刷新。';
+  } finally {
+    sessionOperation = null;
+    if (!disposed) paint();
+  }
+}
+
+function resetExploratorySessionView() {
+  activeTrialToken++;
+  activeTrialId = null;
+  identityRequest?.abort();
+  identityRequest = null;
+  identityTemplate = null;
+  identityStatusUnavailable = false;
+  captureStartedAt = captureDurationMs = null;
+  historyFilter = historyTestFilter = historyIdentityFilter = 'ALL';
+  selectedHistoryKey = null;
+  $('history-test-filter').value = 'ALL';
+  $('history-identity-filter').value = 'ALL';
+  for (const button of document.querySelectorAll('#history-filters .filter-btn')) {
+    button.classList.toggle('is-active', button.dataset.filter === 'ALL');
+  }
+  $('raw-details').open = false;
+  $('scope-self-only').checked = false;
+  exploratoryPreviewError = null;
+  activeModule = 'A_POSE_CAPTURE';
+  resetCaptureSelection();
+  stopCapture();
+}
+
+async function updateExploratorySession(operation) {
+  const confirming = operation === 'confirm-scope';
+  if (!isExploratory() || sessionOperation || disposed || (confirming
+    ? $('confirm-scope').disabled || !$('scope-self-only').checked || cameraScopeConfirmed()
+    : !canRenewSession())) return;
+  const settings = sessionSettings(true);
+  if (!settings) return;
+  const previousSessionId = workbench.sessionId;
+  const reqSeq = ++configSeq;
+  sessionOperation = operation;
+  closeExploratoryPreview();
+  $('session-action-status').textContent = confirming ? '正在确认采集范围…' : '正在创建会话…';
+  paint();
+  try {
+    const updated = await postWorkbench('session/' + operation, { 'Content-Type': 'application/json' }, {
+      body: JSON.stringify(confirming ? { subjectScope: 'SELF_ONLY', ...settings } : settings),
+    });
+    if (!updated || (!confirming && updated.workbench?.sessionId === previousSessionId)
+      || !applyConfig(updated, reqSeq, confirming ? null : previousSessionId)) throw new Error('SESSION_CHANGE_UNCONFIRMED');
+    if (confirming) await refreshConfig();
+    $('session-action-status').textContent = confirming ? '已确认。可以手动打开非镜像预览。' : '新会话已建立。';
+  } catch {
+    sessionAuthorityUnavailable = true;
+    await refreshConfig(false, null, confirming ? null : previousSessionId);
+    const changed = !sessionAuthorityUnavailable && (confirming ? cameraScopeConfirmed() : workbench.sessionId !== previousSessionId);
+    $('session-action-status').textContent = changed ? '会话状态已刷新。'
+      : confirming ? '未确认本人采集范围，请检查会话和上游状态。' : '未创建新会话，请检查会话和上游状态。';
+  } finally {
+    sessionOperation = null;
+    if (!disposed) paint();
+  }
+}
+
+function enforceExploratoryExpiry() {
+  if (!isExploratory() || workbench?.status !== 'ACTIVE' || !exploratorySessionExpired()
+    || expiryRefreshSessionId === workbench.sessionId) return;
+  expiryRefreshSessionId = workbench.sessionId;
+  if (healthCall || activeTrialId || LIVE.includes(state.status)) {
+    activeTrialId = null;
+    trialPhase = 'ABORTED';
+    leave('CANCEL');
+  } else {
+    closeExploratoryPreview();
+    paint();
+  }
+  void refreshConfig();
 }
 
 async function exportSummary(format) {
@@ -1364,9 +1685,10 @@ function resetCaptureSelection() {
 }
 
 function switchModule(moduleKey) {
-  if (trialBusy() || disposed) return;
+  if (trialBusy() || disposed || sessionOperation) return;
   const previousTest = testTypeSelected();
   activeModule = moduleKey;
+  if (!hasCapturePanel()) closeExploratoryPreview();
   if (testTypeSelected() !== previousTest) resetCaptureSelection();
   paint();
   if (activeModule === 'C_ENROLL_VERIFY') void runIdentityTemplateOperation('status');
@@ -1398,16 +1720,44 @@ $('dir-left').onclick = () => selectAction('TURN_LEFT');
 $('dir-right').onclick = () => selectAction('TURN_RIGHT');
 $('action').onchange = paint;
 $('approval').onchange = paint;
+$('scope-self-only').onchange = paint;
+$('session-ttl-min').oninput = paint;
+$('session-max-trials').oninput = paint;
+$('confirm-scope').onclick = (event) => {
+  if (event.isTrusted) void updateExploratorySession('confirm-scope');
+};
+$('new-session').onclick = (event) => {
+  if (event.isTrusted) void updateExploratorySession('new');
+};
+$('open-preview').onclick = (event) => {
+  if (event.isTrusted) void openExploratoryPreview();
+};
+$('close-preview').onclick = (event) => {
+  if (!event.isTrusted || !exploratoryPreview) return;
+  if (healthCall || activeTrialId || LIVE.includes(state.status)) void abortExploratoryTrial('OPERATOR_STOPPED');
+  else {
+    closeExploratoryPreview();
+    paint();
+  }
+};
+$('start-camera-trial').onclick = (event) => {
+  if (event.isTrusted && !$('start-camera-trial').disabled) void startSession('camera');
+};
 
 $('start').onclick = () => void startSession('synthetic');
 $('camera').onclick = (event) => {
-  if (!event.isTrusted || !allowCamera || isSessionLocked() || !$('approval').checked) return;
+  if (!event.isTrusted || isExploratory() || !allowCamera || isSessionLocked() || !$('approval').checked) return;
   if (awaitingCamera) { cameraArmed = true; startCapture(); }
   else void startSession('camera');
 };
-$('confirm').onclick = () => dispatch('CONFIRM_SUBMIT');
-$('recapture').onclick = () => {
-  if (!allowCamera || isExploratory()) {
+$('confirm').onclick = (event) => {
+  if (isExploratory() && allowCamera && (!event.isTrusted || isSessionLocked() || upstreamUnavailable())) return;
+  dispatch('CONFIRM_SUBMIT');
+};
+$('recapture').onclick = (event) => {
+  if (isExploratory() && allowCamera) {
+    if (event.isTrusted) void abortExploratoryTrial('OPERATOR_STOPPED');
+  } else if (!allowCamera) {
     captureStartedAt = now();
     captureDurationMs = null;
     dispatch('RECAPTURE');
@@ -1432,7 +1782,9 @@ $('security-lock').onclick = (event) => {
   if (!event.isTrusted || !isExploratory()) return;
   void abortExploratoryTrial('BYSTANDER_OR_UNAUTHORIZED_SUBJECT');
 };
-$('close-session').onclick = () => void closeExploratorySession();
+$('close-session').onclick = (event) => {
+  if (event.isTrusted) void closeExploratorySession();
+};
 $('check-health').onclick = async () => {
   $('upstream').textContent = '检测中...';
   try {
@@ -1440,8 +1792,10 @@ $('check-health').onclick = async () => {
     paint();
   } catch {
     $('upstream').textContent = '不可用 (DISCONNECTED)';
+    closeExploratoryPreview();
     paint();
   }
+  if (isExploratory()) await refreshConfig();
 };
 $('export-json').onclick = () => void exportSummary('json');
 $('export-csv').onclick = () => void exportSummary('csv');
@@ -1470,7 +1824,10 @@ $('history-identity-filter').onchange = (event) => {
 };
 
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) return;
+  if (!document.hidden) {
+    if (isExploratory() && !disposed) paint();
+    return;
+  }
   if (isExploratory() && (healthCall || LIVE.includes(state.status) || activeTrialId)) {
     void abortExploratoryTrial('CLIENT_INTERRUPTED');
   } else if (allowCamera && (healthCall || LIVE.includes(state.status))) {
@@ -1480,7 +1837,11 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 
-const ticker = setInterval(() => { if (LIVE.includes(state.status)) dispatch('TICK'); }, 100);
+const ticker = setInterval(() => {
+  enforceExploratoryExpiry();
+  if (exploratoryPreview) void watchExploratoryPreview();
+  if (LIVE.includes(state.status)) dispatch('TICK');
+}, 100);
 
 window.addEventListener('pagehide', () => {
   disposed = true;

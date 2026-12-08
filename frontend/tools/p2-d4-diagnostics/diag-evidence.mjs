@@ -1,4 +1,4 @@
-import { mkdir, open, realpath } from 'node:fs/promises';
+import { lstat, mkdir, open, realpath } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
@@ -42,6 +42,7 @@ const STOP_SOURCES = new Map([
   ['CLIENT_TIMEOUT', 'CLIENT_AUTOMATIC'],
   ['CLIENT_INTERRUPTED', 'CLIENT_AUTOMATIC'],
   ['BRIDGE_INTERRUPTED', 'BRIDGE'],
+  ['BRIDGE_SHUTDOWN', 'BRIDGE'],
   ['UPSTREAM_UNREACHABLE', 'UPSTREAM'],
   ['UPSTREAM_PROTOCOL_ERROR', 'UPSTREAM'],
   ['BYSTANDER_OR_UNAUTHORIZED_SUBJECT', 'SECURITY'],
@@ -60,7 +61,7 @@ const PREREGISTERED_STOP_REASONS = new Set([
   'BRIDGE_INTERRUPTED',
 ]);
 
-const SECURITY_LOCK_REASONS = new Set([
+export const SECURITY_LOCK_REASONS = new Set([
   'BYSTANDER_OR_UNAUTHORIZED_SUBJECT',
   'SECURITY_BOUNDARY_VIOLATION',
   'ASSET_INTEGRITY_MISMATCH',
@@ -480,10 +481,12 @@ export function createExploratoryRun(append, {
   nowMs = () => Date.now(),
   allowCamera = false,
   sessionMeta = {},
+  onSecurityLock = () => {},
 } = {}) {
   const openedAtUtc = new Date(openedAtMs).toISOString();
-  const expiresAtMs = openedAtMs + sessionTtlMs;
-  const expiresAtUtc = new Date(expiresAtMs).toISOString();
+  let expiresAtMs = openedAtMs + sessionTtlMs;
+  const operatorScope = { subjectScope: 'SELF_ONLY', confirmed: !allowCamera, confirmedAtUtc: null };
+  let scopeConfirmationPending = false;
   const meta = {
     schemaVersion: EVIDENCE_SCHEMA_VERSION,
     spec: EXPLORATORY_SPEC,
@@ -504,6 +507,7 @@ export function createExploratoryRun(append, {
   let sessionStatus = 'ACTIVE'; // 'ACTIVE' | 'LOCKED' | 'CLOSED' | 'EXPIRED'
   let lockReason = null;
   let sessionClosedLogged = false;
+  let terminalRecorded = false;
   let expiryClosePromise = null;
   let nextTrialNumber = 0;
   let activeTrial = null;
@@ -523,11 +527,11 @@ export function createExploratoryRun(append, {
 
   async function ensureExpiryRecorded() {
     checkExpiry();
-    if (sessionStatus !== 'EXPIRED' || sessionClosedLogged) return;
     if (expiryClosePromise) {
       await expiryClosePromise;
       return;
     }
+    if (sessionStatus !== 'EXPIRED' || sessionClosedLogged) return;
     expiryClosePromise = (async () => {
       if (activeTrial && !activeTrial.finalized) {
         const current = activeTrial;
@@ -571,7 +575,7 @@ export function createExploratoryRun(append, {
       status: sessionStatus,
       lockReason,
       openedAtUtc,
-      expiresAtUtc,
+      expiresAtUtc: new Date(expiresAtMs).toISOString(),
       maxTrials,
       trialCount: trials.length,
       activeTrial: activeTrial ? {
@@ -601,17 +605,31 @@ export function createExploratoryRun(append, {
   async function writeOrLock(record) {
     try {
       await append(record);
+      if (record.kind === 'SESSION_CLOSED') terminalRecorded = true;
     } catch {
       sessionStatus = 'LOCKED';
-      lockReason ??= 'EVIDENCE_WRITE_FAILED';
+      lockReason = 'EVIDENCE_WRITE_FAILED';
+      onSecurityLock(lockReason);
       throw sessionError('D4_EVIDENCE_WRITE_FAILED');
     }
+  }
+
+  async function closeAtTrialLimit() {
+    if (sessionStatus !== 'ACTIVE' || sessionClosedLogged || nextTrialNumber < maxTrials) return;
+    sessionStatus = 'LOCKED';
+    lockReason = 'MAX_TRIALS_REACHED';
+    sessionClosedLogged = true;
+    await writeOrLock({
+      kind: 'SESSION_CLOSED', schemaVersion: EVIDENCE_SCHEMA_VERSION, mode: RUN_MODES.EXPLORATORY,
+      spec: EXPLORATORY_SPEC, timeUtc: date(), sessionId, status: 'LOCKED', source: 'BRIDGE',
+      reason: lockReason, phase: 'SESSION', trialCount: trials.length,
+    });
   }
 
   async function finalizeNonDecision(trial, {
     kind, overallResult, outcome = overallResult, reason, phase,
     captureDurationMs = null, reviewDurationMs = null, transportDurationMs = null, publicErrorCode = null,
-    failureCategory = 'NONE',
+    failureCategory = 'NONE', closeOnLimit = true,
   }) {
     if (!trial || trial.finalized) return null;
     const source = STOP_SOURCES.get(reason);
@@ -664,6 +682,7 @@ export function createExploratoryRun(append, {
     try {
       await writeOrLock(record);
       trials.push(projected);
+      if (closeOnLimit) await closeAtTrialLimit();
     } finally {
       if (activeTrial === trial) activeTrial = null;
     }
@@ -674,6 +693,48 @@ export function createExploratoryRun(append, {
     meta,
     view,
     ensureExpiryRecorded,
+    closedRecorded: () => terminalRecorded,
+    scopeView: () => ({ ...operatorScope }),
+    pageHasAuthority(page) {
+      checkExpiry();
+      return sessionStatus === 'ACTIVE' && owner !== null && page === owner;
+    },
+    async confirmScope(page, { sessionTtlMin, maxTrials: requestedMaxTrials }, assertAccepting = () => {}) {
+      await ensureExpiryRecorded();
+      assertAccepting();
+      requireActiveSession();
+      if (owner === null) owner = page;
+      requireOwner(page);
+      if (scopeConfirmationPending) throw sessionError('D4_SCOPE_CONFIRMATION_PENDING');
+      if (nextTrialNumber > 0 || activeTrial) throw sessionError('D4_SCOPE_CHANGE_NOT_ALLOWED');
+      if (operatorScope.confirmedAtUtc !== null) {
+        if (sessionTtlMin !== undefined || requestedMaxTrials !== undefined) {
+          throw sessionError('D4_SCOPE_CHANGE_NOT_ALLOWED');
+        }
+        return;
+      }
+      scopeConfirmationPending = true;
+      const confirmedAtUtc = date();
+      const nextExpiresAtMs = sessionTtlMin === undefined ? expiresAtMs : nowMs() + sessionTtlMin * 60_000;
+      const nextMaxTrials = requestedMaxTrials ?? maxTrials;
+      try {
+        await writeOrLock({
+          kind: 'OPERATOR_SCOPE_CONFIRMED', schemaVersion: EVIDENCE_SCHEMA_VERSION,
+          mode: RUN_MODES.EXPLORATORY, spec: EXPLORATORY_SPEC, sessionId,
+          timeUtc: confirmedAtUtc, confirmedAtUtc, subjectScope: operatorScope.subjectScope, allowCamera,
+          expiresAtUtc: new Date(nextExpiresAtMs).toISOString(),
+          sessionTtlMin: sessionTtlMin ?? sessionTtlMs / 60_000, maxTrials: nextMaxTrials,
+          countsTowardFormalCp: false,
+        });
+        requireActiveSession();
+        expiresAtMs = nextExpiresAtMs;
+        maxTrials = nextMaxTrials;
+        operatorScope.confirmed = true;
+        operatorScope.confirmedAtUtc = confirmedAtUtc;
+      } finally {
+        scopeConfirmationPending = false;
+      }
+    },
     exportSummary(format) {
       return formatSanitizedExport(meta, trials, format, templateEvents);
     },
@@ -704,8 +765,9 @@ export function createExploratoryRun(append, {
       return view();
     },
     async startTrial(page, action, module = CONSOLE_MODULES.POSE_CAPTURE, testType = 'A_POSE_CAPTURE',
-      sampleCategory = allowCamera ? 'LIVE_HUMAN' : 'SYNTHETIC_FIXTURE') {
+      sampleCategory = allowCamera ? 'LIVE_HUMAN' : 'SYNTHETIC_FIXTURE', assertAccepting = () => {}) {
       await ensureExpiryRecorded();
+      assertAccepting();
       requireActiveSession();
       if (owner === null) owner = page;
       requireOwner(page);
@@ -717,25 +779,9 @@ export function createExploratoryRun(append, {
         throw sessionError('INVALID_REQUEST');
       }
       if (activeTrial) throw sessionError('D4_TRIAL_IN_PROGRESS');
+      if (scopeConfirmationPending) throw sessionError('D4_SCOPE_CONFIRMATION_PENDING');
       if (nextTrialNumber >= maxTrials) {
-        sessionStatus = 'LOCKED';
-        lockReason = 'MAX_TRIALS_REACHED';
-        if (!sessionClosedLogged) {
-          sessionClosedLogged = true;
-          await writeOrLock({
-            kind: 'SESSION_CLOSED',
-            schemaVersion: EVIDENCE_SCHEMA_VERSION,
-            mode: RUN_MODES.EXPLORATORY,
-            spec: EXPLORATORY_SPEC,
-            timeUtc: date(),
-            sessionId,
-            status: 'LOCKED',
-            source: 'BRIDGE',
-            reason: 'SESSION_EXPIRED',
-            phase: 'SESSION',
-            trialCount: trials.length,
-          });
-        }
+        await closeAtTrialLimit();
         throw sessionError('D4_SESSION_NOT_ACTIVE');
       }
       const trial = {
@@ -784,8 +830,9 @@ export function createExploratoryRun(append, {
       }
       return activeTrial;
     },
-    async beginSubmit(page, reservation, action, testType = 'A_POSE_CAPTURE') {
+    async beginSubmit(page, reservation, action, testType = 'A_POSE_CAPTURE', assertAccepting = () => {}) {
       await ensureExpiryRecorded();
+      assertAccepting();
       if (this.pendingTrial(page, reservation.trialId) !== reservation) {
         throw sessionError('D4_TRIAL_NOT_READY');
       }
@@ -841,6 +888,7 @@ export function createExploratoryRun(append, {
       try {
         await writeOrLock(row);
         trials.push(projected);
+        await closeAtTrialLimit();
       } finally {
         if (activeTrial === reservation) activeTrial = null;
       }
@@ -848,6 +896,7 @@ export function createExploratoryRun(append, {
     },
     async interruptTrial(reservation, {
       reason = 'BRIDGE_INTERRUPTED', phase = null, outcome = null, transportDurationMs = null, publicErrorCode = null,
+      closeOnLimit = true,
     } = {}) {
       if (!reservation || reservation.finalized) return null;
       const wasSubmitting = reservation.stage === 'SUBMITTING' || reservation.submitted;
@@ -859,6 +908,7 @@ export function createExploratoryRun(append, {
       );
       return finalizeNonDecision(reservation, {
         kind: 'TRIAL_INTERRUPTED',
+        closeOnLimit,
         overallResult,
         outcome: resolvedOutcome,
         reason,
@@ -869,9 +919,15 @@ export function createExploratoryRun(append, {
       });
     },
     async securityLock(reason, phase, reservation = null, failureCategory = 'NONE') {
-      await ensureExpiryRecorded();
       if (!SECURITY_LOCK_REASONS.has(reason) || !STOP_PHASES.has(phase) || !FAILURE_CATEGORIES.includes(failureCategory)) {
         throw sessionError('INVALID_REQUEST');
+      }
+      onSecurityLock(reason);
+      await ensureExpiryRecorded();
+      const logClose = sessionStatus === 'ACTIVE' && !sessionClosedLogged;
+      if (logClose) {
+        sessionStatus = 'LOCKED';
+        lockReason = reason;
       }
       const target = reservation && !reservation.finalized ? reservation : (activeTrial && !activeTrial.finalized ? activeTrial : null);
       if (target) {
@@ -884,9 +940,7 @@ export function createExploratoryRun(append, {
           failureCategory,
         });
       }
-      if (sessionStatus === 'ACTIVE' && !sessionClosedLogged) {
-        sessionStatus = 'LOCKED';
-        lockReason = reason;
+      if (logClose) {
         sessionClosedLogged = true;
         await writeOrLock({
           kind: 'SESSION_CLOSED',
@@ -910,6 +964,12 @@ export function createExploratoryRun(append, {
       const source = STOP_SOURCES.get(reason);
       if (!source || source === 'BRIDGE' || !STOP_PHASES.has(phase)) throw sessionError('INVALID_REQUEST');
       const isSecurityLock = SECURITY_LOCK_REASONS.has(reason);
+      if (isSecurityLock) onSecurityLock(reason);
+      const logClose = isSecurityLock && sessionStatus === 'ACTIVE' && !sessionClosedLogged;
+      if (logClose) {
+        sessionStatus = 'LOCKED';
+        lockReason = reason;
+      }
       const target = activeTrial && !activeTrial.finalized && (!trialId || activeTrial.trialId === trialId)
         ? activeTrial : null;
       if (target) {
@@ -923,9 +983,7 @@ export function createExploratoryRun(append, {
           reviewDurationMs,
         });
       }
-      if (isSecurityLock && sessionStatus === 'ACTIVE' && !sessionClosedLogged) {
-        sessionStatus = 'LOCKED';
-        lockReason = reason;
+      if (logClose) {
         sessionClosedLogged = true;
         await writeOrLock({
           kind: 'SESSION_CLOSED',
@@ -943,6 +1001,12 @@ export function createExploratoryRun(append, {
       }
       return view();
     },
+    async settleForShutdown() {
+      await ensureExpiryRecorded();
+      if (activeTrial && !activeTrial.finalized) {
+        await this.interruptTrial(activeTrial, { reason: 'BRIDGE_SHUTDOWN', closeOnLimit: false });
+      }
+    },
     async closeSession(page, reason = 'OPERATOR_CLOSED_SESSION') {
       await ensureExpiryRecorded();
       if (owner !== null && page !== null && page !== owner) throw sessionError('D4_WRONG_PAGE');
@@ -951,8 +1015,9 @@ export function createExploratoryRun(append, {
         await finalizeNonDecision(activeTrial, {
           kind: wasSubmitting ? 'TRIAL_INTERRUPTED' : 'TRIAL_ABORTED',
           overallResult: wasSubmitting ? 'UNKNOWN_RESULT' : 'ABORTED',
-          reason: 'OPERATOR_STOPPED',
+          reason: reason === 'BRIDGE_SHUTDOWN' ? reason : 'OPERATOR_STOPPED',
           phase: wasSubmitting ? 'SUBMIT' : 'CAPTURE',
+          closeOnLimit: false,
         });
       }
       if (sessionStatus === 'ACTIVE' && !sessionClosedLogged) {
@@ -978,25 +1043,43 @@ export function createExploratoryRun(append, {
   };
 }
 
-async function openEvidenceLog({ subdir = null, prefix = 'p2-d4' } = {}) {
+async function openEvidenceLog({ subdir = null, prefix = 'p2-d4', evidenceDir } = {}) {
   const base = process.env.LOCALAPPDATA;
-  if (!base || !isAbsolute(base)) throw sessionError('D4_LOCAL_EVIDENCE_DIRECTORY_REQUIRED');
-  const root = resolve(base, 'yixun', 'p2-d4-evidence');
-  const targetDir = subdir ? resolve(root, subdir) : root;
+  if (evidenceDir === undefined && (!base || !isAbsolute(base))) throw sessionError('D4_LOCAL_EVIDENCE_DIRECTORY_REQUIRED');
+  if (evidenceDir !== undefined && (typeof evidenceDir !== 'string' || !isAbsolute(evidenceDir)
+    || (process.platform === 'win32' && !/^[a-z]:[\\/]/iu.test(evidenceDir)))) {
+    throw sessionError('D4_UNSAFE_EVIDENCE_DIRECTORY');
+  }
+  const root = evidenceDir === undefined ? resolve(base, 'yixun', 'p2-d4-evidence') : null;
+  const targetDir = evidenceDir === undefined ? (subdir ? resolve(root, subdir) : root) : resolve(evidenceDir);
   const repo = fileURLToPath(new URL('../../../', import.meta.url));
   const insideRepository = (p) => {
     const rel = relative(repo, p);
-    return !rel || (!rel.startsWith('..') && !isAbsolute(rel));
+    return !rel || (rel !== '..' && !/^(?:\.\.)[\\/]/u.test(rel) && !isAbsolute(rel));
   };
-  if (insideRepository(root) || insideRepository(targetDir)) throw sessionError('D4_UNSAFE_EVIDENCE_DIRECTORY');
+  if ((root && insideRepository(root)) || insideRepository(targetDir)) throw sessionError('D4_UNSAFE_EVIDENCE_DIRECTORY');
   const canonical = (s) => (process.platform === 'win32' ? s.toLowerCase() : s);
-  const dirs = subdir ? [dirname(root), root, targetDir] : [dirname(root), root];
+  const dirs = [];
+  if (evidenceDir !== undefined) {
+    for (let dir = targetDir; dirname(dir) !== dir; dir = dirname(dir)) dirs.unshift(dir);
+    if (!dirs.length) throw sessionError('D4_UNSAFE_EVIDENCE_DIRECTORY');
+  } else dirs.push(dirname(root), root, ...(subdir ? [targetDir] : []));
   for (const directory of dirs) {
-    await mkdir(directory, { recursive: true, mode: 0o700 });
-    if (canonical(await realpath(directory)) !== canonical(directory)) throw sessionError('D4_UNSAFE_EVIDENCE_DIRECTORY');
+    if (evidenceDir === undefined) await mkdir(directory, { recursive: true, mode: 0o700 });
+    else {
+      // Check every existing ancestor before creating any descendant through it.
+      try { await mkdir(directory, { mode: 0o700 }); }
+      catch (error) { if (error.code !== 'EEXIST') throw error; }
+      const stat = await lstat(directory);
+      if (!stat.isDirectory() || stat.isSymbolicLink()) throw sessionError('D4_UNSAFE_EVIDENCE_DIRECTORY');
+    }
+    const actual = await realpath(directory);
+    if (canonical(actual) !== canonical(directory) || insideRepository(actual)) {
+      throw sessionError('D4_UNSAFE_EVIDENCE_DIRECTORY');
+    }
   }
   const fileName = `${prefix}-${date().replace(/[:.]/gu, '-')}-${randomUUID().slice(0, 8)}.jsonl`;
-  const evidenceId = subdir ? `${subdir}/${fileName}` : fileName;
+  const evidenceId = subdir && evidenceDir === undefined ? `${subdir}/${fileName}` : fileName;
   const handle = await open(join(targetDir, fileName), 'ax', 0o600);
   let queued = Promise.resolve();
   const append = (record) => {
@@ -1007,9 +1090,10 @@ async function openEvidenceLog({ subdir = null, prefix = 'p2-d4' } = {}) {
     queued = write;
     return write;
   };
-  const close = async () => {
+  let closing;
+  const close = () => closing ??= (async () => {
     try { await queued; } finally { await handle.close(); }
-  };
+  })();
   return { evidenceId, append, close };
 }
 
@@ -1033,8 +1117,10 @@ export async function createLocalExploratoryEvidence({
   allowCamera = false,
   sessionTtlMs = 4 * 60 * 60 * 1000,
   maxTrials = 200,
+  evidenceDir,
+  onSecurityLock,
 } = {}) {
-  const { evidenceId, append, close } = await openEvidenceLog({ subdir: 'exploratory', prefix: 'p2-d4-exploratory' });
+  const { evidenceId, append, close } = await openEvidenceLog({ subdir: 'exploratory', prefix: 'p2-d4-exploratory', evidenceDir });
   const sessionId = randomUUID();
   const openedAtMs = Date.now();
   const inputSource = allowCamera ? 'CAMERA' : 'SYNTHETIC';
@@ -1070,7 +1156,7 @@ export async function createLocalExploratoryEvidence({
   } catch (error) { await close(); throw error; }
   return {
     evidenceId,
-    run: createExploratoryRun(append, { sessionId, openedAtMs, sessionTtlMs, maxTrials, allowCamera, sessionMeta }),
+    run: createExploratoryRun(append, { sessionId, openedAtMs, sessionTtlMs, maxTrials, allowCamera, sessionMeta, onSecurityLock }),
     close,
   };
 }

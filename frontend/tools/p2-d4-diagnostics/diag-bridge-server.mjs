@@ -1,5 +1,6 @@
 import { lstat, readFile, realpath } from 'node:fs/promises';
 import { createServer, request as httpRequest } from 'node:http';
+import { createServer as createPipeServer } from 'node:net';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { ASSET_ROOT, LOCK_URL, validateManifest, verifyBytes } from '../p2-d2-guide-assets/fetch_and_verify_assets.mjs';
@@ -16,16 +17,21 @@ import {
   normalizeRunMode,
   summarizeExploratoryTrial,
 } from './diag-evidence.mjs';
-import { IDENTITY_TEST_TYPES, TEST_TYPES, computeWorkbenchStats, expectedFramesForTestType, formatSanitizedExport,
+import { EXPECTED_VERSIONS, IDENTITY_TEST_TYPES, TEST_TYPES, computeWorkbenchStats, expectedFramesForTestType, formatSanitizedExport,
   opaqueTemplateId, projectSanitizedTrial, sampleModeForCategory, validLivenessVersions } from './diag-stats.mjs';
 
 const HERE = fileURLToPath(new URL('.', import.meta.url));
 const DEFAULT_UPSTREAM = 'http://127.0.0.1:8879';
 const MAX_REQUEST = 3 * 1024 * 1024;
 const MAX_RESPONSE = 32 * 1024;
+const MAX_CONTROL_JSON = 512;
+const SHUTDOWN_SETTLE_MS = 10_000;
 const JSON_TYPE = 'application/json; charset=utf-8';
 const CSV_TYPE = 'text/csv; charset=utf-8';
 const UUID_RE = /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/u;
+const CONTROL_PIPE_RE = /^yixun-face-bridge-[a-f0-9-]{8,64}$/u;
+const SESSION_CONFIRM_PATH = '/bridge/workbench/session/confirm-scope';
+const SESSION_NEW_PATH = '/bridge/workbench/session/new';
 const IDENTITY_PREFIX = '/diag/v1/identity/template/';
 const BRIDGE_IDENTITY_PREFIX = '/bridge/diag/identity/template/';
 const CONTENT_TYPES = {
@@ -111,6 +117,29 @@ async function collect(message, limit) {
   return Buffer.concat(chunks, size);
 }
 
+async function collectControlJson(req) {
+  if (req.headers['content-encoding'] || !/^application\/json(?:;\s*charset=utf-8)?$/iu.test(req.headers['content-type'] ?? '')) {
+    throw new BridgeError(400, 'INVALID_REQUEST');
+  }
+  const body = await collect(req, MAX_CONTROL_JSON);
+  try {
+    const value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(body));
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error();
+    return value;
+  } catch { throw new BridgeError(400, 'INVALID_REQUEST'); }
+}
+
+function validatedSessionSettings(value, requireBoth = false) {
+  const boundedInt = (key, min, max) => {
+    if (!Object.hasOwn(value, key) && !requireBoth) return undefined;
+    if (!Number.isInteger(value[key]) || value[key] < min || value[key] > max) {
+      throw new BridgeError(400, 'INVALID_REQUEST');
+    }
+    return value[key];
+  };
+  return { sessionTtlMin: boundedInt('sessionTtlMin', 5, 720), maxTrials: boundedInt('maxTrials', 1, 500) };
+}
+
 function isProtocolForwardError(error) {
   return error?.message === 'D4_UNEXPECTED_RESPONSE' || error?.message === 'D4_UNSAFE_SUMMARY';
 }
@@ -167,7 +196,7 @@ function auditSummary(value, token, depth = 0, discreteOnly = false) {
 }
 
 /** @param {{hostname:string, port:number}} upstream @param {string} route @param {string} token */
-async function forward(upstream, route, token, body, contentType, signal) {
+async function forward(upstream, route, token, body, contentType, signal, onHttpResponse) {
   const headers = { Accept: 'application/json', 'X-Face-Diag-Token': token };
   if (body) Object.assign(headers, { 'Content-Type': contentType, 'Content-Length': body.length });
   return new Promise((resolve, reject) => {
@@ -177,6 +206,7 @@ async function forward(upstream, route, token, body, contentType, signal) {
     }, (upstreamResponse) => {
       // Raw node:http intentionally never follows HTTP redirects.
       const status = upstreamResponse.statusCode;
+      onHttpResponse?.();
       if (![200, 400, 401, 413, 422, 429, 500, 503].includes(status) || upstreamResponse.headers['content-encoding'] ||
         !/^application\/json(?:;\s*charset=utf-8)?$/iu.test(upstreamResponse.headers['content-type'] ?? '')) {
         upstreamResponse.destroy();
@@ -218,7 +248,7 @@ function validTemplateState(state, requiredMode) {
  * Serve the isolated Face Auth Development Test Console and same-origin loopback bridge.
  * Supports PREREGISTERED (strict v3-capture-lock, default) and EXPLORATORY (multi-trial dev mode).
  * Browser headers never reach the upstream inference diagnostic server.
- * @param {{port?:number, upstream?:string, allowCamera?:boolean, token?:string, mode?:string, sessionTtlMs?:number, maxTrials?:number}} [options]
+ * @param {{port?:number, upstream?:string, allowCamera?:boolean, token?:string, mode?:string, sessionTtlMs?:number, maxTrials?:number, controlPipe?:string, evidenceDir?:string}} [options]
  */
 export async function startDiagnosticsBridge({
   port = 8766,
@@ -228,23 +258,32 @@ export async function startDiagnosticsBridge({
   mode = RUN_MODES.PREREGISTERED,
   sessionTtlMs = 4 * 60 * 60 * 1000,
   maxTrials = 200,
+  controlPipe,
+  evidenceDir,
 } = {}) {
   const target = validateLoopbackUpstream(upstream);
   const runMode = normalizeRunMode(mode);
+  const isExploratory = runMode === RUN_MODES.EXPLORATORY;
   if (!Number.isInteger(port) || port < 0 || port > 65535 || typeof allowCamera !== 'boolean') {
     throw new Error('D4_INVALID_OPTIONS');
   }
   if (!Number.isFinite(sessionTtlMs) || sessionTtlMs < 1000 || !Number.isInteger(maxTrials) || maxTrials < 1 || maxTrials > 500) {
     throw new Error('D4_INVALID_OPTIONS');
   }
+  if ((controlPipe !== undefined && (!isExploratory || process.platform !== 'win32'
+    || typeof controlPipe !== 'string' || !CONTROL_PIPE_RE.test(controlPipe))) || (evidenceDir !== undefined && !isExploratory)) {
+    throw new Error('D4_INVALID_OPTIONS');
+  }
   if (typeof token !== 'string' || !/^[\x21-\x7e]{32,256}$/u.test(token)) throw new Error('D4_TOKEN_REQUIRED');
 
   const assets = await mountAssets();
-  const isExploratory = runMode === RUN_MODES.EXPLORATORY;
   const calibrationEvidence = !isExploratory && allowCamera ? await createLocalCalibrationEvidence() : null;
-  const exploratoryEvidence = isExploratory
-    ? await createLocalExploratoryEvidence({ allowCamera, sessionTtlMs, maxTrials })
-    : null;
+  let bridgeSecurityLocked = false;
+  const lockBridge = () => { bridgeSecurityLocked = true; };
+  const openExploratory = (ttlMs, limit) => createLocalExploratoryEvidence({
+    allowCamera, sessionTtlMs: ttlMs, maxTrials: limit, evidenceDir, onSecurityLock: lockBridge,
+  });
+  let exploratoryEvidence = isExploratory ? await openExploratory(sessionTtlMs, maxTrials) : null;
 
   // In-memory sanitized history for PREREGISTERED mode UI display (strict mode still writes its own v3 JSONL when allowCamera=true).
   const preregTrials = [];
@@ -271,22 +310,49 @@ export async function startDiagnosticsBridge({
     inFlight: 0,
     recoveryRequired: false,
     lastFaultCode: null,
+    remoteCompletionUnverified: false,
   };
   const upstreamGateView = () => ({
     inFlight: upstreamState.inFlight,
     busy: upstreamState.inFlight > 0,
     recoveryRequired: upstreamState.recoveryRequired,
     lastFaultCode: upstreamState.lastFaultCode,
+    ...(isExploratory ? {
+      remoteCompletionUnverified: upstreamState.remoteCompletionUnverified,
+      healthUpDoesNotConfirmRemoteIdle: true,
+    } : {}),
   });
-  const workbenchRun = exploratoryEvidence?.run;
+  const healthGateView = () => ({
+    upstreamBusy: upstreamState.inFlight > 0,
+    recoveryRequired: upstreamState.recoveryRequired,
+    remoteCompletionUnverified: upstreamState.remoteCompletionUnverified,
+    healthUpDoesNotConfirmRemoteIdle: true,
+  });
+  const activeWrites = new Set();
+  const trackWrite = async (work) => {
+    const pending = Promise.resolve().then(work);
+    activeWrites.add(pending);
+    try { return await pending; } finally { activeWrites.delete(pending); }
+  };
+  let shuttingDown = false;
+  let sessionTransition = false;
+  let expiryTimer;
+  let activeSubmission = null;
+  let remoteEnrollmentUnverified = false;
   let identityMayHaveTemplate = false;
   let enrollmentInFlight = false;
   let clearPending = null;
   const requiredMode = allowCamera ? 'ISOLATED_MODELS' : 'SYNTHETIC_FIXTURE';
-  function clearTemplate(reason, force = false) {
+  function requireAccepting() {
+    if (shuttingDown) throw new BridgeError(503, 'D4_BRIDGE_SHUTTING_DOWN');
+    if (sessionTransition) throw new BridgeError(409, 'D4_SESSION_TRANSITION_IN_PROGRESS');
+  }
+
+  function clearTemplate(reason, force = false, workbenchRun = exploratoryEvidence?.run) {
     if (!workbenchRun || (!force && !identityMayHaveTemplate)) return Promise.resolve({ status: 'NO_TEMPLATE' });
     if (clearPending) return clearPending;
     const overlapsEnrollment = enrollmentInFlight;
+    const recordCleared = identityMayHaveTemplate || reason === 'OPERATOR';
     clearPending = (async () => {
       const [status, data] = await forward(target, IDENTITY_PREFIX + 'clear', token,
         Buffer.from(JSON.stringify({ sessionId: workbenchRun.meta.sessionId })), 'application/json', AbortSignal.timeout(3500));
@@ -296,16 +362,18 @@ export async function startDiagnosticsBridge({
       // A close may beat an enrollment's request body to the upstream.
       // Keep cleanup pending until that operation settles, and log it once.
       identityMayHaveTemplate = overlapsEnrollment;
-      if (!overlapsEnrollment) await workbenchRun.recordTemplateCleared(reason);
+      if (!overlapsEnrollment && recordCleared) await workbenchRun.recordTemplateCleared(reason);
       return data;
     })().finally(() => { clearPending = null; });
     return clearPending;
   }
-  async function closeTemplateIfTerminal() {
+  async function closeTemplateIfTerminal(workbenchRun = exploratoryEvidence?.run) {
+    if (shuttingDown || sessionTransition || workbenchRun !== exploratoryEvidence?.run) return;
     if (!workbenchRun || !identityMayHaveTemplate) return;
-    const state = workbenchRun.view().status;
+    const { status: state, lockReason } = workbenchRun.view();
     if (state === 'ACTIVE') return;
-    const reason = state === 'EXPIRED' ? 'SESSION_EXPIRED' : state === 'LOCKED' ? 'SECURITY_LOCK' : 'SESSION_CLOSED';
+    const reason = state === 'EXPIRED' ? 'SESSION_EXPIRED' : lockReason === 'MAX_TRIALS_REACHED' ? lockReason
+      : state === 'LOCKED' ? 'SECURITY_LOCK' : 'SESSION_CLOSED';
     try {
       const joined = clearPending !== null;
       await clearTemplate(reason);
@@ -313,7 +381,20 @@ export async function startDiagnosticsBridge({
     } catch { /* Upstream TTL remains authoritative if cleanup cannot be confirmed. */ }
   }
 
-  const config = () => ({
+  function resetExpiryTimer() {
+    clearTimeout(expiryTimer);
+    const run = exploratoryEvidence?.run;
+    if (!run || shuttingDown) return;
+    expiryTimer = setTimeout(() => {
+      if (run !== exploratoryEvidence?.run || shuttingDown) return;
+      void trackWrite(async () => {
+        try { await run.ensureExpiryRecorded(); } finally { await closeTemplateIfTerminal(run); }
+      }).catch(() => {});
+    }, Math.max(1, Date.parse(run.view().expiresAtUtc) - Date.now()));
+    expiryTimer.unref();
+  }
+
+  const config = (page = null) => ({
     mode: runMode,
     spec: isExploratory ? EXPLORATORY_SPEC : CALIBRATION_SPEC,
     allowCamera,
@@ -323,6 +404,7 @@ export async function startDiagnosticsBridge({
       guideConfigVersion: GUIDE_CONFIG_VERSION,
     },
     serverModels: {
+      ...(isExploratory ? { modelVersion: EXPECTED_VERSIONS[requiredMode].modelVersion } : {}),
       modelBundleVersion: 'r02-bundle-v1',
       policyVersion: 'r02-policy-v1',
       preprocessVersion: 'r02-bgr112-sface-minifas80-v1',
@@ -332,10 +414,17 @@ export async function startDiagnosticsBridge({
       payloadMirrored: false,
       clientYawConvention: 'IMAGE_RIGHT_POSITIVE',
     },
-    evidenceDirHint: isExploratory ? '%LOCALAPPDATA%\\yixun\\p2-d4-evidence\\exploratory' : '%LOCALAPPDATA%\\yixun\\p2-d4-evidence',
+    evidenceDirHint: evidenceDir !== undefined ? 'CUSTOM_LOCAL_EVIDENCE_DIRECTORY'
+      : isExploratory ? '%LOCALAPPDATA%\\yixun\\p2-d4-evidence\\exploratory' : '%LOCALAPPDATA%\\yixun\\p2-d4-evidence',
     upstreamGate: upstreamGateView(),
     ...(calibrationEvidence ? { calibration: calibrationEvidence.run.view(), evidenceId: calibrationEvidence.evidenceId } : {}),
-    ...(exploratoryEvidence ? { workbench: exploratoryEvidence.run.view(), evidenceId: exploratoryEvidence.evidenceId } : {}),
+    ...(exploratoryEvidence ? {
+      workbench: exploratoryEvidence.run.view(), evidenceId: exploratoryEvidence.evidenceId,
+      operatorScope: exploratoryEvidence.run.scopeView(), bridgeSecurityLocked, shuttingDown,
+      ...(typeof page === 'string' && UUID_RE.test(page) ? {
+        pageAuthority: exploratoryEvidence.run.pageHasAuthority(page),
+      } : {}),
+    } : {}),
     ...(!isExploratory ? {
       history: {
         stats: computeWorkbenchStats(preregTrials),
@@ -366,6 +455,7 @@ export async function startDiagnosticsBridge({
   const server = createServer({
     requestTimeout: 10_000, headersTimeout: 5000, keepAliveTimeout: 2000, connectionsCheckingInterval: 1000,
   }, async (req, res) => {
+    let healthRequest = false;
     const send = (status, value) => {
       const bytes = Buffer.from(JSON.stringify(value));
       res.writeHead(status, {
@@ -379,6 +469,84 @@ export async function startDiagnosticsBridge({
 
       const parsedUrl = new URL(req.url ?? '/', origin);
       const path = parsedUrl.pathname;
+      const workbenchRun = exploratoryEvidence?.run;
+      const ensureCurrent = () => {
+        if (workbenchRun !== exploratoryEvidence?.run) throw new BridgeError(409, 'D4_SESSION_NOT_ACTIVE');
+      };
+      const maintainExpiry = () => {
+        if (!workbenchRun || shuttingDown || sessionTransition) return;
+        return trackWrite(() => workbenchRun.ensureExpiryRecorded());
+      };
+
+      if (workbenchRun && req.method === 'POST' && [SESSION_CONFIRM_PATH, SESSION_NEW_PATH].includes(path)) {
+        if (req.headers.origin !== origin || req.headers['x-face-diag-token'] !== undefined) {
+          throw new BridgeError(403, 'D4_WRONG_ORIGIN');
+        }
+        requireAccepting();
+        const page = req.headers['x-d4-page'];
+        if (!UUID_RE.test(page ?? '') || parsedUrl.search) throw new BridgeError(400, 'INVALID_REQUEST');
+        const value = await collectControlJson(req);
+        requireAccepting();
+        ensureCurrent();
+        const confirming = path === SESSION_CONFIRM_PATH;
+        const keys = confirming ? ['subjectScope', 'sessionTtlMin', 'maxTrials'] : ['sessionTtlMin', 'maxTrials'];
+        if (Object.keys(value).some((key) => !keys.includes(key))) throw new BridgeError(400, 'INVALID_REQUEST');
+        if (confirming && value.subjectScope !== 'SELF_ONLY') throw new BridgeError(403, 'D4_SCOPE_REQUIRES_SEPARATE_ADMISSION');
+        const settings = validatedSessionSettings(value, !confirming);
+
+        if (confirming) {
+          await trackWrite(async () => {
+            requireAccepting();
+            ensureCurrent();
+            try { await workbenchRun.confirmScope(page, settings, requireAccepting); }
+            catch (error) { if (error instanceof BridgeError) throw error; throw runError(error); }
+            resetExpiryTimer();
+          });
+        } else {
+          if (bridgeSecurityLocked) throw new BridgeError(409, 'D4_SECURITY_LOCKED');
+          const { status, lockReason } = workbenchRun.view();
+          if (status === 'ACTIVE') throw new BridgeError(409, 'D4_SESSION_STILL_ACTIVE');
+          if (!['CLOSED', 'EXPIRED'].includes(status) && !(status === 'LOCKED' && lockReason === 'MAX_TRIALS_REACHED')) {
+            throw new BridgeError(409, 'D4_SESSION_NOT_ACTIVE');
+          }
+          if (upstreamState.inFlight > 0 || clearPending || activeWrites.size > 0) throw new BridgeError(409, 'D4_UPSTREAM_BUSY');
+          if (upstreamState.recoveryRequired || upstreamState.remoteCompletionUnverified) {
+            throw new BridgeError(409, 'D4_UPSTREAM_RECOVERY_REQUIRED');
+          }
+          sessionTransition = true;
+          await trackWrite(async () => {
+            try {
+              await workbenchRun.ensureExpiryRecorded();
+              await clearTemplate(lockReason === 'MAX_TRIALS_REACHED' ? lockReason
+                : status === 'EXPIRED' ? 'SESSION_EXPIRED' : 'SESSION_CLOSED', true, workbenchRun);
+              if (shuttingDown) throw new BridgeError(503, 'D4_BRIDGE_SHUTTING_DOWN');
+              const previous = exploratoryEvidence;
+              let next;
+              try {
+                next = await openExploratory(settings.sessionTtlMin * 60_000, settings.maxTrials);
+                await next.run.attach(page);
+                if (shuttingDown || bridgeSecurityLocked) {
+                  try { await next.run.closeSession(null, 'BRIDGE_SHUTDOWN'); } finally { await next.close(); }
+                } else {
+                  exploratoryEvidence = next;
+                  await previous.close();
+                }
+              } catch {
+                lockBridge();
+                throw new BridgeError(503, 'D4_EVIDENCE_WRITE_FAILED');
+              }
+              resetExpiryTimer();
+              if (shuttingDown) throw new BridgeError(503, 'D4_BRIDGE_SHUTTING_DOWN');
+              if (bridgeSecurityLocked) throw new BridgeError(409, 'D4_SECURITY_LOCKED');
+            } catch (error) {
+              if (error instanceof BridgeError) throw error;
+              if (error?.code === 'D4_EVIDENCE_WRITE_FAILED') throw runError(error);
+              throw new BridgeError(502, 'D4_DIAGNOSTIC_UNAVAILABLE');
+            } finally { sessionTransition = false; }
+          });
+        }
+        return send(200, config());
+      }
 
       if (workbenchRun && ((req.method === 'GET' && path === BRIDGE_IDENTITY_PREFIX + 'status')
         || (req.method === 'POST' && path === BRIDGE_IDENTITY_PREFIX + 'clear'))) {
@@ -390,11 +558,14 @@ export async function startDiagnosticsBridge({
         if (clear && (req.headers.origin !== origin || (await collect(req, 32)).length)) {
           throw new BridgeError(403, 'D4_WRONG_ORIGIN');
         }
-        await workbenchRun.ensureExpiryRecorded();
+        if (clear) requireAccepting();
+        await maintainExpiry();
+        ensureCurrent();
+        if (clear) requireAccepting();
         let sessionId;
         try { ({ sessionId } = workbenchRun.templateAuthority(page, clear)); }
         catch (error) { throw runError(error); }
-        if (clear) return send(200, await clearTemplate('OPERATOR', true));
+        if (clear) return send(200, await clearTemplate('OPERATOR', true, workbenchRun));
         const [status, info] = await forward(target, IDENTITY_PREFIX + 'status?sessionId=' + sessionId,
           token, null, null, AbortSignal.timeout(3500));
         if (status !== 200 || !validTemplateState(info, requiredMode)) throw new BridgeError(502, 'UPSTREAM_PROTOCOL_ERROR');
@@ -404,14 +575,14 @@ export async function startDiagnosticsBridge({
       }
 
       if (req.method === 'GET' && path === '/bridge/config') {
-        if (exploratoryEvidence) await exploratoryEvidence.run.ensureExpiryRecorded();
-        return send(200, config());
+        await maintainExpiry();
+        return send(200, config(req.headers['x-d4-page']));
       }
       if (req.method === 'GET' && path === '/favicon.ico') return res.writeHead(204, headers).end();
 
       // Sanitized history & export routes (read-only allowlisted summary).
       if (req.method === 'GET' && path === '/bridge/workbench/history') {
-        if (exploratoryEvidence) await exploratoryEvidence.run.ensureExpiryRecorded();
+        await maintainExpiry();
         const { stats, trials, templateEvents = [] } = workbenchRun?.view()
           ?? { stats: computeWorkbenchStats(preregTrials), trials: preregTrials.map((r) => ({ ...r })) };
         return send(200, { mode: runMode, spec: isExploratory ? EXPLORATORY_SPEC : CALIBRATION_SPEC, stats, trials,
@@ -459,63 +630,75 @@ export async function startDiagnosticsBridge({
         if (req.headers.origin !== origin || req.headers['x-face-diag-token']) throw new BridgeError(403, 'D4_WRONG_ORIGIN');
         const page = req.headers['x-d4-page'];
         if (!UUID_RE.test(page ?? '')) throw new BridgeError(400, 'INVALID_REQUEST');
+        requireAccepting();
         if ((await collect(req, 32)).length) throw new BridgeError(400, 'INVALID_REQUEST');
+        requireAccepting();
+        ensureCurrent();
+        const start = path === '/bridge/workbench/trial/start';
         let startedTrial = null;
         let clientDisconnected = false;
         const onStartClose = () => {
           if (!res.writableEnded) {
             clientDisconnected = true;
             if (startedTrial) {
-              void exploratoryEvidence.run.interruptTrial(startedTrial, {
+              void trackWrite(() => workbenchRun.interruptTrial(startedTrial, {
                 reason: 'BRIDGE_INTERRUPTED',
                 phase: 'STARTING',
-              }).catch(() => {});
+              })).catch(() => {});
             }
           }
         };
-        if (path === '/bridge/workbench/trial/start') res.once('close', onStartClose);
+        if (start) res.once('close', onStartClose);
         try {
-          if (path === '/bridge/workbench/page') {
-            await exploratoryEvidence.run.attach(page);
-          } else if (path === '/bridge/workbench/trial/start') {
-            await exploratoryEvidence.run.ensureExpiryRecorded();
-            if (upstreamState.inFlight > 0 || clearPending) throw new BridgeError(409, 'D4_UPSTREAM_BUSY');
-            if (upstreamState.recoveryRequired) throw new BridgeError(409, 'D4_UPSTREAM_RECOVERY_REQUIRED');
-            const action = req.headers['x-d4-action'];
-            const mod = req.headers['x-d4-module'] ?? CONSOLE_MODULES.POSE_CAPTURE;
-            startedTrial = await exploratoryEvidence.run.startTrial(
-              page, action, mod, req.headers['x-d4-test-type'], req.headers['x-d4-sample-category'],
-            );
-            if (clientDisconnected || res.destroyed) {
-              await exploratoryEvidence.run.interruptTrial(startedTrial, {
-                reason: 'BRIDGE_INTERRUPTED',
-                phase: 'STARTING',
-              }).catch(() => {});
-              return;
+          await trackWrite(async () => {
+            requireAccepting();
+            ensureCurrent();
+            if (path === '/bridge/workbench/page') {
+              await workbenchRun.attach(page);
+            } else if (start) {
+              if (!workbenchRun.scopeView().confirmed) throw new BridgeError(409, 'D4_SCOPE_NOT_CONFIRMED');
+              const sampleCategory = req.headers['x-d4-sample-category'];
+              if (allowCamera && sampleCategory !== undefined && sampleCategory !== 'LIVE_HUMAN') {
+                throw new BridgeError(403, 'D4_SCOPE_REQUIRES_SEPARATE_ADMISSION');
+              }
+              if (upstreamState.inFlight > 0 || clearPending) throw new BridgeError(409, 'D4_UPSTREAM_BUSY');
+              if (upstreamState.recoveryRequired) throw new BridgeError(409, 'D4_UPSTREAM_RECOVERY_REQUIRED');
+              const action = req.headers['x-d4-action'];
+              const mod = req.headers['x-d4-module'] ?? CONSOLE_MODULES.POSE_CAPTURE;
+              startedTrial = await workbenchRun.startTrial(
+                page, action, mod, req.headers['x-d4-test-type'], sampleCategory, requireAccepting,
+              );
+              if (clientDisconnected || res.destroyed) {
+                await workbenchRun.interruptTrial(startedTrial, {
+                  reason: 'BRIDGE_INTERRUPTED',
+                  phase: 'STARTING',
+                }).catch(() => {});
+              }
+            } else if (path === '/bridge/workbench/trial/abort') {
+              const trialIdHeader = req.headers['x-d4-trial-id'];
+              if (trialIdHeader !== undefined && !UUID_RE.test(trialIdHeader)) throw new BridgeError(400, 'INVALID_REQUEST');
+              await workbenchRun.abortTrial(
+                page,
+                trialIdHeader ?? null,
+                req.headers['x-d4-stop-reason'],
+                req.headers['x-d4-stop-phase'],
+                {
+                  captureDurationMs: parseDurationHeader(req.headers['x-d4-capture-ms']),
+                  reviewDurationMs: parseDurationHeader(req.headers['x-d4-review-ms']),
+                },
+              );
+            } else {
+              await workbenchRun.closeSession(page, 'OPERATOR_CLOSED_SESSION');
             }
-          } else if (path === '/bridge/workbench/trial/abort') {
-            const trialIdHeader = req.headers['x-d4-trial-id'];
-            if (trialIdHeader !== undefined && !UUID_RE.test(trialIdHeader)) throw new BridgeError(400, 'INVALID_REQUEST');
-            await exploratoryEvidence.run.abortTrial(
-              page,
-              trialIdHeader ?? null,
-              req.headers['x-d4-stop-reason'],
-              req.headers['x-d4-stop-phase'],
-              {
-                captureDurationMs: parseDurationHeader(req.headers['x-d4-capture-ms']),
-                reviewDurationMs: parseDurationHeader(req.headers['x-d4-review-ms']),
-              },
-            );
-          } else {
-            await exploratoryEvidence.run.closeSession(page, 'OPERATOR_CLOSED_SESSION');
-          }
+          });
         } catch (error) {
           if (error instanceof BridgeError) throw error;
           throw runError(error);
         } finally {
-          if (path === '/bridge/workbench/trial/start') res.off('close', onStartClose);
-          await closeTemplateIfTerminal();
+          if (start) res.off('close', onStartClose);
+          await closeTemplateIfTerminal(workbenchRun);
         }
+        if (res.destroyed) return;
         return send(200, config());
       }
 
@@ -526,6 +709,7 @@ export async function startDiagnosticsBridge({
       const route = identityOp ? IDENTITY_PREFIX + identityOp : isLivenessAnalyze ? '/diag/v1/liveness/analyze'
         : path === '/bridge/diag/analyze' && req.method === 'POST' ? '/diag/v1/analyze'
         : path === '/bridge/diag/health' && req.method === 'GET' ? '/diag/v1/health' : null;
+      healthRequest = route === '/diag/v1/health';
       if (route) {
         let body;
         let action;
@@ -548,6 +732,7 @@ export async function startDiagnosticsBridge({
             throw new BridgeError(400, 'INVALID_REQUEST');
           }
           if (isExploratory) {
+            requireAccepting();
             if (upstreamState.inFlight > 0 || clearPending) throw new BridgeError(409, 'D4_UPSTREAM_BUSY');
             if (upstreamState.recoveryRequired) throw new BridgeError(409, 'D4_UPSTREAM_RECOVERY_REQUIRED');
           }
@@ -555,12 +740,14 @@ export async function startDiagnosticsBridge({
           if (calibrationEvidence) {
             try { calibrationCapture = calibrationEvidence.run.pendingCapture(page); }
             catch (error) { reservationError = runError(error); }
-          } else if (exploratoryEvidence) {
-            await exploratoryEvidence.run.ensureExpiryRecorded();
+          } else if (workbenchRun) {
+            await maintainExpiry();
+            requireAccepting();
+            ensureCurrent();
             if (!UUID_RE.test(page ?? '') || !UUID_RE.test(trialId ?? '')) {
               reservationError = new BridgeError(400, 'INVALID_REQUEST');
             } else {
-              try { exploratoryReservation = exploratoryEvidence.run.pendingTrial(page, trialId); }
+              try { exploratoryReservation = workbenchRun.pendingTrial(page, trialId); }
               catch (error) { reservationError = runError(error); }
             }
           }
@@ -568,24 +755,25 @@ export async function startDiagnosticsBridge({
           catch (error) {
             if (calibrationCapture && !req.complete) await calibrationEvidence.run.interruptCapture(calibrationCapture);
             if (exploratoryReservation && !req.complete) {
-              await exploratoryEvidence.run.interruptTrial(exploratoryReservation, {
+              await trackWrite(() => workbenchRun.interruptTrial(exploratoryReservation, {
                 reason: 'BRIDGE_INTERRUPTED', phase: 'CAPTURE',
-              }).catch(() => {});
+              })).catch(() => {});
             }
             throw error;
           }
           if (reservationError) throw reservationError;
-          if (calibrationEvidence || exploratoryEvidence) {
+          if (calibrationEvidence || workbenchRun) {
             ({ action, testType, multiFaceDetected, hasValidSummary, parts } =
               await parseValidatedUpload(body, contentType, isLivenessAnalyze, identityType));
           } else {
             try { ({ action, multiFaceDetected } = await parseValidatedUpload(body, contentType)); }
             catch { action = null; }
           }
+          if (workbenchRun) { requireAccepting(); ensureCurrent(); }
           // R01 defense-in-depth: refuse forwarding and lock session if reviewed summary contains >1 face.
-          if (exploratoryEvidence && multiFaceDetected) {
-            await exploratoryEvidence.run.securityLock('BYSTANDER_OR_UNAUTHORIZED_SUBJECT', 'REVIEWING', exploratoryReservation, 'MULTI_FACE');
-            await closeTemplateIfTerminal();
+          if (workbenchRun && multiFaceDetected) {
+            await trackWrite(() => workbenchRun.securityLock('BYSTANDER_OR_UNAUTHORIZED_SUBJECT', 'REVIEWING', exploratoryReservation, 'MULTI_FACE'));
+            await closeTemplateIfTerminal(workbenchRun);
             throw new BridgeError(409, 'BYSTANDER_OR_UNAUTHORIZED_SUBJECT');
           }
           if (!hasValidSummary || (exploratoryReservation && exploratoryReservation.testType !== testType)) {
@@ -601,9 +789,9 @@ export async function startDiagnosticsBridge({
           if (!res.writableEnded) {
             if (calibrationCapture) void calibrationEvidence.run.interruptCapture(calibrationCapture).catch(() => {});
             if (exploratoryReservation) {
-              void exploratoryEvidence.run.interruptTrial(exploratoryReservation, {
+              void trackWrite(() => workbenchRun.interruptTrial(exploratoryReservation, {
                 reason: 'BRIDGE_INTERRUPTED',
-              }).catch(() => {});
+              })).catch(() => {});
             }
             cancel.abort();
           }
@@ -613,6 +801,7 @@ export async function startDiagnosticsBridge({
         const timer = setTimeout(() => cancel.abort(), 20_000);
         let calibrationAttempt;
         let exploratoryAttempt;
+        let submission;
         const t0 = performance.now();
         try {
           if (calibrationEvidence && action) {
@@ -622,13 +811,17 @@ export async function startDiagnosticsBridge({
               await calibrationEvidence.run.complete(calibrationAttempt, null, null, performance.now() - t0);
               return;
             }
-          } else if (exploratoryEvidence && action) {
+          } else if (workbenchRun && action) {
+            requireAccepting();
+            ensureCurrent();
             if (upstreamState.inFlight > 0 || clearPending) throw new BridgeError(409, 'D4_UPSTREAM_BUSY');
             if (upstreamState.recoveryRequired) throw new BridgeError(409, 'D4_UPSTREAM_RECOVERY_REQUIRED');
-            try { exploratoryAttempt = await exploratoryEvidence.run.beginSubmit(page, exploratoryReservation, action, testType); }
-            catch (error) { throw runError(error); }
+            upstreamState.inFlight++;
+            activeSubmission = submission = { cancel, identityOp, dispatched: false, httpResponseKnown: false, cutoff: false };
+            try { exploratoryAttempt = await workbenchRun.beginSubmit(page, exploratoryReservation, action, testType, requireAccepting); }
+            catch (error) { if (error instanceof BridgeError) throw error; throw runError(error); }
             if (cancel.signal.aborted) {
-              await exploratoryEvidence.run.interruptTrial(exploratoryAttempt, {
+              await workbenchRun.interruptTrial(exploratoryAttempt, {
                 reason: 'BRIDGE_INTERRUPTED', phase: 'SUBMIT', transportDurationMs: performance.now() - t0,
               }).catch(() => {});
               return;
@@ -636,11 +829,6 @@ export async function startDiagnosticsBridge({
           }
 
           let result;
-          const trackAnalyzeOccupancy = req.method === 'POST' && isExploratory;
-          if (trackAnalyzeOccupancy) {
-            if (upstreamState.inFlight > 0) throw new BridgeError(409, 'D4_UPSTREAM_BUSY');
-            upstreamState.inFlight++;
-          }
           try {
             if (identityOp) {
               const [status, info] = await forward(target, '/diag/v1/health', token, null, null, cancel.signal);
@@ -669,7 +857,12 @@ export async function startDiagnosticsBridge({
                 enrollmentInFlight = true;
               }
             }
-            result = await forward(target, route, token, body, contentType, cancel.signal);
+            if (submission) {
+              if (submission.cutoff || cancel.signal.aborted) throw new Error('D4_UPSTREAM_TIMEOUT');
+              submission.dispatched = true;
+            }
+            result = await forward(target, route, token, body, contentType, cancel.signal, submission
+              ? () => { submission.httpResponseKnown = true; } : undefined);
             if (identityType && (result[1].identityOutcome === 'ENROLL_SUCCESS'
               ? !validTemplateState(result[1].template, requiredMode) || result[1].template.status !== 'TEMPLATE_ACTIVE'
                 || result[1].template.templateId !== result[1].templateId
@@ -678,39 +871,43 @@ export async function startDiagnosticsBridge({
             const elapsed = performance.now() - t0;
             const protocolErr = isProtocolForwardError(error)
               || ((isLivenessAnalyze || identityType) && (error instanceof SyntaxError || error instanceof TypeError));
-            if (trackAnalyzeOccupancy) {
+            if (submission) {
               upstreamState.recoveryRequired = true;
               upstreamState.lastFaultCode = protocolErr ? 'UPSTREAM_PROTOCOL_ERROR' : 'UPSTREAM_UNREACHABLE';
+              if (submission.dispatched && !submission.httpResponseKnown) {
+                upstreamState.remoteCompletionUnverified = true;
+                if (identityOp === 'enroll') remoteEnrollmentUnverified = true;
+              }
             }
             if (calibrationAttempt) {
               await calibrationEvidence.run.complete(calibrationAttempt, 502, { publicErrorCode: 'D4_DIAGNOSTIC_UNAVAILABLE' }, elapsed);
             } else if (exploratoryAttempt) {
-              await exploratoryEvidence.run.interruptTrial(exploratoryAttempt, {
-                reason: protocolErr
+              await workbenchRun.interruptTrial(exploratoryAttempt, {
+                reason: submission?.cutoff ? 'BRIDGE_SHUTDOWN' : protocolErr
                   ? 'UPSTREAM_PROTOCOL_ERROR'
                   : (cancel.signal.aborted ? 'BRIDGE_INTERRUPTED' : 'UPSTREAM_UNREACHABLE'),
                 outcome: protocolErr ? 'PROTOCOL_ERROR' : (cancel.signal.aborted ? 'UNKNOWN_RESULT' : 'UPSTREAM_UNAVAILABLE'),
                 phase: 'SUBMIT',
                 transportDurationMs: elapsed,
                 publicErrorCode: 'D4_DIAGNOSTIC_UNAVAILABLE',
+                closeOnLimit: !submission?.cutoff,
               }).catch(() => {});
             }
             throw new BridgeError(502, protocolErr ? 'UPSTREAM_PROTOCOL_ERROR' : 'D4_DIAGNOSTIC_UNAVAILABLE');
           } finally {
             if (identityOp === 'enroll') enrollmentInFlight = false;
-            if (trackAnalyzeOccupancy) upstreamState.inFlight = Math.max(0, upstreamState.inFlight - 1);
           }
 
           const elapsed = performance.now() - t0;
 
-          // Health check clears recoveryRequired only when no analyze call is in flight and upstream reports 200 UP.
+          // Health confirms availability. It cannot prove an unacknowledged remote request is idle.
           if (req.method === 'GET' && route === '/diag/v1/health') {
-            if (upstreamState.inFlight === 0 && result[0] === 200 && result[1]?.status === 'UP') {
+            if (!upstreamState.remoteCompletionUnverified && upstreamState.inFlight === 0 && result[0] === 200 && result[1]?.status === 'UP') {
               upstreamState.recoveryRequired = false;
               upstreamState.lastFaultCode = null;
             }
             if (isExploratory) {
-              result[1] = { ...result[1], upstreamBusy: upstreamState.inFlight > 0, recoveryRequired: upstreamState.recoveryRequired };
+              result[1] = { ...result[1], ...healthGateView() };
             }
           }
 
@@ -729,7 +926,7 @@ export async function startDiagnosticsBridge({
             }));
           } else if (exploratoryAttempt) {
             const wasInterruptedInFlight = exploratoryAttempt.finalized === true;
-            const sanitized = await exploratoryEvidence.run.completeTrial(exploratoryAttempt, ...result, {
+            const sanitized = await workbenchRun.completeTrial(exploratoryAttempt, ...result, {
               captureDurationMs, reviewDurationMs, transportDurationMs: elapsed,
             });
             const isUpstreamAbnormal = wasInterruptedInFlight
@@ -766,7 +963,11 @@ export async function startDiagnosticsBridge({
         } finally {
           clearTimeout(timer);
           res.off('close', abortIfClosed);
-          await closeTemplateIfTerminal();
+          if (submission) {
+            upstreamState.inFlight--;
+            if (activeSubmission === submission) activeSubmission = null;
+          }
+          await closeTemplateIfTerminal(workbenchRun);
         }
       }
 
@@ -779,12 +980,14 @@ export async function startDiagnosticsBridge({
       res.writeHead(200, { ...headers, 'Content-Type': CONTENT_TYPES[extension], 'Content-Length': bytes.length })
         .end(req.method === 'HEAD' ? undefined : bytes);
     } catch (error) {
+      if (isExploratory && error?.code === 'D4_EVIDENCE_WRITE_FAILED') error = runError(error);
       if (res.destroyed) return;
       req.resume();
       const status = error instanceof BridgeError ? error.status : 502;
       send(status, {
         overallStatus: 'REJECT',
         publicErrorCode: error instanceof BridgeError ? error.message : 'D4_DIAGNOSTIC_UNAVAILABLE',
+        ...(isExploratory && healthRequest ? healthGateView() : {}),
       });
     }
   });
@@ -793,39 +996,122 @@ export async function startDiagnosticsBridge({
   server.on('clientError', (_error, socket) => destroy(socket));
   server.on('connection', (socket) => socket.on('error', () => destroy(socket)));
 
-  const closeEvidence = async () => {
-    if (calibrationEvidence) await calibrationEvidence.close();
-    if (exploratoryEvidence) {
-      await clearTemplate('BRIDGE_SHUTDOWN').catch(() => {});
-      try { await exploratoryEvidence.run.closeSession(null, 'OPERATOR_CLOSED_SESSION'); } catch { /* best-effort shutdown */ }
-      await exploratoryEvidence.close();
+  const stopHttp = () => new Promise((resolve, reject) => {
+    server.close((error) => (error ? reject(error) : resolve()));
+    server.closeAllConnections();
+  });
+  let closing;
+  let pipeServer;
+  const pipeSockets = new Map();
+  const shutdown = (forceTemplateClear = false) => {
+    if (closing) return closing;
+    if (!isExploratory) {
+      closing = stopHttp().finally(() => calibrationEvidence?.close());
+      return closing;
     }
+    shuttingDown = true;
+    clearTimeout(expiryTimer);
+    pipeServer?.close();
+    for (const [socket, accepted] of pipeSockets) if (!accepted) destroy(socket);
+    closing = (async () => {
+      const deadline = performance.now() + SHUTDOWN_SETTLE_MS;
+      while (upstreamState.inFlight || activeWrites.size || clearPending) {
+        const remaining = deadline - performance.now();
+        if (remaining <= 0) break;
+        await new Promise((resolve) => setTimeout(resolve, Math.min(remaining, 20)));
+      }
+      const inFlightSettled = upstreamState.inFlight === 0;
+      const run = exploratoryEvidence.run;
+      const settling = run.settleForShutdown().catch(() => {});
+      if (!inFlightSettled && activeSubmission) {
+        activeSubmission.cutoff = true;
+        if (activeSubmission.dispatched && !activeSubmission.httpResponseKnown) {
+          upstreamState.remoteCompletionUnverified = true;
+          upstreamState.recoveryRequired = true;
+          if (activeSubmission.identityOp === 'enroll') remoteEnrollmentUnverified = true;
+        }
+        activeSubmission.cancel.abort();
+      }
+      await settling;
+      let templateCleared = false;
+      try {
+        await clearTemplate('BRIDGE_SHUTDOWN', forceTemplateClear, run);
+        templateCleared = !enrollmentInFlight && !remoteEnrollmentUnverified;
+        // A pre-shutdown clear might have overlapped enrollment. Recheck after settlement.
+        if (templateCleared && identityMayHaveTemplate) {
+          await clearTemplate('BRIDGE_SHUTDOWN', true, run);
+          templateCleared = !identityMayHaveTemplate;
+        }
+      } catch { /* Report uncertainty; the isolated service remains responsible for TTL. */ }
+      try { await run.closeSession(null, 'BRIDGE_SHUTDOWN'); } catch { /* The failed write remains visible in the receipt. */ }
+      const sessionClosed = run.closedRecorded();
+      let evidenceFlushed = false;
+      try { await exploratoryEvidence.close(); evidenceFlushed = true; }
+      catch { lockBridge(); }
+      await stopHttp();
+      return { status: 'SHUTDOWN_COMPLETE', inFlightSettled, templateCleared, sessionClosed, evidenceFlushed,
+        remoteCompletionUnverified: upstreamState.remoteCompletionUnverified };
+    })();
+    return closing;
   };
+
+  function acceptPipeSocket(socket) {
+    pipeSockets.set(socket, false);
+    socket.setTimeout(5000, () => destroy(socket));
+    socket.once('close', () => pipeSockets.delete(socket));
+    socket.on('error', () => destroy(socket));
+    const reply = (value) => {
+      if (!socket.destroyed) socket.end(JSON.stringify(value) + '\n');
+    };
+    let bytes = Buffer.alloc(0);
+    const receive = (chunk) => {
+      if (chunk.length > MAX_CONTROL_JSON + 1 - bytes.length) {
+        socket.off('data', receive);
+        return reply({ status: 'INVALID_REQUEST' });
+      }
+      bytes = Buffer.concat([bytes, chunk]);
+      const newline = bytes.indexOf(0x0a);
+      if (newline === -1) return;
+      socket.off('data', receive);
+      try {
+        const value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, newline)));
+        if (newline !== bytes.length - 1 || !value || typeof value !== 'object' || Array.isArray(value)
+          || Object.keys(value).length !== 1 || value.action !== 'SHUTDOWN') throw new Error();
+      } catch { return reply({ status: 'INVALID_REQUEST' }); }
+      pipeSockets.set(socket, true);
+      socket.setTimeout(0);
+      void shutdown(true).then(reply, () => reply({ status: 'SHUTDOWN_FAILED' }));
+    };
+    socket.on('data', receive);
+  }
 
   try {
     await new Promise((resolve, reject) => {
-      server.on('error', reject);
+      server.once('error', reject);
       server.listen(port, '127.0.0.1', resolve);
     });
+    origin = `http://127.0.0.1:${server.address().port}`;
+    if (controlPipe !== undefined) {
+      pipeServer = createPipeServer(acceptPipeSocket);
+      await new Promise((resolve, reject) => {
+        pipeServer.once('error', reject);
+        pipeServer.listen('\\\\.\\pipe\\' + controlPipe, resolve);
+      });
+    }
   } catch (error) {
-    await closeEvidence();
+    if (server.listening) await stopHttp();
+    if (calibrationEvidence) await calibrationEvidence.close();
+    if (exploratoryEvidence) {
+      try { await exploratoryEvidence.run.closeSession(null, 'BRIDGE_SHUTDOWN'); } finally { await exploratoryEvidence.close(); }
+    }
     throw error;
   }
-  origin = `http://127.0.0.1:${server.address().port}`;
-  const expiryTimer = workbenchRun && setTimeout(() => {
-    void workbenchRun.ensureExpiryRecorded().catch(() => {}).finally(closeTemplateIfTerminal);
-  }, Math.max(1, Date.parse(workbenchRun.view().expiresAtUtc) - Date.now()));
-  expiryTimer?.unref();
-  let closing;
+  resetExpiryTimer();
   return {
     origin,
     mode: runMode,
-    evidenceId: calibrationEvidence?.evidenceId ?? exploratoryEvidence?.evidenceId ?? null,
-    close: () => closing ??= new Promise((resolve, reject) => {
-      server.close((error) => (error ? reject(error) : resolve()));
-      server.closeAllConnections();
-      clearTimeout(expiryTimer);
-    }).finally(closeEvidence),
+    get evidenceId() { return calibrationEvidence?.evidenceId ?? exploratoryEvidence?.evidenceId ?? null; },
+    close: () => shutdown(),
   };
 }
 
@@ -842,6 +1128,8 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
       else if (arg === '--port' && /^\d{1,5}$/u.test(args[i + 1] ?? '')) options.port = Number(args[++i]);
       else if (arg === '--upstream' && args[i + 1]) options.upstream = args[++i];
       else if (arg === '--mode' && args[i + 1]) options.mode = args[++i];
+      else if (arg === '--control-pipe' && CONTROL_PIPE_RE.test(args[i + 1] ?? '')) options.controlPipe = args[++i];
+      else if (arg === '--evidence-dir' && args[i + 1]) options.evidenceDir = args[++i];
       else if (arg === '--session-ttl-min' && /^[1-9]\d{0,2}$/u.test(args[i + 1] ?? '')) {
         const mins = Number(args[++i]);
         if (mins < 5 || mins > 720) throw new Error('D4_INVALID_OPTIONS');
@@ -854,9 +1142,11 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
     }
     const bridge = await startDiagnosticsBridge(options);
     console.log(bridge.origin);
-    for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => void bridge.close());
+    for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => {
+      void bridge.close().catch(() => { process.exitCode = 1; });
+    });
   } catch (error) {
-    const safe = ['D4_UPSTREAM_MUST_BE_IPV4_LOOPBACK', 'D4_TOKEN_REQUIRED', 'D4_INVALID_OPTIONS'];
+    const safe = ['D4_UPSTREAM_MUST_BE_IPV4_LOOPBACK', 'D4_TOKEN_REQUIRED', 'D4_INVALID_OPTIONS', 'D4_UNSAFE_EVIDENCE_DIRECTORY'];
     console.error(safe.includes(error?.message) ? error.message : 'D4_BRIDGE_START_FAILED');
     process.exitCode = 1;
   }

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer, request } from 'node:http';
+import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -166,6 +167,31 @@ function makeUploadBody(action, frameCount = 6, { testType = null, summary = nul
   return body;
 }
 
+function opsSession(bridge, page, action, payload, headers = {}) {
+  return fetch(`${bridge.origin}/bridge/workbench/session/${action}`, {
+    method: 'POST',
+    headers: { Origin: bridge.origin, 'X-D4-Page': page, 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify(payload),
+  });
+}
+
+function sendShutdown(pipeName) {
+  const pipe = createConnection(`\\\\.\\pipe\\${pipeName}`);
+  const receipt = new Promise((resolve, reject) => {
+    let raw = '';
+    pipe.on('error', reject);
+    pipe.on('data', (chunk) => { raw += chunk; });
+    pipe.on('end', () => {
+      try { resolve({ raw, result: JSON.parse(raw) }); } catch (error) { reject(error); }
+    });
+    pipe.on('close', () => reject(new Error('D4_TEST_PIPE_CLOSED_BEFORE_RECEIPT')));
+    pipe.on('connect', () => pipe.write('{"action":"SHUTDOWN"}\n'));
+  });
+  // Cleanup still waits for the receipt promise when a preceding assertion fails.
+  receipt.catch(() => {});
+  return { pipe, receipt };
+}
+
 async function withExploratoryBridge({ responder, options = {} }, check) {
   const root = await mkdtemp(join(tmpdir(), 'p2-d4-exploratory-test-'));
   const previous = process.env.LOCALAPPDATA;
@@ -185,6 +211,10 @@ async function withExploratoryBridge({ responder, options = {} }, check) {
     }
     if (responder) {
       await responder(req, res, buf, requests.length);
+      return;
+    }
+    if (req.url === `${IDENTITY_UPSTREAM}/clear`) {
+      res.writeHead(200, { 'content-type': 'application/json' }).end('{"status":"NO_TEMPLATE"}');
       return;
     }
     res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(makeReceipt({ pass: true })));
@@ -224,10 +254,9 @@ async function withExploratoryBridge({ responder, options = {} }, check) {
         body: makeUploadBody(action, frameCount, { testType, summary }),
       },
     );
-    const readLedger = async () => {
-      const cfg = await config();
-      assert(cfg.evidenceId.startsWith('exploratory/p2-d4-exploratory-'));
-      const fullPath = join(root, 'yixun', 'p2-d4-evidence', cfg.evidenceId);
+    const readLedger = async (evidenceId = bridge.evidenceId) => {
+      assert(evidenceId.startsWith('exploratory/p2-d4-exploratory-'));
+      const fullPath = join(root, 'yixun', 'p2-d4-evidence', evidenceId);
       const raw = await readFile(fullPath, 'utf8');
       return { raw, rows: raw.trim().split('\n').map((line) => JSON.parse(line)) };
     };
@@ -406,16 +435,24 @@ test('B: interrupted HTTP upload records TRIAL_INTERRUPTED without reaching upst
     assert.equal(afterUnknown.trials[1].stopReason, 'UPSTREAM_UNREACHABLE');
     assert.equal(afterUnknown.stats.unknownResultCount, 1);
 
-    // 3. Before health check, R02 blocks starting next trial after upstream fault; after health check confirms UP, next trial succeeds
+    // No HTTP response means inference completion is unknown, even if health is UP.
     upstreamFail = false;
     const blockedBeforeRecovery = await control('trial/start', page, { 'X-D4-Action': 'TURN_LEFT' });
     assert.equal(blockedBeforeRecovery.status, 409);
     assert.equal((await blockedBeforeRecovery.json()).publicErrorCode, 'D4_UPSTREAM_RECOVERY_REQUIRED');
-    assert.equal((await fetch(`${bridge.origin}/bridge/diag/health`)).status, 200);
-
-    const t3 = (await (await control('trial/start', page, { 'X-D4-Action': 'TURN_LEFT' })).json()).workbench.activeTrial.trialId;
-    assert.equal((await submit(page, t3, 'TURN_LEFT')).status, 200);
-    assert.equal((await config()).workbench.stats.passCount, 1);
+    const health = await fetch(`${bridge.origin}/bridge/diag/health`);
+    assert.equal(health.status, 200);
+    assert.deepEqual(
+      (({ status, recoveryRequired, remoteCompletionUnverified, healthUpDoesNotConfirmRemoteIdle }) =>
+        ({ status, recoveryRequired, remoteCompletionUnverified, healthUpDoesNotConfirmRemoteIdle }))(await health.json()),
+      { status: 'UP', recoveryRequired: true, remoteCompletionUnverified: true, healthUpDoesNotConfirmRemoteIdle: true },
+    );
+    assert.equal((await config()).upstreamGate.remoteCompletionUnverified, true);
+    assert.equal((await config()).upstreamGate.healthUpDoesNotConfirmRemoteIdle, true);
+    assert.equal((await control('trial/start', page, { 'X-D4-Action': 'TURN_LEFT' })).status, 409);
+    assert.equal((await control('session/close', page)).status, 200);
+    assert.equal((await opsSession(bridge, page, 'new', { sessionTtlMin: 5, maxTrials: 1 })).status, 409);
+    assert.equal(requests.filter((r) => r.url === '/diag/v1/analyze').length, 1);
   });
 });
 
@@ -1569,5 +1606,184 @@ test('Module C close during enroll suppresses the late receipt and rechecks the 
     assert.equal(rows.filter((row) => row.kind === 'TEMPLATE_CLEARED').length, 1);
     assert.equal(rows.filter((row) => row.kind === 'TRIAL_INTERRUPTED').length, 1);
     assert.doesNotMatch(raw, /ENROLL_SUCCESS|0123456789abcdef0123456789abcdef/u);
+  });
+});
+
+test('OPS.2 requires per-session real-input scope, bounds session settings, and records a distinct ledger at the trial limit', async () => {
+  await withExploratoryBridge({ options: { allowCamera: true } }, async ({ bridge, config, control, readLedger, token }) => {
+    const page = randomUUID();
+    assert.equal((await control('page', page)).status, 200);
+    const first = await config();
+    assert.equal(first.operatorScope.subjectScope, 'SELF_ONLY');
+    assert.equal(first.operatorScope.confirmed, false);
+    assert.equal(first.serverModels.modelVersion, 'r02-bundle-v1');
+    const start = () => control('trial/start', page, { 'X-D4-Action': 'TURN_LEFT' });
+    const premature = await start();
+    assert.equal(premature.status, 409);
+    assert.equal((await premature.json()).publicErrorCode, 'D4_SCOPE_NOT_CONFIRMED');
+    const valid = { subjectScope: 'SELF_ONLY', sessionTtlMin: 5, maxTrials: 1 };
+    const confirm = (data = valid, headers) => opsSession(bridge, page, 'confirm-scope', data, headers);
+    const denied = await confirm({ ...valid, subjectScope: 'OTHER_PERSON' });
+    assert.equal(denied.status, 403);
+    assert.equal((await denied.json()).publicErrorCode, 'D4_SCOPE_REQUIRES_SEPARATE_ADMISSION');
+    for (const changes of [{ sessionTtlMin: 4 }, { sessionTtlMin: 721 }, { maxTrials: 0 },
+      { maxTrials: 501 }, { maxTrials: '3' }, { other: 1 }, { other: 'x'.repeat(513) }]) {
+      assert.equal((await confirm({ ...valid, ...changes })).ok, false);
+    }
+    assert.equal((await confirm(valid, { Origin: 'https://not-the-bridge.invalid' })).ok, false);
+    assert.equal((await confirm(valid, { 'X-Face-Diag-Token': token })).ok, false);
+    assert.equal((await confirm(valid, { 'X-D4-Page': 'invalid' })).ok, false);
+    assert.equal((await confirm()).status, 200);
+    const confirmed = await config();
+    assert.equal(confirmed.operatorScope.confirmed, true);
+    assert(Number.isFinite(Date.parse(confirmed.operatorScope.confirmedAtUtc)));
+    assert.equal(confirmed.workbench.maxTrials, 1);
+    assert.equal((await confirm({ ...valid, maxTrials: 100 })).ok, false);
+    const otherSample = await control('trial/start', page, bStartHeaders(B2, 'NONE', 'APPROVED_NON_LIVE_SAMPLE'));
+    assert.equal(otherSample.ok, false);
+    assert.equal((await config()).workbench.trialCount, 0);
+    const activeNew = await opsSession(bridge, page, 'new', { sessionTtlMin: 6, maxTrials: 2 });
+    assert.equal(activeNew.status, 409);
+    assert.equal((await activeNew.json()).publicErrorCode, 'D4_SESSION_STILL_ACTIVE');
+    const trial = (await (await start()).json()).workbench.activeTrial;
+    assert(trial);
+    assert.equal((await control('trial/abort', page, {
+      'X-D4-Trial-Id': trial.trialId, 'X-D4-Stop-Reason': 'OPERATOR_STOPPED', 'X-D4-Stop-Phase': 'FRONT',
+    })).status, 200);
+
+    const original = await readLedger(first.evidenceId);
+    const receipt = original.rows.find((row) => row.kind === 'OPERATOR_SCOPE_CONFIRMED');
+    assert.equal(receipt.sessionId, first.workbench.sessionId);
+    assert.equal(receipt.subjectScope, 'SELF_ONLY');
+    assert.equal(receipt.allowCamera, true);
+    assert.equal(receipt.sessionTtlMin, 5);
+    assert.equal(receipt.maxTrials, 1);
+    assert.equal(receipt.countsTowardFormalCp, false);
+    assert.equal(original.rows.find((row) => row.kind === 'SESSION_CLOSED').reason, 'MAX_TRIALS_REACHED');
+    assert(!original.raw.includes(token));
+    assert.equal((await opsSession(bridge, page, 'new', { sessionTtlMin: 6, maxTrials: 501 })).ok, false);
+    const newResponse = await opsSession(bridge, page, 'new', { sessionTtlMin: 6, maxTrials: 2 });
+    assert.equal(newResponse.status, 200);
+    const next = await config();
+    assert.equal(next.workbench.status, 'ACTIVE');
+    assert.notEqual(next.evidenceId, first.evidenceId);
+    assert.notEqual(next.workbench.sessionId, first.workbench.sessionId);
+    assert.equal(next.workbench.maxTrials, 2);
+    assert.deepEqual(next.workbench.trials, []);
+    assert.equal(next.operatorScope.confirmed, false);
+    assert.equal((await start()).status, 409);
+    assert.equal((await readLedger(first.evidenceId)).raw, original.raw);
+    assert.deepEqual((await readLedger(next.evidenceId)).rows.map((row) => row.kind), ['SESSION_OPENED']);
+  });
+});
+
+test('OPS.2 refuses a new session after a bystander safety lock', async () => {
+  await withExploratoryBridge({}, async ({ bridge, config, control }) => {
+    const page = randomUUID();
+    await control('page', page);
+    const first = await config();
+    const start = await control('trial/start', page, { 'X-D4-Action': 'TURN_LEFT' });
+    const id = (await start.json()).workbench.activeTrial.trialId;
+    const response = await control('trial/abort', page, {
+      'X-D4-Trial-Id': id, 'X-D4-Stop-Reason': 'BYSTANDER_OR_UNAUTHORIZED_SUBJECT',
+      'X-D4-Stop-Phase': 'FRONT',
+    });
+    assert.equal(response.status, 200);
+    const denial = await opsSession(bridge, page, 'new', { sessionTtlMin: 5, maxTrials: 1 });
+    assert.equal(denial.status, 409);
+    assert.equal((await denial.json()).publicErrorCode, 'D4_SECURITY_LOCKED');
+    const locked = await config();
+    assert.equal(locked.bridgeSecurityLocked, true);
+    assert.equal(locked.workbench.status, 'LOCKED');
+    assert.equal(locked.evidenceId, first.evidenceId);
+  });
+});
+
+test('OPS.2 named-pipe shutdown rejects new operations, waits for a submitted trial, and flushes evidence', {
+  skip: process.platform !== 'win32' && 'Windows named pipe',
+  timeout: 9000,
+}, async () => {
+  const controlPipe = `yixun-face-bridge-${randomUUID()}`;
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let clearCalls = 0;
+  await withExploratoryBridge({
+    options: { controlPipe },
+    responder: async (req, res) => {
+      if (req.url === `${IDENTITY_UPSTREAM}/clear`) {
+        clearCalls++;
+        res.writeHead(200, { 'content-type': 'application/json' }).end('{"status":"NO_TEMPLATE"}');
+        return;
+      }
+      entered.resolve();
+      await release.promise;
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(makeReceipt()));
+    },
+  }, async ({ bridge, config, control, submit, readLedger, token }) => {
+    const page = randomUUID();
+    await control('page', page);
+    const active = (await (await control('trial/start', page, { 'X-D4-Action': 'TURN_LEFT' })).json()).workbench.activeTrial;
+    const pending = submit(page, active.trialId, active.action);
+    await entered.promise;
+    const { pipe, receipt: stopped } = sendShutdown(controlPipe);
+    try {
+      const deadline = Date.now() + 2000;
+      while (!(await config()).shuttingDown && Date.now() < deadline) await new Promise((r) => setTimeout(r, 10));
+      assert.equal((await config()).shuttingDown, true);
+      assert.equal((await control('trial/start', page, { 'X-D4-Action': 'TURN_LEFT' })).status, 503);
+      assert.equal((await opsSession(bridge, page, 'new', { sessionTtlMin: 5, maxTrials: 1 })).status, 503);
+      release.resolve();
+      assert.equal((await pending).status, 200);
+      const { result: receipt, raw } = await stopped;
+      assert.equal(receipt.status, 'SHUTDOWN_COMPLETE');
+      assert.equal(receipt.inFlightSettled, true);
+      assert.equal(receipt.templateCleared, true);
+      assert.equal(receipt.evidenceFlushed, true);
+      assert.equal(receipt.remoteCompletionUnverified, false);
+      assert.equal(clearCalls, 1);
+      assert(!raw.includes(token));
+      const { rows } = await readLedger();
+      assert(rows.some((row) => row.kind === 'TRIAL' && row.overallResult === 'PASS'));
+      assert(rows.some((row) => row.kind === 'SESSION_CLOSED' && row.reason === 'BRIDGE_SHUTDOWN'));
+    } finally {
+      release.resolve();
+      pipe.destroy();
+      await Promise.allSettled([pending, stopped]);
+    }
+  });
+});
+
+test('OPS.2 shutdown receipt does not claim a hung remote request completed', {
+  skip: process.platform !== 'win32' && 'Windows named pipe',
+  timeout: 20_000,
+}, async () => {
+  const controlPipe = `yixun-face-bridge-${randomUUID()}`;
+  const entered = Promise.withResolvers();
+  await withExploratoryBridge({
+    options: { controlPipe },
+    responder: async (req, res) => {
+      if (req.url === `${IDENTITY_UPSTREAM}/clear`) {
+        res.writeHead(200, { 'content-type': 'application/json' }).end('{"status":"NO_TEMPLATE"}');
+      } else entered.resolve(); // Keep the socket open without sending any HTTP response.
+    },
+  }, async ({ config, control, submit, readLedger }) => {
+    const page = randomUUID();
+    await control('page', page);
+    const active = (await (await control('trial/start', page, { 'X-D4-Action': 'TURN_LEFT' })).json()).workbench.activeTrial;
+    const pending = submit(page, active.trialId, active.action).then((r) => r.status, () => null);
+    await entered.promise;
+    assert.equal((await config()).upstreamGate.inFlight, 1);
+    const { pipe, receipt } = sendShutdown(controlPipe);
+    try {
+      const { result } = await receipt;
+      assert.equal(result.inFlightSettled, false);
+      assert.equal(result.remoteCompletionUnverified, true);
+      assert.equal(result.evidenceFlushed, true);
+      assert.notEqual(await pending, 200);
+      const { rows } = await readLedger();
+      assert(rows.some((row) => row.kind === 'TRIAL_INTERRUPTED' && row.submitted
+        && row.overallResult === 'UNKNOWN_RESULT'));
+      assert(rows.some((row) => row.kind === 'SESSION_CLOSED'));
+    } finally { pipe.destroy(); }
   });
 });

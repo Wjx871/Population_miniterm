@@ -13,6 +13,7 @@ import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -103,6 +104,8 @@ async function verify(screenshotDir) {
   let r01CaptureBridge;
   let padSafetyBridge;
   let identitySafetyBridge;
+  let cameraScopeBridge;
+  let mockHealthServer;
   let proxy;
   let browser;
   const screenshots = [];
@@ -114,8 +117,36 @@ async function verify(screenshotDir) {
     r01CaptureBridge = await startDiagnosticsBridge({ port: 0, upstream: fixture.url, token, mode: 'exploratory', allowCamera: false });
     padSafetyBridge = await startDiagnosticsBridge({ port: 0, upstream: fixture.url, token, mode: 'exploratory', allowCamera: false });
     identitySafetyBridge = await startDiagnosticsBridge({ port: 0, upstream: fixture.url, token, mode: 'exploratory', allowCamera: false });
+    // Exercise the real-input UI controls with a fake health endpoint and a
+    // programmatic preview stream; this server never accepts an image upload.
+    let unexpectedCameraUpstreamRequests = 0;
+    mockHealthServer = createServer((req, res) => {
+      res.setHeader('Content-Type', 'application/json');
+      if (req.headers['x-face-diag-token'] !== token) {
+        res.writeHead(401).end('{}');
+      } else if (req.method === 'GET' && req.url === '/diag/v1/health') {
+        res.end('{"status":"UP","mode":"ISOLATED_MODELS"}');
+      } else if (req.method === 'POST' && req.url === '/diag/v1/identity/template/clear') {
+        req.resume();
+        res.end('{"status":"NO_TEMPLATE"}');
+      } else {
+        unexpectedCameraUpstreamRequests++;
+        res.writeHead(400).end('{}');
+      }
+    });
+    await new Promise((done, reject) => {
+      mockHealthServer.once('error', reject);
+      mockHealthServer.listen(0, '127.0.0.1', done);
+    });
+    cameraScopeBridge = await startDiagnosticsBridge({
+      port: 0,
+      upstream: `http://127.0.0.1:${mockHealthServer.address().port}`,
+      token,
+      mode: 'exploratory',
+      allowCamera: true,
+    });
     proxy = await rejectProxy();
-    const allowedHosts = [bridge, r03Bridge, r01ReviewBridge, r01CaptureBridge, padSafetyBridge, identitySafetyBridge]
+    const allowedHosts = [bridge, r03Bridge, r01ReviewBridge, r01CaptureBridge, padSafetyBridge, identitySafetyBridge, cameraScopeBridge]
       .map((b) => new URL(b.origin).host);
     browser = await chromium.launch({
       channel: 'chrome',
@@ -168,6 +199,8 @@ async function verify(screenshotDir) {
 
     await page.goto(bridge.origin);
     await expect(page.locator('#mode-badge')).toContainText('EXPLORATORY');
+    await expect(page.locator('#session-controls')).toBeVisible();
+    await expect(page.locator('#new-session')).toBeDisabled();
     await expect(page.locator('#mode-notice')).toContainText('不计入正式检查点');
     await expect(page.locator('#evidence')).toContainText('exploratory/p2-d4-exploratory-');
     assert(await page.locator('#camera').isDisabled());
@@ -498,6 +531,7 @@ async function verify(screenshotDir) {
       await p.locator('#confirm').click();
       await expect(p.locator('#session-status-badge')).toContainText('LOCKED');
       await expect(p.locator('#session-status')).toContainText('BYSTANDER_OR_UNAUTHORIZED_SUBJECT');
+      await expect(p.locator('#new-session')).toBeDisabled();
       assert(await p.locator('#start').isDisabled());
       assert.equal(uploadCalls.length, 0, 'R01_REVIEW_MULTIFACE_MUST_NOT_UPLOAD');
       assert((await reviewLockReceipt).ok(), 'R01_REVIEW_LOCK_NOT_RECORDED');
@@ -568,6 +602,79 @@ async function verify(screenshotDir) {
     assert.equal(ledgerRows.filter((row) => row.kind === 'TEMPLATE_CLEARED').length, 1);
     assert(!ledgerRaw.includes(token));
 
+    // A normal close can open a clean session without restarting the isolated Bridge.
+    const oldConfig = await page.evaluate(() => fetch('/bridge/config').then((r) => r.json()));
+    await page.locator('#session-ttl-min').fill('15');
+    await page.locator('#session-max-trials').fill('10');
+    const nextReceipt = waitWorkbenchReceipt(page, 'session/new');
+    await page.locator('#new-session').click();
+    assert((await nextReceipt).ok(), 'WORKBENCH_NEW_SESSION_NOT_RECORDED');
+    await expect(page.locator('#session-status-badge')).toContainText('ACTIVE');
+    await expect(page.locator('#history-tbody tr.history-row')).toHaveCount(0);
+    await expect(page.locator('#new-session')).toBeDisabled();
+    const newConfig = await page.evaluate(() => fetch('/bridge/config').then((r) => r.json()));
+    assert.notEqual(newConfig.evidenceId, oldConfig.evidenceId);
+    assert.notEqual(newConfig.workbench.sessionId, oldConfig.workbench.sessionId);
+    assert.equal(newConfig.workbench.maxTrials, 10);
+    assert.deepEqual(newConfig.workbench.trials, []);
+    assert.equal((await readFile(join(tempEvidenceRoot, 'yixun', 'p2-d4-evidence', oldConfig.evidenceId), 'utf8')), ledgerRaw);
+    await checkOnPageAudit(page);
+
+    const [cameraContext, cameraPage] = await openContext(cameraScopeBridge.origin);
+    await cameraPage.goto(cameraScopeBridge.origin);
+    await expect(cameraPage.locator('#scope-self-only')).toBeVisible();
+    await expect(cameraPage.locator('#open-preview')).toBeDisabled();
+    await expect(cameraPage.locator('#start-camera-trial')).toBeDisabled();
+    await checkOnPageAudit(cameraPage);
+    await cameraPage.evaluate(() => {
+      globalThis.fakePreview = { calls: 0, tracks: [] };
+      navigator.mediaDevices.getUserMedia = () => {
+        globalThis.fakePreview.calls++;
+        const canvas = document.createElement('canvas');
+        canvas.width = 320;
+        canvas.height = 240;
+        const stream = canvas.captureStream(30);
+        const tracks = stream.getTracks();
+        globalThis.fakePreview.tracks = tracks;
+        const timer = setInterval(() => canvas.getContext('2d').fillRect(0, 0, 4, 4), 25);
+        const track = tracks[0];
+        const stop = track.stop.bind(track);
+        track.stop = () => { clearInterval(timer); stop(); };
+        return Promise.resolve(stream);
+      };
+    });
+    await cameraPage.locator('#scope-self-only').check();
+    const scopeReceipt = waitWorkbenchReceipt(cameraPage, 'session/confirm-scope');
+    await cameraPage.locator('#confirm-scope').click();
+    assert((await scopeReceipt).ok(), 'WORKBENCH_SCOPE_NOT_RECORDED');
+    await expect(cameraPage.locator('#open-preview')).toBeEnabled();
+    await expect(cameraPage.locator('#start-camera-trial')).toBeDisabled();
+    await cameraPage.locator('#open-preview').evaluate((el) => el.click());
+    assert.equal(await cameraPage.evaluate(() => globalThis.fakePreview.calls), 0, 'SYNTHETIC_CLICK_MUST_NOT_OPEN_PREVIEW');
+    await cameraPage.locator('#open-preview').click();
+    await expect(cameraPage.locator('#camera-preview-status')).toHaveAttribute('data-state', 'OPEN');
+    await expect(cameraPage.locator('#start-camera-trial')).toBeEnabled();
+    assert.equal(await cameraPage.evaluate(() => globalThis.fakePreview.calls), 1);
+    await cameraPage.locator('#close-preview').click();
+    await expect(cameraPage.locator('#camera-preview-status')).toHaveAttribute('data-state', 'CLOSED');
+    assert(await cameraPage.evaluate(() => globalThis.fakePreview.tracks.every((track) => track.readyState === 'ended')));
+    const cameraConfig = await cameraPage.evaluate(() => fetch('/bridge/config').then((r) => r.json()));
+    assert.equal(cameraConfig.operatorScope.confirmed, true);
+    assert.deepEqual(cameraConfig.workbench.trials, []);
+    await cameraPage.locator('#open-preview').click();
+    await expect(cameraPage.locator('#camera-preview-status')).toHaveAttribute('data-state', 'OPEN');
+    await cameraScopeBridge.close();
+    await expect(cameraPage.locator('#camera-preview-status')).toHaveAttribute('data-state', 'CLOSED', { timeout: 4500 });
+    assert(await cameraPage.evaluate(() => globalThis.fakePreview.tracks.every((track) => track.readyState === 'ended')));
+    assert.equal(await cameraPage.evaluate(() => globalThis.fakePreview.calls), 2);
+    await expect(cameraPage.locator('#start-camera-trial')).toBeDisabled();
+    assert.equal(unexpectedCameraUpstreamRequests, 0);
+    await checkOnPageAudit(cameraPage);
+    await cameraContext.close();
+    assert.deepEqual(external, []);
+    assert.deepEqual(sensitive, []);
+    assert.deepEqual(pageErrors, []);
+
     if (screenshot) {
       await mkdir(screenshotDir, { recursive: true });
       const path = join(screenshotDir, 'p2-f-workbench-module-c-synthetic.png');
@@ -591,6 +698,10 @@ async function verify(screenshotDir) {
       modulesChecked: ['A_POSE_CAPTURE', 'B_LIVENESS', 'C_ENROLL_VERIFY', 'D_FULL_AUTH_FLOW'],
       reloadVerified: true,
       sessionCloseVerified: true,
+      newSessionIsolationVerified: true,
+      newSessionSafetyLockVerified: true,
+      operatorScopeAndManualPreviewVerifiedWithProgrammaticStream: true,
+      previewReleasedAfterBridgeDisconnect: true,
       targetedRegressions: {
         ...r03Results,
         r01PostEncodeReviewMultiFaceLock: true,
@@ -608,7 +719,9 @@ async function verify(screenshotDir) {
     try { await browser?.close(); } finally {
       try { await proxy?.close(); } finally {
         try { await Promise.allSettled([bridge?.close(), r03Bridge?.close(), r01ReviewBridge?.close(), r01CaptureBridge?.close(),
-          padSafetyBridge?.close(), identitySafetyBridge?.close()]); } finally {
+          padSafetyBridge?.close(), identitySafetyBridge?.close(), cameraScopeBridge?.close()]); } finally {
+          mockHealthServer?.closeAllConnections();
+          if (mockHealthServer?.listening) await new Promise((r) => mockHealthServer.close(r));
           await fixture.close();
           await rm(tempEvidenceRoot, { recursive: true, force: true }).catch(() => {});
         }

@@ -45,6 +45,34 @@
           <dd id="evidence" aria-live="polite">仅内存（合成演示）</dd>
         </div>
       </dl>
+      <section id="session-controls" class="session-controls" aria-label="自由调试会话管理" hidden>
+        <dl class="meta-strip session-meta">
+          <div><dt>会话编号</dt><dd id="session-short-id">—</dd></div>
+          <div><dt>到期时间 (UTC)</dt><dd id="session-expiry">—</dd></div>
+          <div><dt>安全锁</dt><dd id="session-lock-status">—</dd></div>
+          <div><dt>上游占用与退出确认</dt><dd id="session-upstream-status" aria-live="polite">待确认</dd></div>
+        </dl>
+        <div class="session-settings">
+          <label class="inline-select" for="session-ttl-min">会话时长（分钟）
+            <input type="number" id="session-ttl-min" min="5" max="720" step="1" value="240" required>
+          </label>
+          <label class="inline-select" for="session-max-trials">最大试次
+            <input type="number" id="session-max-trials" min="1" max="500" step="1" value="200" required>
+          </label>
+          <button type="button" id="new-session" class="btn btn-secondary btn-sm" disabled>创建新会话</button>
+        </div>
+        <div id="session-scope-controls" class="camera-gate-box" hidden>
+          <label class="approval-label">
+            <input id="scope-self-only" type="checkbox">
+            <span>本次会话只采集我本人（SELF_ONLY）；我确认采集、处理地点及传输路径已获书面授权，画面内无旁人。</span>
+          </label>
+          <div class="action-buttons">
+            <button type="button" id="confirm-scope" class="btn btn-secondary btn-sm" disabled>确认本人采集范围</button>
+            <span id="session-scope-status" class="rule-note" role="status">尚未确认</span>
+          </div>
+        </div>
+        <p id="session-action-status" class="rule-note" role="status"></p>
+      </section>
     </header>
 
     <nav class="module-nav" aria-label="测试功能模块导航">
@@ -191,12 +219,22 @@
                   <input id="approval" type="checkbox">
                   <span>我已确认本次本人采集、处理地点、传输路径与运行模式授权均已获书面放行，且画面内无旁人</span>
                 </label>
-                <p id="camera-rule-text" class="rule-note">非镜像预览。左右按操作者自身身体肩侧。</p>
+                <p id="camera-rule-text" class="rule-note">非镜像预览。左右按你自己的身体方向。先做左转；只有第一组全部通过且同帧一致，才会开放右转。</p>
+              </div>
+
+              <div id="exploratory-camera-controls" class="camera-gate-box" hidden>
+                <p class="rule-note">打开的是非镜像预览。左右按自身肩侧。开启后还须自行开始试次；再次测试须重新开启预览。</p>
+                <div class="action-buttons">
+                  <button type="button" id="open-preview" class="btn btn-secondary" disabled>开启真实摄像头预览</button>
+                  <button type="button" id="close-preview" class="btn btn-secondary" disabled>关闭摄像头预览</button>
+                  <span id="camera-preview-status" class="rule-note" role="status">预览已关闭</span>
+                </div>
               </div>
 
               <div class="action-buttons">
                 <button type="button" id="start" class="btn btn-primary">开始本次测试（合成）</button>
                 <button type="button" id="camera" class="btn btn-primary" disabled hidden>开始本次测试（开启真实摄像头）</button>
+                <button type="button" id="start-camera-trial" class="btn btn-primary" disabled hidden>开始本次真人测试</button>
                 <button type="button" id="cancel" class="btn btn-secondary" disabled>取消本次测试</button>
                 <button type="button" id="stop-calibration" class="btn btn-warning" disabled>实际方向与提示不一致</button>
                 <button type="button" id="security-lock" class="btn btn-danger-outline" hidden>旁人入镜 / 安全锁定</button>
