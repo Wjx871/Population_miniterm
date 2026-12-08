@@ -3,48 +3,232 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>P2-D.4 同帧诊断</title>
+  <title>邑循 · 人脸认证开发测试工作台</title>
   <link rel="stylesheet" href="/diag.css">
 </head>
 <body>
-  <main>
-    <h1>P2-D.4 同帧诊断</h1>
-    <p>仅本机回环。默认使用程序生成的头像；真实采集需独立书面放行。</p>
-    <fieldset>
-      <legend>采集</legend>
-      <label>动作 <select id="action"><option value="TURN_LEFT">向自己的左侧</option><option value="TURN_RIGHT">向自己的右侧</option></select></label>
-      <label>合成场景 <select id="scenario"><option value="normal">正常</option><option value="track-break">单脸瞬移后恢复</option></select></label>
-      <button type="button" id="start">开始合成采集</button>
-      <button type="button" id="cancel" disabled>取消 / 清除</button>
-      <button type="button" id="password" disabled>切回密码</button>
-      <div id="camera-controls" hidden>
-        <label><input id="approval" type="checkbox"> 本次本人采集、处理地点和传输路径已经书面放行</label>
-        <button type="button" id="camera" disabled>开启真实摄像头</button>
-        <button type="button" id="stop-calibration" disabled>实际方向与提示不一致，停止本轮</button>
-        <p>非镜像。左右按你自己的身体方向。先做左转；只有第一组全部通过且同帧一致，才会开放右转。</p>
-        <p id="evidence" aria-live="polite"></p>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="topbar-main">
+        <div class="brand-group">
+          <h1 class="brand-title">邑循 · 人脸认证开发测试工作台</h1>
+          <span id="mode-badge" class="badge badge-prereg">PREREGISTERED 正式预注册验收</span>
+          <span id="session-status-badge" class="badge badge-neutral">会话就绪</span>
+        </div>
+        <div class="topbar-actions">
+          <button type="button" id="check-health" class="btn btn-secondary btn-sm">检查诊断上游</button>
+          <button type="button" id="close-session" class="btn btn-danger-outline btn-sm" hidden>结束会话</button>
+        </div>
       </div>
-    </fieldset>
-    <p>状态：<strong id="state">IDLE</strong> · 进度：<output id="progress" data-count="0">0 / 0</output></p>
-    <p id="hint" role="status">请选择动作。</p>
-    <p id="upstream" aria-live="polite"></p>
-    <div id="viewfinder" aria-label="非镜像预览与椭圆取景框">
-      <canvas id="canvas" width="640" height="480" aria-label="合成预览"></canvas>
-      <video id="video" muted playsinline hidden aria-label="相机预览"></video>
-    </div>
-    <section id="confirmation" hidden>
-      <p>预览仅保存在内存。确认后会重新解码并分析每一张最终 JPEG，再把同一组 JPEG 送往诊断服务。</p>
-      <img id="preview" alt="本次正脸预览" width="240" height="180">
-      <button type="button" id="recapture">本地重拍</button>
-      <button type="button" id="confirm">复核并提交诊断</button>
-    </section>
-    <section aria-label="诊断对照">
-      <h2>客户端：编码后 JPEG 同帧复核</h2>
-      <pre id="client-summary"></pre>
-      <h2>服务端：子门禁与逐帧对照</h2>
-      <pre id="result" aria-live="polite"></pre>
-    </section>
-  </main>
+      <div id="mode-notice" class="mode-notice" role="note">
+        仅本机回环隔离运行。运行模式由 Bridge 启动参数固定，真实测试开始后不可在界面切换。
+      </div>
+      <dl class="meta-strip">
+        <div>
+          <dt>客户端模型</dt>
+          <dd id="meta-client-model">MediaPipe 0.10.35 / float16/1</dd>
+        </div>
+        <div>
+          <dt>服务端模型</dt>
+          <dd id="meta-server-model">r02-bundle-v1 / r02-policy-v1</dd>
+        </div>
+        <div>
+          <dt>诊断服务连接</dt>
+          <dd><span id="upstream" aria-live="polite">未检测</span></dd>
+        </div>
+        <div>
+          <dt>会话状态</dt>
+          <dd id="session-status">待初始化</dd>
+        </div>
+        <div>
+          <dt>脱敏记录文件</dt>
+          <dd id="evidence" aria-live="polite">仅内存（合成演示）</dd>
+        </div>
+      </dl>
+    </header>
+
+    <nav class="module-nav" aria-label="测试功能模块导航">
+      <button type="button" class="nav-tab is-active" data-module="A_POSE_CAPTURE" aria-selected="true">
+        <span class="nav-key">模块 A</span>
+        <span class="nav-name">姿态与采集</span>
+        <span class="nav-tag tag-ready">已启用</span>
+      </button>
+      <button type="button" class="nav-tab" data-module="B_LIVENESS" aria-selected="false">
+        <span class="nav-key">模块 B</span>
+        <span class="nav-name">活体检测</span>
+        <span class="nav-tag tag-pending">待开发</span>
+      </button>
+      <button type="button" class="nav-tab" data-module="C_ENROLL_VERIFY" aria-selected="false">
+        <span class="nav-key">模块 C</span>
+        <span class="nav-name">登记与 1:1 核验</span>
+        <span class="nav-tag tag-pending">待开发</span>
+      </button>
+      <button type="button" class="nav-tab" data-module="D_FULL_AUTH_FLOW" aria-selected="false">
+        <span class="nav-key">模块 D</span>
+        <span class="nav-name">完整认证链路</span>
+        <span class="nav-tag tag-pending">待开发</span>
+      </button>
+    </nav>
+
+    <main class="workspace">
+      <section id="module-a-panel" class="module-panel">
+        <div class="workbench-grid">
+          <section class="panel capture-panel" aria-label="实时取景与采集控制">
+            <div class="panel-header">
+              <h2>模块 A：实时姿态检测与自适应采集</h2>
+              <div class="status-pills">
+                <span class="pill">试次状态：<strong id="trial-state">IDLE</strong></span>
+                <span class="pill">采集 FSM：<strong id="state">IDLE</strong></span>
+                <span class="pill">进度：<output id="progress" data-count="0">0 / 6</output></span>
+              </div>
+            </div>
+
+            <div class="stage-stepper" id="stage-stepper" aria-label="三阶段采集进度">
+              <div class="stage-step" data-step="FRONT">1. 正脸稳定</div>
+              <div class="stage-step" data-step="TURN">2. 指定方向转头</div>
+              <div class="stage-step" data-step="RETURN">3. 回正稳定</div>
+            </div>
+
+            <div id="viewfinder" aria-label="非镜像预览与椭圆取景框">
+              <canvas id="canvas" width="640" height="480" aria-label="合成预览"></canvas>
+              <video id="video" muted playsinline hidden aria-label="相机预览"></video>
+              <div class="viewfinder-hud" aria-hidden="true">
+                <span id="hud-face-badge" class="hud-chip">单脸：待检测</span>
+                <span id="hud-quality-badge" class="hud-chip">画质：待检测</span>
+                <span id="hud-action-badge" class="hud-chip">动作：向左转头</span>
+              </div>
+            </div>
+
+            <p id="hint" class="guide-banner" role="status">请选择动作并开始本次测试。</p>
+
+            <section id="confirmation" class="confirm-box" hidden>
+              <div class="confirm-body">
+                <img id="preview" alt="本次正脸预览" width="200" height="150">
+                <div class="confirm-info">
+                  <h3>待确认提交（仅内存暂存）</h3>
+                  <p>已释放摄像头/帧源。点击「确认提交」后会重新解码并分析每一张最终 JPEG，再将同一组 6 帧 JPEG 送往诊断服务。</p>
+                  <div class="confirm-actions">
+                    <button type="button" id="confirm" class="btn btn-primary">确认提交诊断</button>
+                    <button type="button" id="recapture" class="btn btn-secondary">本地重拍</button>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <div class="controls-card">
+              <div class="direction-row">
+                <span class="field-label">目标动作（按自身肩侧，非镜像）</span>
+                <div class="segmented" role="group" aria-label="目标转头方向">
+                  <button type="button" id="dir-left" class="seg-btn is-selected" data-action="TURN_LEFT">向左转头（自身左肩）</button>
+                  <button type="button" id="dir-right" class="seg-btn" data-action="TURN_RIGHT">向右转头（自身右肩）</button>
+                </div>
+                <label class="inline-select">
+                  <span>动作选择</span>
+                  <select id="action">
+                    <option value="TURN_LEFT">向自己的左侧</option>
+                    <option value="TURN_RIGHT">向自己的右侧</option>
+                  </select>
+                </label>
+                <label id="scenario-wrap" class="inline-select">
+                  <span>合成场景</span>
+                  <select id="scenario">
+                    <option value="normal">正常三阶段</option>
+                    <option value="track-break">单脸瞬移后恢复</option>
+                  </select>
+                </label>
+              </div>
+
+              <div id="camera-controls" class="camera-gate-box" hidden>
+                <label class="approval-label">
+                  <input id="approval" type="checkbox">
+                  <span>我已确认本次本人采集、处理地点、传输路径与运行模式授权均已获书面放行，且画面内无旁人</span>
+                </label>
+                <p id="camera-rule-text" class="rule-note">非镜像预览。左右按操作者自身身体肩侧。</p>
+              </div>
+
+              <div class="action-buttons">
+                <button type="button" id="start" class="btn btn-primary">开始本次测试（合成）</button>
+                <button type="button" id="camera" class="btn btn-primary" disabled hidden>开始本次测试（开启真实摄像头）</button>
+                <button type="button" id="cancel" class="btn btn-secondary" disabled>取消本次测试</button>
+                <button type="button" id="stop-calibration" class="btn btn-warning" disabled>实际方向与提示不一致</button>
+                <button type="button" id="security-lock" class="btn btn-danger-outline" hidden>旁人入镜 / 安全锁定</button>
+                <button type="button" id="password" class="btn btn-ghost" disabled>切回密码</button>
+              </div>
+            </div>
+          </section>
+
+          <aside class="side-column">
+            <section class="panel result-panel" aria-label="单次试次结构化结果">
+              <div class="panel-header">
+                <h2>单次诊断结果</h2>
+                <span id="result-overall-badge" class="badge badge-neutral">尚未运行</span>
+              </div>
+              <div id="result-card" class="result-card">
+                <p class="empty-state">完成一次试次后，这里将展示总体结论、五项推理子门禁、同帧一致计数及分阶段耗时。</p>
+              </div>
+              <details id="raw-details" class="details-drawer">
+                <summary>查看脱敏诊断详情（默认折叠，不含原图、向量或令牌）</summary>
+                <div class="details-body">
+                  <h3>客户端：编码后 JPEG 同帧复核</h3>
+                  <pre id="client-summary"></pre>
+                  <h3>服务端：子门禁与逐帧对照（脱敏摘要）</h3>
+                  <pre id="result" aria-live="polite"></pre>
+                </div>
+              </details>
+            </section>
+
+            <section class="panel stats-panel" aria-label="会话汇总统计">
+              <div class="panel-header">
+                <h2>本次会话汇总统计</h2>
+                <div class="export-actions">
+                  <button type="button" id="export-json" class="btn btn-secondary btn-xs">导出 JSON</button>
+                  <button type="button" id="export-csv" class="btn btn-secondary btn-xs">导出 CSV</button>
+                </div>
+              </div>
+              <div id="stats-card" class="stats-card"></div>
+            </section>
+          </aside>
+        </div>
+
+        <section id="history-section" class="panel history-panel" aria-label="本次会话历史记录">
+          <div class="panel-header">
+            <h2>试次历史记录（全量保留，含拒绝、中止与未确认）</h2>
+            <div class="filter-bar" id="history-filters" role="group" aria-label="历史筛选">
+              <button type="button" class="filter-btn is-active" data-filter="ALL">全部</button>
+              <button type="button" class="filter-btn" data-filter="TURN_LEFT">左转</button>
+              <button type="button" class="filter-btn" data-filter="TURN_RIGHT">右转</button>
+              <button type="button" class="filter-btn" data-filter="PASS">通过</button>
+              <button type="button" class="filter-btn" data-filter="REJECT">拒绝</button>
+              <button type="button" class="filter-btn" data-filter="UNFINISHED">中止 / 未确认</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="history-table">
+              <thead>
+                <tr>
+                  <th>编号</th>
+                  <th>时间 (UTC)</th>
+                  <th>模块</th>
+                  <th>方向</th>
+                  <th>总体结果</th>
+                  <th>失败 / 中止类别</th>
+                  <th>采集耗时</th>
+                  <th>诊断往返</th>
+                  <th>有效帧</th>
+                </tr>
+              </thead>
+              <tbody id="history-tbody">
+                <tr><td colspan="9" class="empty-cell">本次会话尚无试次记录。</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div id="history-detail" class="history-detail" hidden></div>
+        </section>
+      </section>
+
+      <section id="module-placeholder-panel" class="module-panel" hidden></section>
+    </main>
+  </div>
   <script type="module" src="/diag-app.mjs"></script>
 </body>
 </html>

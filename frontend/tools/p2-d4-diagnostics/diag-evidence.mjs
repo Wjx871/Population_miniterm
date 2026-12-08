@@ -2,29 +2,93 @@ import { mkdir, open, realpath } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
+import { GUIDE_CONFIG_VERSION } from '../../src/modules/face-capture/candidate-config.js';
+import {
+  ACTIONS,
+  ALLOWED_ERROR_CODES,
+  CONSOLE_MODULES,
+  GATE_KEYS,
+  RUN_MODES,
+  computeWorkbenchStats,
+  formatSanitizedExport,
+  projectSanitizedTrial,
+} from './diag-stats.mjs';
+
+export { ACTIONS, CONSOLE_MODULES, RUN_MODES };
 
 export const CALIBRATION_SPEC = 'p2-d4-unmirrored-two-trials-v3-capture-lock';
-export const ACTIONS = Object.freeze(['TURN_LEFT', 'TURN_RIGHT']);
-const GATES = ['quality', 'directionAndAction', 'continuity', 'passivePad', 'alignmentAndEmbedding'];
-const ERRORS = new Set(['INVALID_REQUEST', 'PAYLOAD_TOO_LARGE', 'NO_FACE', 'MULTI_FACE', 'LOW_QUALITY',
-  'LIVENESS_FAILED', 'SERVICE_NOT_READY', 'VERSION_MISMATCH', 'INTERNAL_ERROR', 'D4_DIAGNOSTIC_UNAVAILABLE']);
+export const EXPLORATORY_SPEC = 'p2-d4-unmirrored-exploratory-workbench-v1';
+export const EVIDENCE_SCHEMA_VERSION = 'p2-d4-workbench-evidence-v1';
+
 const STOP_SOURCES = new Map([
   ['OPERATOR_DIRECTION_MISMATCH', 'OPERATOR'],
   ['OPERATOR_STOPPED', 'OPERATOR'],
+  ['OPERATOR_CLOSED_SESSION', 'OPERATOR'],
   ['CLIENT_AUTO_DIRECTION_CONTRADICTION', 'CLIENT_AUTOMATIC'],
   ['CLIENT_GATE_FAILED', 'CLIENT_AUTOMATIC'],
+  ['CLIENT_TIMEOUT', 'CLIENT_AUTOMATIC'],
   ['CLIENT_INTERRUPTED', 'CLIENT_AUTOMATIC'],
   ['BRIDGE_INTERRUPTED', 'BRIDGE'],
+  ['UPSTREAM_UNREACHABLE', 'UPSTREAM'],
+  ['BYSTANDER_OR_UNAUTHORIZED_SUBJECT', 'SECURITY'],
+  ['SECURITY_BOUNDARY_VIOLATION', 'SECURITY'],
+  ['ASSET_INTEGRITY_MISMATCH', 'SECURITY'],
+  ['EVIDENCE_WRITE_FAILED', 'SECURITY'],
+  ['SESSION_EXPIRED', 'BRIDGE'],
 ]);
-const STOP_PHASES = new Set(['IDLE', 'STARTING', 'CAPTURE', 'FRONT', 'TURN', 'RETURN', 'CONFIRM', 'SUBMIT']);
-const bool = v => typeof v === 'boolean' ? v : null;
-const count = v => Number.isInteger(v) && v >= 0 && v <= 6 ? v : null;
+
+const PREREGISTERED_STOP_REASONS = new Set([
+  'OPERATOR_DIRECTION_MISMATCH',
+  'OPERATOR_STOPPED',
+  'CLIENT_AUTO_DIRECTION_CONTRADICTION',
+  'CLIENT_GATE_FAILED',
+  'CLIENT_INTERRUPTED',
+  'BRIDGE_INTERRUPTED',
+]);
+
+const SECURITY_LOCK_REASONS = new Set([
+  'BYSTANDER_OR_UNAUTHORIZED_SUBJECT',
+  'SECURITY_BOUNDARY_VIOLATION',
+  'ASSET_INTEGRITY_MISMATCH',
+  'EVIDENCE_WRITE_FAILED',
+]);
+
+const STOP_PHASES = new Set([
+  'IDLE', 'STARTING', 'CAPTURE', 'FRONT', 'TURN', 'RETURN', 'REVIEWING', 'CONFIRM', 'SUBMIT', 'SESSION',
+]);
+const PREREGISTERED_STOP_PHASES = new Set([
+  'IDLE', 'STARTING', 'CAPTURE', 'FRONT', 'TURN', 'RETURN', 'CONFIRM', 'SUBMIT',
+]);
+
+const bool = (v) => (typeof v === 'boolean' ? v : null);
+const count = (v) => (Number.isInteger(v) && v >= 0 && v <= 6 ? v : null);
+const safeDuration = (v) => (Number.isFinite(v) && v >= 0 && v <= 600_000 ? Math.round(v) : null);
 const date = () => new Date().toISOString();
-const sessionError = code => Object.assign(new Error(code), { code });
+const sessionError = (code) => Object.assign(new Error(code), { code });
+
+export function normalizeRunMode(value) {
+  if (value === undefined || value === null || value === '') return RUN_MODES.PREREGISTERED;
+  if (typeof value !== 'string') throw sessionError('D4_INVALID_OPTIONS');
+  const upper = value.trim().toUpperCase();
+  if (upper === RUN_MODES.PREREGISTERED || upper === RUN_MODES.EXPLORATORY) return upper;
+  throw sessionError('D4_INVALID_OPTIONS');
+}
+
+function emptyGates() {
+  return Object.fromEntries(GATE_KEYS.map((k) => [k, 'NOT_RUN']));
+}
+
+function emptyComparison() {
+  return {
+    faceCount: { match: 0, mismatch: 0, notCompared: 6 },
+    stageClass: { match: 0, mismatch: 0, notCompared: 6 },
+    directionSign: { match: 0, mismatch: 0, notCompared: 6 },
+  };
+}
 
 /** Project tainted data onto a small allowlist. Never persist a response, frame row or unknown string. */
 export function summarizeCalibrationTrial(action, number, httpStatus, receipt, durationMs) {
-  const stat = key => {
+  const stat = (key) => {
     const rows = receipt?.sameFrameComparison?.frames;
     const out = { match: 0, mismatch: 0, notCompared: 6 };
     if (!Array.isArray(rows) || rows.length !== 6 || rows.some((r, index) => r?.frameIndex !== index)) return out;
@@ -34,21 +98,24 @@ export function summarizeCalibrationTrial(action, number, httpStatus, receipt, d
     }
     return out;
   };
-  const comparison = { faceCount: stat('faceCountMatches'), stageClass: stat('stageClassMatches'),
-    directionSign: stat('directionSignMatches') };
-  const statuses = Object.fromEntries(GATES.map(k => {
+  const comparison = {
+    faceCount: stat('faceCountMatches'),
+    stageClass: stat('stageClassMatches'),
+    directionSign: stat('directionSignMatches'),
+  };
+  const statuses = Object.fromEntries(GATE_KEYS.map((k) => {
     const value = receipt?.gates?.[k]?.status;
     return [k, ['PASS', 'FAIL', 'NOT_RUN'].includes(value) ? value : 'NOT_RUN'];
   }));
   const gatePass = httpStatus === 200 && receipt?.overallStatus === 'PASS'
-    && Object.values(statuses).every(s => s === 'PASS');
+    && Object.values(statuses).every((s) => s === 'PASS');
   const frameCount = count(receipt?.gates?.quality?.totalFrameCount);
   const outcome = !gatePass ? 'GATE_FAILED'
-    : frameCount !== 6 || Object.values(comparison).some(s => s.match !== 6) ? 'SAME_FRAME_DISAGREEMENT' : 'PASS';
+    : frameCount !== 6 || Object.values(comparison).some((s) => s.match !== 6) ? 'SAME_FRAME_DISAGREEMENT' : 'PASS';
   return {
     kind: 'TRIAL', timeUtc: date(), number, physicalAction: action,
     httpStatus: Number.isInteger(httpStatus) && httpStatus >= 100 && httpStatus <= 599 ? httpStatus : null,
-    publicErrorCode: ERRORS.has(receipt?.publicErrorCode) ? receipt.publicErrorCode : null,
+    publicErrorCode: ALLOWED_ERROR_CODES.has(receipt?.publicErrorCode) ? receipt.publicErrorCode : null,
     transportDurationMs: Number.isFinite(durationMs) && durationMs >= 0 ? Math.round(durationMs) : null,
     frameCount, validFrameCount: count(receipt?.gates?.quality?.validFrameCount), gates: statuses,
     reverseTurnDetected: bool(receipt?.gates?.directionAndAction?.reverseTurnDetected),
@@ -62,27 +129,77 @@ export function summarizeCalibrationTrial(action, number, httpStatus, receipt, d
   };
 }
 
-/** One in-memory campaign per local Bridge; a reload cannot reset it. */
+/**
+ * Project a completed exploratory trial response onto the strict allowlist.
+ * Keeps PASS / REJECT / UNKNOWN_RESULT strictly distinct.
+ */
+export function summarizeExploratoryTrial({
+  trialId, number, module = CONSOLE_MODULES.POSE_CAPTURE, action, httpStatus, receipt,
+  captureDurationMs = null, reviewDurationMs = null, transportDurationMs = null,
+}) {
+  const hasExplicitDecision = receipt && ['PASS', 'REJECT'].includes(receipt.overallStatus)
+    && receipt.gates && typeof receipt.gates === 'object';
+  const base = summarizeCalibrationTrial(action, number, httpStatus, hasExplicitDecision ? receipt : null, transportDurationMs);
+  const overallResult = !hasExplicitDecision ? 'UNKNOWN_RESULT' : (base.outcome === 'PASS' ? 'PASS' : 'REJECT');
+  const outcome = !hasExplicitDecision ? 'UNKNOWN_RESULT' : base.outcome;
+  const stopReason = overallResult === 'PASS' ? null
+    : overallResult === 'UNKNOWN_RESULT' ? 'UPSTREAM_UNREACHABLE'
+    : outcome;
+  const stopSource = overallResult === 'PASS' ? null : 'UPSTREAM';
+  return {
+    kind: overallResult === 'UNKNOWN_RESULT' ? 'TRIAL_INTERRUPTED' : 'TRIAL',
+    schemaVersion: EVIDENCE_SCHEMA_VERSION,
+    mode: RUN_MODES.EXPLORATORY,
+    spec: EXPLORATORY_SPEC,
+    trialId,
+    module,
+    ...base,
+    submitted: true,
+    overallResult,
+    outcome,
+    captureDurationMs: safeDuration(captureDurationMs),
+    reviewDurationMs: safeDuration(reviewDurationMs),
+    serverInferenceDurationMs: null,
+    stopReason,
+    stopSource,
+    stopPhase: overallResult === 'PASS' ? null : 'SUBMIT',
+  };
+}
+
+/** One in-memory campaign per local Bridge (PREREGISTERED v3-capture-lock); a reload cannot reset it. */
 export function createCalibrationRun(append) {
   let owner = null, capture = null, started = 0, active = null, stopped = null;
-  const view = () => ({ spec: CALIBRATION_SPEC, nextAction: stopped || capture ? null : ACTIONS[started] ?? null,
-    submissionsStarted: started, stopped, captureInProgress: capture !== null && !stopped, submissionInFlight: active !== null });
-  const requireOwner = page => {
+  const view = () => ({
+    spec: CALIBRATION_SPEC,
+    nextAction: stopped || capture ? null : ACTIONS[started] ?? null,
+    submissionsStarted: started,
+    stopped,
+    captureInProgress: capture !== null && !stopped,
+    submissionInFlight: active !== null,
+  });
+  const requireOwner = (page) => {
     if (owner === null || page !== owner) throw sessionError('D4_CALIBRATION_STOPPED');
   };
-  const pendingCapture = page => {
+  const pendingCapture = (page) => {
     requireOwner(page);
     if (stopped || !capture?.ready || active) throw sessionError('D4_CALIBRATION_STOPPED');
     return capture;
   };
   async function stop(reason, phase) {
+    if (!PREREGISTERED_STOP_REASONS.has(reason) || !PREREGISTERED_STOP_PHASES.has(phase)) {
+      throw sessionError('INVALID_REQUEST');
+    }
     const source = STOP_SOURCES.get(reason);
-    if (!source || !STOP_PHASES.has(phase)) throw sessionError('INVALID_REQUEST');
     if (!stopped) {
       stopped = reason;
-      try { await append({ kind: 'STOPPED', timeUtc: date(), source, reason, phase,
-        expectedAction: capture?.action ?? ACTIONS[started] ?? null, submissionsStarted: started }); }
-      catch { throw sessionError('D4_EVIDENCE_WRITE_FAILED'); }
+      try {
+        await append({
+          kind: 'STOPPED', timeUtc: date(), source, reason, phase,
+          expectedAction: capture?.action ?? ACTIONS[started] ?? null, submissionsStarted: started,
+        });
+      } catch {
+        throw sessionError('D4_EVIDENCE_WRITE_FAILED');
+      }
     }
     return view();
   }
@@ -141,34 +258,454 @@ export function createCalibrationRun(append) {
   };
 }
 
-/** A distinct local file for the run, outside the checkout and ordinary browser downloads. */
-export async function createLocalCalibrationEvidence() {
+/**
+ * Multi-trial exploratory debugging session.
+ * Each trial has an isolated non-reusable trialId, strict write-before-forward
+ * evidence logging, late-response immunity, and explicit separation between
+ * ordinary trial failure and session-locking security/environment faults.
+ */
+export function createExploratoryRun(append, {
+  sessionId = randomUUID(),
+  openedAtMs = Date.now(),
+  sessionTtlMs = 4 * 60 * 60 * 1000,
+  maxTrials = 200,
+  nowMs = () => Date.now(),
+  sessionMeta = {},
+} = {}) {
+  const openedAtUtc = new Date(openedAtMs).toISOString();
+  const expiresAtMs = openedAtMs + sessionTtlMs;
+  const expiresAtUtc = new Date(expiresAtMs).toISOString();
+  const meta = {
+    schemaVersion: EVIDENCE_SCHEMA_VERSION,
+    spec: EXPLORATORY_SPEC,
+    mode: RUN_MODES.EXPLORATORY,
+    module: CONSOLE_MODULES.POSE_CAPTURE,
+    sessionId,
+    openedAtUtc,
+    mediaPipeVersion: '0.10.35',
+    faceLandmarker: 'float16/1',
+    guideConfigVersion: GUIDE_CONFIG_VERSION,
+    modelBundleVersion: 'r02-bundle-v1',
+    policyVersion: 'r02-policy-v1',
+    preprocessVersion: 'r02-bgr112-sface-minifas80-v1',
+    ...sessionMeta,
+  };
+
+  let owner = null;
+  let sessionStatus = 'ACTIVE'; // 'ACTIVE' | 'LOCKED' | 'CLOSED' | 'EXPIRED'
+  let lockReason = null;
+  let nextTrialNumber = 0;
+  let activeTrial = null; // { trialId, number, action, module, stage: 'STARTING'|'CAPTURING'|'SUBMITTING', submitted: boolean, finalized: boolean, owner }
+  const trials = [];
+
+  function checkExpiry() {
+    if (sessionStatus === 'ACTIVE' && nowMs() >= expiresAtMs) {
+      sessionStatus = 'EXPIRED';
+      lockReason = 'SESSION_EXPIRED';
+    }
+  }
+
+  function view() {
+    checkExpiry();
+    return {
+      schemaVersion: EVIDENCE_SCHEMA_VERSION,
+      spec: EXPLORATORY_SPEC,
+      mode: RUN_MODES.EXPLORATORY,
+      sessionId,
+      status: sessionStatus,
+      lockReason,
+      openedAtUtc,
+      expiresAtUtc,
+      maxTrials,
+      trialCount: trials.length,
+      activeTrial: activeTrial ? {
+        trialId: activeTrial.trialId,
+        number: activeTrial.number,
+        action: activeTrial.action,
+        module: activeTrial.module,
+        stage: activeTrial.stage,
+      } : null,
+      stats: computeWorkbenchStats(trials),
+      trials: trials.map((t) => ({ ...t })),
+    };
+  }
+
+  function requireActiveSession() {
+    checkExpiry();
+    if (sessionStatus !== 'ACTIVE') throw sessionError('D4_SESSION_NOT_ACTIVE');
+  }
+
+  function requireOwner(page) {
+    if (!owner || page !== owner) throw sessionError('D4_WRONG_PAGE');
+  }
+
+  async function writeOrLock(record) {
+    try {
+      await append(record);
+    } catch {
+      sessionStatus = 'LOCKED';
+      lockReason ??= 'EVIDENCE_WRITE_FAILED';
+      throw sessionError('D4_EVIDENCE_WRITE_FAILED');
+    }
+  }
+
+  async function finalizeNonDecision(trial, { kind, overallResult, reason, phase, captureDurationMs = null, reviewDurationMs = null, transportDurationMs = null, publicErrorCode = null }) {
+    if (!trial || trial.finalized) return null;
+    const source = STOP_SOURCES.get(reason);
+    if (!source || !STOP_PHASES.has(phase)) throw sessionError('INVALID_REQUEST');
+    trial.finalized = true;
+    const record = {
+      kind,
+      schemaVersion: EVIDENCE_SCHEMA_VERSION,
+      mode: RUN_MODES.EXPLORATORY,
+      spec: EXPLORATORY_SPEC,
+      timeUtc: date(),
+      trialId: trial.trialId,
+      number: trial.number,
+      module: trial.module,
+      physicalAction: trial.action,
+      submitted: trial.submitted,
+      overallResult,
+      outcome: overallResult,
+      httpStatus: null,
+      publicErrorCode: ALLOWED_ERROR_CODES.has(publicErrorCode) ? publicErrorCode : null,
+      captureDurationMs: safeDuration(captureDurationMs),
+      reviewDurationMs: safeDuration(reviewDurationMs),
+      transportDurationMs: safeDuration(transportDurationMs),
+      serverInferenceDurationMs: null,
+      frameCount: null,
+      validFrameCount: null,
+      gates: emptyGates(),
+      reverseTurnDetected: null,
+      actionTripletPassed: null,
+      geometryContinuityPassed: null,
+      featureContinuityPassed: null,
+      passiveEvaluatedCount: null,
+      passivePassedCount: null,
+      featureNormValidated: null,
+      comparison: emptyComparison(),
+      stopReason: reason,
+      stopSource: source,
+      stopPhase: phase,
+    };
+    const projected = projectSanitizedTrial(record);
+    try {
+      await writeOrLock(record);
+      trials.push(projected);
+    } finally {
+      if (activeTrial === trial) activeTrial = null;
+    }
+    return projected;
+  }
+
+  return {
+    meta,
+    view,
+    exportSummary(format) {
+      return formatSanitizedExport(meta, trials, format);
+    },
+    async attach(page) {
+      checkExpiry();
+      if (owner !== null && owner !== page && activeTrial && !activeTrial.finalized) {
+        const previous = activeTrial;
+        const wasSubmitting = previous.stage === 'SUBMITTING' || previous.submitted;
+        await finalizeNonDecision(previous, {
+          kind: 'TRIAL_INTERRUPTED',
+          overallResult: wasSubmitting ? 'UNKNOWN_RESULT' : 'INTERRUPTED',
+          reason: 'BRIDGE_INTERRUPTED',
+          phase: wasSubmitting ? 'SUBMIT' : 'CAPTURE',
+        });
+      }
+      if (sessionStatus === 'ACTIVE') owner = page;
+      return view();
+    },
+    async startTrial(page, action, module = CONSOLE_MODULES.POSE_CAPTURE) {
+      requireActiveSession();
+      if (owner === null) owner = page;
+      requireOwner(page);
+      if (!ACTIONS.includes(action) || module !== CONSOLE_MODULES.POSE_CAPTURE) {
+        throw sessionError('INVALID_REQUEST');
+      }
+      if (activeTrial) throw sessionError('D4_TRIAL_IN_PROGRESS');
+      if (nextTrialNumber >= maxTrials) {
+        sessionStatus = 'LOCKED';
+        lockReason = 'MAX_TRIALS_REACHED';
+        throw sessionError('D4_SESSION_NOT_ACTIVE');
+      }
+      const trial = {
+        trialId: randomUUID(),
+        number: ++nextTrialNumber,
+        action,
+        module,
+        stage: 'STARTING',
+        submitted: false,
+        finalized: false,
+        owner: page,
+      };
+      activeTrial = trial;
+      try {
+        await writeOrLock({
+          kind: 'CAPTURE_STARTED',
+          schemaVersion: EVIDENCE_SCHEMA_VERSION,
+          mode: RUN_MODES.EXPLORATORY,
+          spec: EXPLORATORY_SPEC,
+          timeUtc: date(),
+          trialId: trial.trialId,
+          number: trial.number,
+          module: trial.module,
+          physicalAction: action,
+        });
+      } catch (error) {
+        trial.finalized = true;
+        if (activeTrial === trial) activeTrial = null;
+        throw error;
+      }
+      if (trial.finalized || sessionStatus !== 'ACTIVE') {
+        if (activeTrial === trial) activeTrial = null;
+        throw sessionError('D4_SESSION_NOT_ACTIVE');
+      }
+      trial.stage = 'CAPTURING';
+      return { trialId: trial.trialId, number: trial.number, action: trial.action, module: trial.module };
+    },
+    pendingTrial(page, trialId) {
+      requireActiveSession();
+      requireOwner(page);
+      if (!activeTrial || activeTrial.finalized || activeTrial.trialId !== trialId || activeTrial.stage !== 'CAPTURING') {
+        throw sessionError('D4_TRIAL_NOT_READY');
+      }
+      return activeTrial;
+    },
+    async beginSubmit(page, reservation, action) {
+      if (this.pendingTrial(page, reservation.trialId) !== reservation) {
+        throw sessionError('D4_TRIAL_NOT_READY');
+      }
+      if (reservation.action !== action) throw sessionError('D4_WRONG_ACTION');
+      reservation.stage = 'SUBMITTING';
+      reservation.submitted = true;
+      try {
+        await writeOrLock({
+          kind: 'TRIAL_STARTED',
+          schemaVersion: EVIDENCE_SCHEMA_VERSION,
+          mode: RUN_MODES.EXPLORATORY,
+          spec: EXPLORATORY_SPEC,
+          timeUtc: date(),
+          trialId: reservation.trialId,
+          number: reservation.number,
+          module: reservation.module,
+          physicalAction: action,
+          expectedFrames: 6,
+        });
+      } catch (error) {
+        reservation.finalized = true;
+        if (activeTrial === reservation) activeTrial = null;
+        throw error;
+      }
+      if (reservation.finalized || sessionStatus !== 'ACTIVE') {
+        if (activeTrial === reservation) activeTrial = null;
+        throw sessionError('D4_SESSION_NOT_ACTIVE');
+      }
+      return reservation;
+    },
+    async completeTrial(reservation, httpStatus, receipt, { captureDurationMs = null, reviewDurationMs = null, transportDurationMs = null } = {}) {
+      if (!reservation || reservation.finalized) return null;
+      reservation.finalized = true;
+      const row = summarizeExploratoryTrial({
+        trialId: reservation.trialId,
+        number: reservation.number,
+        module: reservation.module,
+        action: reservation.action,
+        httpStatus,
+        receipt,
+        captureDurationMs,
+        reviewDurationMs,
+        transportDurationMs,
+      });
+      const projected = projectSanitizedTrial(row);
+      try {
+        await writeOrLock(row);
+        trials.push(projected);
+      } finally {
+        if (activeTrial === reservation) activeTrial = null;
+      }
+      return projected;
+    },
+    async interruptTrial(reservation, { reason = 'BRIDGE_INTERRUPTED', phase = null, transportDurationMs = null, publicErrorCode = null } = {}) {
+      if (!reservation || reservation.finalized) return null;
+      const wasSubmitting = reservation.stage === 'SUBMITTING' || reservation.submitted;
+      return finalizeNonDecision(reservation, {
+        kind: 'TRIAL_INTERRUPTED',
+        overallResult: wasSubmitting ? 'UNKNOWN_RESULT' : 'INTERRUPTED',
+        reason,
+        phase: phase ?? (wasSubmitting ? 'SUBMIT' : 'CAPTURE'),
+        transportDurationMs,
+        publicErrorCode,
+      });
+    },
+    async abortTrial(page, trialId, reason, phase, { captureDurationMs = null, reviewDurationMs = null } = {}) {
+      checkExpiry();
+      requireOwner(page);
+      const source = STOP_SOURCES.get(reason);
+      if (!source || source === 'BRIDGE' || !STOP_PHASES.has(phase)) throw sessionError('INVALID_REQUEST');
+      const isSecurityLock = SECURITY_LOCK_REASONS.has(reason);
+      const target = activeTrial && !activeTrial.finalized && (!trialId || activeTrial.trialId === trialId)
+        ? activeTrial : null;
+      if (target) {
+        const wasSubmitting = target.stage === 'SUBMITTING' || target.submitted;
+        await finalizeNonDecision(target, {
+          kind: wasSubmitting ? 'TRIAL_INTERRUPTED' : 'TRIAL_ABORTED',
+          overallResult: wasSubmitting ? 'UNKNOWN_RESULT' : 'ABORTED',
+          reason,
+          phase,
+          captureDurationMs,
+          reviewDurationMs,
+        });
+      }
+      if (isSecurityLock && sessionStatus === 'ACTIVE') {
+        sessionStatus = 'LOCKED';
+        lockReason = reason;
+        await writeOrLock({
+          kind: 'SESSION_CLOSED',
+          schemaVersion: EVIDENCE_SCHEMA_VERSION,
+          mode: RUN_MODES.EXPLORATORY,
+          spec: EXPLORATORY_SPEC,
+          timeUtc: date(),
+          sessionId,
+          status: 'LOCKED',
+          source,
+          reason,
+          phase,
+          trialCount: trials.length,
+        });
+      }
+      return view();
+    },
+    async closeSession(page, reason = 'OPERATOR_CLOSED_SESSION') {
+      checkExpiry();
+      if (owner !== null && page !== null && page !== owner) throw sessionError('D4_WRONG_PAGE');
+      if (activeTrial && !activeTrial.finalized) {
+        const wasSubmitting = activeTrial.stage === 'SUBMITTING' || activeTrial.submitted;
+        await finalizeNonDecision(activeTrial, {
+          kind: wasSubmitting ? 'TRIAL_INTERRUPTED' : 'TRIAL_ABORTED',
+          overallResult: wasSubmitting ? 'UNKNOWN_RESULT' : 'ABORTED',
+          reason: 'OPERATOR_STOPPED',
+          phase: wasSubmitting ? 'SUBMIT' : 'CAPTURE',
+        });
+      }
+      if (sessionStatus === 'ACTIVE') {
+        sessionStatus = 'CLOSED';
+        lockReason = reason;
+        await writeOrLock({
+          kind: 'SESSION_CLOSED',
+          schemaVersion: EVIDENCE_SCHEMA_VERSION,
+          mode: RUN_MODES.EXPLORATORY,
+          spec: EXPLORATORY_SPEC,
+          timeUtc: date(),
+          sessionId,
+          status: 'CLOSED',
+          source: STOP_SOURCES.get(reason) ?? 'OPERATOR',
+          reason,
+          phase: 'SESSION',
+          trialCount: trials.length,
+        });
+      }
+      return view();
+    },
+  };
+}
+
+async function openEvidenceLog({ subdir = null, prefix = 'p2-d4' } = {}) {
   const base = process.env.LOCALAPPDATA;
   if (!base || !isAbsolute(base)) throw sessionError('D4_LOCAL_EVIDENCE_DIRECTORY_REQUIRED');
   const root = resolve(base, 'yixun', 'p2-d4-evidence');
+  const targetDir = subdir ? resolve(root, subdir) : root;
   const repo = fileURLToPath(new URL('../../../', import.meta.url));
-  const insideRepository = p => { const rel = relative(repo, p); return !rel || (!rel.startsWith('..') && !isAbsolute(rel)); };
-  if (insideRepository(root)) throw sessionError('D4_UNSAFE_EVIDENCE_DIRECTORY');
-  const canonical = s => process.platform === 'win32' ? s.toLowerCase() : s;
-  for (const directory of [dirname(root), root]) {
+  const insideRepository = (p) => {
+    const rel = relative(repo, p);
+    return !rel || (!rel.startsWith('..') && !isAbsolute(rel));
+  };
+  if (insideRepository(root) || insideRepository(targetDir)) throw sessionError('D4_UNSAFE_EVIDENCE_DIRECTORY');
+  const canonical = (s) => (process.platform === 'win32' ? s.toLowerCase() : s);
+  const dirs = subdir ? [dirname(root), root, targetDir] : [dirname(root), root];
+  for (const directory of dirs) {
     await mkdir(directory, { recursive: true, mode: 0o700 });
     if (canonical(await realpath(directory)) !== canonical(directory)) throw sessionError('D4_UNSAFE_EVIDENCE_DIRECTORY');
   }
-  const evidenceId = `p2-d4-${date().replace(/[:.]/gu, '-')}-${randomUUID().slice(0, 8)}.jsonl`;
-  const handle = await open(join(root, evidenceId), 'ax', 0o600);
+  const fileName = `${prefix}-${date().replace(/[:.]/gu, '-')}-${randomUUID().slice(0, 8)}.jsonl`;
+  const evidenceId = subdir ? `${subdir}/${fileName}` : fileName;
+  const handle = await open(join(targetDir, fileName), 'ax', 0o600);
   let queued = Promise.resolve();
-  const append = record => {
-    const write = queued.then(async () => { await handle.appendFile(JSON.stringify(record) + '\n'); await handle.sync(); });
+  const append = (record) => {
+    const write = queued.then(async () => {
+      await handle.appendFile(JSON.stringify(record) + '\n');
+      await handle.sync();
+    });
     queued = write;
     return write;
   };
+  const close = async () => {
+    try { await queued; } finally { await handle.close(); }
+  };
+  return { evidenceId, append, close };
+}
+
+/** A distinct local file for the PREREGISTERED run, outside the checkout and ordinary browser downloads. */
+export async function createLocalCalibrationEvidence() {
+  const { evidenceId, append, close } = await openEvidenceLog({ subdir: null, prefix: 'p2-d4' });
   try {
-    await append({ kind: 'SESSION_OPENED', timeUtc: date(), spec: CALIBRATION_SPEC, previewMirrored: false,
+    await append({
+      kind: 'SESSION_OPENED', timeUtc: date(), spec: CALIBRATION_SPEC, previewMirrored: false,
       payloadMirrored: false, clientYawConvention: 'IMAGE_RIGHT_POSITIVE', upstreamRequired: 'ISOLATED_MODELS',
       mediaPipeVersion: '0.10.35', faceLandmarker: 'float16/1', modelBundleVersion: 'r02-bundle-v1',
       policyVersion: 'r02-policy-v1', preprocessVersion: 'r02-bgr112-sface-minifas80-v1',
-      expectedActions: ACTIONS, maximumSubmissions: 2, framesPerSubmission: 6 });
-  } catch (error) { await handle.close(); throw error; }
-  return { evidenceId, run: createCalibrationRun(append),
-    close: async () => { try { await queued; } finally { await handle.close(); } } };
+      expectedActions: ACTIONS, maximumSubmissions: 2, framesPerSubmission: 6,
+    });
+  } catch (error) { await close(); throw error; }
+  return { evidenceId, run: createCalibrationRun(append), close };
+}
+
+/** A distinct local file under %LOCALAPPDATA%\yixun\p2-d4-evidence\exploratory\ for EXPLORATORY sessions. */
+export async function createLocalExploratoryEvidence({
+  allowCamera = false,
+  sessionTtlMs = 4 * 60 * 60 * 1000,
+  maxTrials = 200,
+} = {}) {
+  const { evidenceId, append, close } = await openEvidenceLog({ subdir: 'exploratory', prefix: 'p2-d4-exploratory' });
+  const sessionId = randomUUID();
+  const openedAtMs = Date.now();
+  const inputSource = allowCamera ? 'CAMERA' : 'SYNTHETIC';
+  const sessionMeta = {
+    schemaVersion: EVIDENCE_SCHEMA_VERSION,
+    spec: EXPLORATORY_SPEC,
+    mode: RUN_MODES.EXPLORATORY,
+    module: CONSOLE_MODULES.POSE_CAPTURE,
+    sessionId,
+    openedAtUtc: new Date(openedAtMs).toISOString(),
+    inputSource,
+    mediaPipeVersion: '0.10.35',
+    faceLandmarker: 'float16/1',
+    guideConfigVersion: GUIDE_CONFIG_VERSION,
+    modelBundleVersion: 'r02-bundle-v1',
+    policyVersion: 'r02-policy-v1',
+    preprocessVersion: 'r02-bgr112-sface-minifas80-v1',
+  };
+  try {
+    await append({
+      kind: 'SESSION_OPENED',
+      ...sessionMeta,
+      timeUtc: sessionMeta.openedAtUtc,
+      previewMirrored: false,
+      payloadMirrored: false,
+      clientYawConvention: 'IMAGE_RIGHT_POSITIVE',
+      upstreamRequired: allowCamera ? 'ISOLATED_MODELS' : 'SYNTHETIC_FIXTURE',
+      framesPerSubmission: 6,
+      sessionTtlMs,
+      maxTrials,
+      countsTowardFormalCp: false,
+    });
+  } catch (error) { await close(); throw error; }
+  return {
+    evidenceId,
+    run: createExploratoryRun(append, { sessionId, openedAtMs, sessionTtlMs, maxTrials, sessionMeta }),
+    close,
+  };
 }

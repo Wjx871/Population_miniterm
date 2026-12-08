@@ -1,45 +1,132 @@
 import {
-  CANDIDATE_CAPTURE_CONFIG as GUIDE, createCaptureState, reduceCapture, createSyntheticFrameSource,
-  createCameraFrameSource, createFrameScheduler, createMediaPipeWorkerAdapter, createPoseSmoother,
-  encodeFrozenFrameJpeg, validateJpegBudget,
+  CANDIDATE_CAPTURE_CONFIG as GUIDE,
+  createCaptureState,
+  reduceCapture,
+  createSyntheticFrameSource,
+  createCameraFrameSource,
+  createFrameScheduler,
+  createMediaPipeWorkerAdapter,
+  createPoseSmoother,
+  encodeFrozenFrameJpeg,
+  validateJpegBudget,
 } from '/core/index.js';
 import { renderYawFrame } from '/d2/render-yaw.mjs';
 import { imageYawForSyntheticAction, toImageAxisObservation } from './diag-direction.mjs';
+import { computeWorkbenchStats } from './diag-stats.mjs';
+import {
+  formatAction,
+  renderHistoryTable,
+  renderPlaceholderModule,
+  renderResultCard,
+  renderStatsCard,
+} from './diag-ui.mjs';
 
-const $ = id => document.getElementById(id);
+const $ = (id) => document.getElementById(id);
 const now = () => performance.now();
-const calibrationPage = crypto.randomUUID();
+const pageId = crypto.randomUUID();
 const draw = $('canvas').getContext('2d');
-const POLICY = Object.freeze({ targetFrames: 6, captureIntervalMs: 500, maxFrames: 8, maxWidth: 640,
-  maxHeight: 480, maxFrameBytes: 204800, maxRequestBytes: 3145728 });
+
+const POLICY = Object.freeze({
+  targetFrames: 6,
+  captureIntervalMs: 500,
+  maxFrames: 8,
+  maxWidth: 640,
+  maxHeight: 480,
+  maxFrameBytes: 204800,
+  maxRequestBytes: 3145728,
+});
+
 const LIVE = ['LOAD_CAMERA', 'WAIT_SINGLE', 'FRONT_STABLE', 'TURN_GUIDE', 'TURN_HOLD', 'RETURN_STABLE', 'READY', 'CONFIRM', 'SUBMIT'];
+
 const HINT = {
-  IDLE: '请选择动作。', LOAD_CAMERA: '准备姿态适配器和帧源。', FACE_FORWARD: '请正视镜头。',
-  TURN_LEFT: '向自己左肩方向轻转；非镜像画面里鼻尖往画面右侧。', TURN_RIGHT: '向自己右肩方向轻转；非镜像画面里鼻尖往画面左侧。', RETURN_FORWARD: '请回正。', HOLD: '保持不动。',
-  TRACK_BROKEN: '单脸追踪中断，已清除这一组，请重新正视。', NO_FACE: '请进入取景框。', MULTIPLE_FACES: '请保持单人出镜。',
-  TOO_CLOSE: '请稍微远离摄像头。', TOO_FAR: '请稍微靠近摄像头。', OUT_OF_BOUNDS: '请移回取景框内。', OFF_CENTER: '请居中。',
-  LOW_LIGHT: '请增加光线。', TOO_BRIGHT: '请减少直射光。', POOR_LIGHTING: '请调整光照。', BLURRY: '请保持清晰。',
-  TURN_TOO_FAR: '转头幅度过大，请稍微回一点。', WRONG_LEFT: '检测方向与左转指令不符。',
-  WRONG_RIGHT: '检测方向与右转指令不符。', LOW_QUALITY: '请调整光照、姿势和清晰度。',
-  ANALYSIS_GAP: '帧分析断档，请重新正视。', FACE_LOST: '持续失脸，请重新正视。', SOURCE_CHANGED: '帧源发生变化，请重新采集。',
-  STREAM_ENDED: '帧流结束，本组已清除。', STREAM_INTERRUPTED: '帧流中断，本组已清除。', PAGE_HIDDEN: '页面离开前台，本组已清除。',
-  ENCODE_RETRY: '本帧不能编码，等待下一新帧。', CONFIRM: '确认前不会发送图片。', SUBMIT: '正在复核编码后 JPEG 并运行诊断。',
-  RESULT: '请查看逐帧结果和子门禁。', CANCEL: '已取消并清除。', USE_PASSWORD: '已清除，请使用密码入口。',
-  CHALLENGE_OR_CAPTURE_BUDGET: '本轮已超时，请重新开始。', CAMERA_PERMISSION_DENIED: '未取得相机权限。',
-  CAPTURE_UNAVAILABLE: '采集帧源不可用。', MODEL_UNAVAILABLE: '引导 Worker 不可用。',
-  NO_PROGRESS: '尚未有采集进展。', STAGE_SOFT_LIMIT: '长时间未达标，可以取消后重试。',
-  DIAGNOSTIC_UNAVAILABLE: '诊断服务不可用，或与所选采集模式不匹配。',
-  AWAIT_CAMERA: '重拍已经清除旧序列。请再次点击「开启真实摄像头」。',
+  IDLE: '请选择动作并开始本次测试。',
+  LOAD_CAMERA: '正在准备姿态适配器和帧源。',
+  FACE_FORWARD: '请正视镜头。',
+  TURN_LEFT: '向自己左肩方向轻转；非镜像画面里鼻尖往画面右侧。',
+  TURN_RIGHT: '向自己右肩方向轻转；非镜像画面里鼻尖往画面左侧。',
+  RETURN_FORWARD: '请缓慢回正。',
+  HOLD: '保持当前姿态不动。',
+  TRACK_BROKEN: '单脸追踪中断，已清除当前序列，请重新正视。',
+  NO_FACE: '请进入取景框。',
+  MULTIPLE_FACES: '检测到多张人脸，请保持单人出镜。',
+  TOO_CLOSE: '距离过近，请稍微远离摄像头。',
+  TOO_FAR: '距离过远，请稍微靠近摄像头。',
+  OUT_OF_BOUNDS: '面部接近画面边缘，请移回取景框内。',
+  OFF_CENTER: '请将面部移至椭圆框中央。',
+  LOW_LIGHT: '画面偏暗，请增加正面光线。',
+  TOO_BRIGHT: '画面过曝，请减少强光直射。',
+  POOR_LIGHTING: '请调整环境光照。',
+  BLURRY: '画面偏模糊，请保持稳定清晰。',
+  TURN_TOO_FAR: '转头幅度过大，请稍微回一点。',
+  WRONG_LEFT: '检测方向与左转指令不符。',
+  WRONG_RIGHT: '检测方向与右转指令不符。',
+  LOW_QUALITY: '请调整光照、姿势与清晰度。',
+  ANALYSIS_GAP: '帧分析断档，请重新正视。',
+  FACE_LOST: '持续失脸，请重新正视。',
+  SOURCE_CHANGED: '帧源尺寸发生变化，请重新采集。',
+  STREAM_ENDED: '帧流已结束，本组已清除。',
+  STREAM_INTERRUPTED: '帧流中断，本组已清除。',
+  PAGE_HIDDEN: '页面离开前台，本组已清除。',
+  ENCODE_RETRY: '当前帧无法编码，等待下一达标帧。',
+  CONFIRM: '已释放帧源，确认前不会发送图片。',
+  SUBMIT: '正在对最终 JPEG 执行同帧复核并提交诊断。',
+  RESULT: '诊断完成，请查看结构化结果卡片与五项子门禁。',
+  CANCEL: '本次试次已取消并清除本地内存数据。',
+  USE_PASSWORD: '已清除当前采集数据，请使用密码入口。',
+  CHALLENGE_OR_CAPTURE_BUDGET: '本次采集已超时，请重新开始新试次。',
+  CAMERA_PERMISSION_DENIED: '未取得摄像头权限或未勾选书面放行确认。',
+  CAPTURE_UNAVAILABLE: '采集帧源不可用。',
+  MODEL_UNAVAILABLE: '客户端姿态引导 Worker 不可用。',
+  NO_PROGRESS: '长时间无采集进展，请调整位置与光照。',
+  STAGE_SOFT_LIMIT: '当前阶段耗时较长，可取消后发起新试次。',
+  DIAGNOSTIC_UNAVAILABLE: '诊断服务不可用，或上游模式与当前运行模式不匹配。',
+  AWAIT_CAMERA: '重拍已清除旧序列，请再次点击开启真实摄像头。',
+  EVIDENCE_WRITE_FAILED: '本地脱敏记录写入失败，已停止提交并锁定会话。',
+  SESSION_LOCKED: '当前测试会话已锁定或结束，不可继续发起试次。',
+};
+
+const STOP_HINTS = {
+  CLIENT_AUTO_DIRECTION_CONTRADICTION: '本地引导检测到方向与指令不符，本轮已停止。',
+  OPERATOR_DIRECTION_MISMATCH: '已记录操作者报告的方向不一致，本轮已停止。',
+  CLIENT_GATE_FAILED: '本地采集门禁未通过，本轮已停止。',
+  CLIENT_INTERRUPTED: '采集或诊断中断，本轮已停止。',
+  BRIDGE_INTERRUPTED: '页面已更换或采集连接已中断，本轮已停止。',
+  OPERATOR_STOPPED: '已手动停止本轮。',
+  SAME_FRAME_DISAGREEMENT: '同帧对照未全数一致，本轮已停止。',
+  GATE_FAILED: '诊断门禁未通过，本轮已停止。',
+  EVIDENCE_WRITE_FAILED: '无法写入脱敏回执，本轮已停止。',
+  BYSTANDER_OR_UNAUTHORIZED_SUBJECT: '已触发旁人入镜 / 安全边界锁定，会话已冻结。',
+  COMPLETED: '两组均已完成，请关闭页面。',
+};
+
+const QUALITY_TEXT = {
+  OK: '画质正常',
+  NO_FACE: '未检测到人脸',
+  MULTI_FACE: '检测到多人',
+  TOO_CLOSE: '过近',
+  TOO_FAR: '过远',
+  OUT_OF_BOUNDS: '越界',
+  OFF_CENTER: '偏心',
+  LOW_LIGHT: '偏暗',
+  TOO_BRIGHT: '过曝',
+  BLURRY: '模糊',
+  LOW_QUALITY: '画质不足',
 };
 
 let state = createCaptureState();
+let runMode = 'PREREGISTERED';
+let activeModule = 'A_POSE_CAPTURE';
 let session = null;
 let cameraArmed = false;
 let awaitingCamera = false;
 let allowCamera = false;
 let calibration = null;
+let workbench = null;
+let preregHistory = { stats: computeWorkbenchStats([]), trials: [] };
 let evidenceId = null;
+let lastHealth = null;
 let healthCall = null;
+let healthSeq = 0;
 let resources = null;
 let activeReview = null;
 let previewUrl = null;
@@ -49,32 +136,202 @@ let lastResetRetained = 0;
 let lastResetFrames = 0;
 let disposed = false;
 
+let activeTrialToken = 0;
+let activeTrialId = null;
+let trialPhase = 'IDLE'; // IDLE | STARTING | CAPTURING | REVIEWING | CONFIRMING | SUBMITTING | RESULT | ABORTED | INTERRUPTED | UNKNOWN_RESULT
+let captureStartedAt = null;
+let captureDurationMs = null;
+let lastObservationSummary = { faceCount: null, qualityCode: null, yaw: null };
+let latestTrialResult = null;
+let historyFilter = 'ALL';
+let selectedHistoryKey = null;
+
+function isExploratory() {
+  return runMode === 'EXPLORATORY';
+}
+
+function isSessionLocked() {
+  if (isExploratory()) {
+    return !!workbench && workbench.status !== 'ACTIVE';
+  }
+  return !!calibration?.stopped;
+}
+
+function currentTrials() {
+  return isExploratory() ? (workbench?.trials ?? []) : (preregHistory?.trials ?? []);
+}
+
+function currentStats() {
+  return isExploratory() ? (workbench?.stats ?? computeWorkbenchStats([])) : (preregHistory?.stats ?? computeWorkbenchStats([]));
+}
+
+function updateStepper() {
+  const steps = document.querySelectorAll('#stage-stepper .stage-step');
+  const stageOrder = ['FRONT', 'TURN', 'RETURN'];
+  const currentIdx = stageOrder.indexOf(state.stage);
+  const doneAll = ['READY', 'CONFIRM', 'SUBMIT', 'RESULT'].includes(state.status);
+  const activeRun = LIVE.includes(state.status) && !doneAll;
+  for (const node of steps) {
+    const idx = stageOrder.indexOf(node.dataset.step);
+    node.classList.remove('is-active', 'is-done');
+    if (doneAll) node.classList.add('is-done');
+    else if (activeRun && idx < currentIdx) node.classList.add('is-done');
+    else if (activeRun && idx === currentIdx) node.classList.add('is-active');
+  }
+}
+
+function updateHud() {
+  const fc = lastObservationSummary.faceCount;
+  $('hud-face-badge').textContent = fc === null ? '单脸：待检测'
+    : fc === 1 ? '单脸：正常 (1)' : fc === 0 ? '单脸：未检出 (0)' : `警告：多人 (${fc})`;
+  const q = lastObservationSummary.qualityCode;
+  $('hud-quality-badge').textContent = `画质：${QUALITY_TEXT[q] ?? (q ?? '待检测')}`;
+  $('hud-action-badge').textContent = `目标：${formatAction($('action').value)}`;
+}
+
+function syncDirectionButtons(disabled) {
+  const selected = $('action').value;
+  for (const id of ['dir-left', 'dir-right']) {
+    const btn = $(id);
+    btn.classList.toggle('is-selected', btn.dataset.action === selected);
+    btn.disabled = disabled;
+  }
+}
+
+function paintModeAndSession() {
+  const badge = $('mode-badge');
+  const notice = $('mode-notice');
+  const sessionBadge = $('session-status-badge');
+
+  if (isExploratory()) {
+    badge.className = 'badge badge-exploratory';
+    badge.textContent = 'EXPLORATORY 自由调试模式';
+    const status = workbench?.status ?? 'ACTIVE';
+    $('session-status').textContent = status === 'ACTIVE'
+      ? `ACTIVE（已记录 ${workbench?.trialCount ?? 0} / ${workbench?.maxTrials ?? 200} 试次）`
+      : `${status}${workbench?.lockReason ? ` · ${workbench.lockReason}` : ''}`;
+    sessionBadge.className = status === 'ACTIVE' ? 'badge badge-pass'
+      : status === 'CLOSED' ? 'badge badge-neutral' : 'badge badge-reject';
+    sessionBadge.textContent = status === 'ACTIVE' ? '会话活跃' : `会话 ${status}`;
+    notice.className = status === 'ACTIVE' ? 'mode-notice is-exploratory' : 'mode-notice is-locked';
+    notice.textContent = status === 'ACTIVE'
+      ? '自由调试模式：支持任意顺序与连续独立试次；自由调试结果仅供开发定位，不计入正式检查点（CP）、预注册统计或最终验收。运行模式由 Bridge 启动参数锁定。'
+      : `当前自由调试会话已进入 ${status} 状态（${workbench?.lockReason ?? '已停止'}），不会自动恢复。如需新会话请重启本地 Bridge。`;
+  } else {
+    badge.className = 'badge badge-prereg';
+    badge.textContent = 'PREREGISTERED 正式预注册验收';
+    const stopped = calibration?.stopped;
+    const statusText = allowCamera
+      ? (stopped ? `已停止 (${stopped})` : calibration?.captureInProgress ? '本组采集锁定中' : `待执行 ${calibration?.nextAction ?? '完成'}`)
+      : '合成离线验证（不写正式回执）';
+    $('session-status').textContent = statusText;
+    sessionBadge.className = stopped ? (stopped === 'COMPLETED' ? 'badge badge-pass' : 'badge badge-reject') : 'badge badge-prereg';
+    sessionBadge.textContent = allowCamera ? (stopped ? '验收已停' : '严格受控') : '离线合成';
+    notice.className = stopped && stopped !== 'COMPLETED' ? 'mode-notice is-locked' : 'mode-notice';
+    notice.textContent = allowCamera
+      ? '正式预注册验收模式（v3-capture-lock）：固定先左后右、每组 6 帧、最多两组；左转五项门禁与同帧对照全通过才开放右转，异常或换页即硬停。'
+      : '默认预注册兼容模式（当前为无相机合成验证）：未启用 --allow-camera，不会触发真实摄像头或写入正式校准回执。';
+  }
+}
+
 function paint() {
   const busy = !!healthCall || LIVE.includes(state.status);
+  const locked = isSessionLocked();
   $('state').textContent = healthCall ? 'CHECKING_DIAGNOSTIC' : state.status;
-  Object.assign($('state').dataset, { epoch: String(state.epoch), stage: state.stage, captureActive: String(!!resources),
-    trackResets: String(trackResets), lastResetRetained: String(lastResetRetained), lastResetFrames: String(lastResetFrames) });
+  Object.assign($('state').dataset, {
+    epoch: String(state.epoch),
+    stage: state.stage,
+    captureActive: String(!!resources),
+    trackResets: String(trackResets),
+    lastResetRetained: String(lastResetRetained),
+    lastResetFrames: String(lastResetFrames),
+  });
+  $('trial-state').textContent = trialPhase;
   $('hint').dataset.code = awaitingCamera ? 'AWAIT_CAMERA' : state.hint;
   $('hint').textContent = [HINT[$('hint').dataset.code] ?? state.hint, HINT[state.attention]].filter(Boolean).join(' ');
   $('progress').dataset.count = String(state.frames.length);
-  $('progress').textContent = `${state.frames.length} / ${state.policy?.targetFrames ?? 0}`;
+  $('progress').textContent = `${state.frames.length} / ${state.policy?.targetFrames ?? POLICY.targetFrames}`;
   $('confirmation').hidden = state.status !== 'CONFIRM';
-  for (const id of ['action', 'scenario', 'start']) $(id).disabled = busy || disposed;
-  if (allowCamera) {
-    $('action').disabled = true;
-    $('scenario').disabled = true;
-    $('start').hidden = true;
-    $('recapture').disabled = true;
-    if (!busy && calibration?.nextAction) $('action').value = calibration.nextAction;
+
+  const canChangeDirection = !busy && !disposed && !locked && (isExploratory() || !allowCamera);
+  $('action').disabled = !canChangeDirection;
+  syncDirectionButtons(!canChangeDirection);
+  $('scenario').disabled = busy || disposed || allowCamera || locked;
+  $('scenario-wrap').hidden = allowCamera;
+
+  if (!isExploratory() && allowCamera && !busy && calibration?.nextAction) {
+    $('action').value = calibration.nextAction;
+    syncDirectionButtons(true);
   }
-  $('cancel').disabled = !busy && state.status === 'IDLE';
-  $('password').disabled = $('cancel').disabled;
+
+  $('start').hidden = allowCamera;
+  $('start').disabled = busy || disposed || allowCamera || locked;
+
   $('camera-controls').hidden = !allowCamera;
-  $('camera').disabled = !allowCamera || !calibration?.nextAction || !$('approval').checked || busy || disposed;
-  $('stop-calibration').disabled = !allowCamera || !!calibration?.stopped || disposed;
+  $('camera').hidden = !allowCamera;
+  const cameraAllowedNow = allowCamera && $('approval').checked && !busy && !disposed && !locked
+    && (isExploratory() || !!calibration?.nextAction);
+  $('camera').disabled = !cameraAllowedNow;
   $('approval').disabled = busy && !awaitingCamera;
-  $('evidence').textContent = evidenceId ? `脱敏回执：${evidenceId}。状态：${calibration?.stopped ?? (calibration?.captureInProgress ? '本组已锁定' : '待操作')}。` : '';
-  if (calibration?.stopped) $('hint').textContent = STOP_HINTS[calibration.stopped] ?? '本轮已停止。';
+
+  $('camera-rule-text').textContent = isExploratory()
+    ? '非镜像预览。左右按操作者自身身体肩侧。自由调试允许任意顺序与连续试次，但每次须主动发起，禁止自动重试；旁人入镜须立即安全锁定。'
+    : '非镜像预览。左右按你自己的身体方向。先做左转；只有第一组全部通过且同帧一致，才会开放右转。';
+
+  $('recapture').disabled = allowCamera && !isExploratory();
+  $('cancel').disabled = (!busy && state.status === 'IDLE') || disposed;
+  $('password').disabled = $('cancel').disabled;
+
+  $('stop-calibration').disabled = isExploratory()
+    ? (!busy && !activeTrialId) || locked || disposed
+    : (!allowCamera || !!calibration?.stopped || disposed);
+
+  $('security-lock').hidden = !isExploratory();
+  $('security-lock').disabled = !isExploratory() || locked || disposed;
+
+  $('close-session').hidden = !isExploratory();
+  $('close-session').disabled = !isExploratory() || locked || disposed;
+
+  $('check-health').disabled = busy || disposed;
+
+  for (const tab of document.querySelectorAll('.module-nav .nav-tab')) {
+    tab.disabled = busy;
+    const active = tab.dataset.module === activeModule;
+    tab.classList.toggle('is-active', active);
+    tab.setAttribute('aria-selected', String(active));
+  }
+
+  if (evidenceId) {
+    const statusTail = isExploratory()
+      ? (workbench?.status ?? 'ACTIVE')
+      : (calibration?.stopped ?? (calibration?.captureInProgress ? '本组已锁定' : '待操作'));
+    $('evidence').textContent = `脱敏回执：${evidenceId}。状态：${statusTail}。`;
+  } else {
+    $('evidence').textContent = '仅内存（合成演示，未写盘）';
+  }
+
+  if (!isExploratory() && calibration?.stopped) {
+    $('hint').textContent = STOP_HINTS[calibration.stopped] ?? '本轮已停止。';
+  } else if (isExploratory() && locked) {
+    $('hint').textContent = STOP_HINTS[workbench?.lockReason] ?? HINT.SESSION_LOCKED;
+  }
+
+  updateStepper();
+  updateHud();
+  paintModeAndSession();
+  renderResultCard($('result-card'), $('result-overall-badge'), latestTrialResult);
+  renderStatsCard($('stats-card'), currentStats());
+  renderHistoryTable(
+    $('history-tbody'),
+    $('history-detail'),
+    currentTrials(),
+    historyFilter,
+    selectedHistoryKey,
+    (key) => {
+      selectedHistoryKey = key;
+      paint();
+    },
+  );
 }
 
 function clearPreview() {
@@ -101,6 +358,24 @@ function stopCapture() {
   draw.clearRect(0, 0, draw.canvas.width, draw.canvas.height);
   $('video').hidden = true;
   $('canvas').hidden = false;
+  lastObservationSummary = { faceCount: null, qualityCode: null, yaw: null };
+}
+
+function abortReview() {
+  const r = activeReview;
+  activeReview = null;
+  r?.controller.abort();
+  void r?.adapter?.dispose();
+}
+
+function derivePhase(at = state) {
+  if (healthCall || at.status === 'LOAD_CAMERA') return 'STARTING';
+  if (trialPhase === 'REVIEWING') return 'REVIEWING';
+  if (['CONFIRM', 'SUBMIT'].includes(at.status)) return at.status;
+  if (resources || LIVE.includes(at.status) || ['CANCELLED', 'TIMEOUT', 'ERROR'].includes(at.status)) {
+    return at.stage || 'CAPTURE';
+  }
+  return 'IDLE';
 }
 
 function dispatch(type, data = {}, frozen = null) {
@@ -112,23 +387,53 @@ function dispatch(type, data = {}, frozen = null) {
     lastResetRetained = previous.frames.length;
     lastResetFrames = state.frames.length;
   }
-  if (session?.mode === 'camera' && type === 'DISCONTINUITY') {
-    stopCalibration('CLIENT_INTERRUPTED', previous);
-    return;
+  if (state.status === 'CONFIRM' && previous.status !== 'CONFIRM') {
+    captureDurationMs = captureStartedAt !== null ? Math.max(0, Math.round(now() - captureStartedAt)) : null;
+    trialPhase = 'CONFIRMING';
+  } else if (state.status === 'SUBMIT') {
+    trialPhase = 'SUBMITTING';
+  } else if (['WAIT_SINGLE', 'FRONT_STABLE', 'TURN_GUIDE', 'TURN_HOLD', 'RETURN_STABLE'].includes(state.status)) {
+    trialPhase = 'CAPTURING';
   }
-  if (session?.mode === 'camera' && type === 'OBSERVATION' &&
-    ['WRONG_LEFT', 'WRONG_RIGHT', 'MULTIPLE_FACES', 'TRACK_BROKEN', 'SOURCE_CHANGED', 'ANALYSIS_GAP', 'FACE_LOST'].includes(state.hint)) {
-    stopCalibration(state.hint.startsWith('WRONG_') ? 'CLIENT_AUTO_DIRECTION_CONTRADICTION' : 'CLIENT_GATE_FAILED', previous);
-    return;
+
+  // PREREGISTERED camera mode: preserve exact v3-capture-lock auto hard-stop behavior.
+  if (!isExploratory() && session?.mode === 'camera') {
+    if (type === 'DISCONTINUITY') {
+      stopCalibration('CLIENT_INTERRUPTED', previous);
+      return;
+    }
+    if (type === 'OBSERVATION' && ['WRONG_LEFT', 'WRONG_RIGHT', 'MULTIPLE_FACES', 'TRACK_BROKEN', 'SOURCE_CHANGED', 'ANALYSIS_GAP', 'FACE_LOST'].includes(state.hint)) {
+      stopCalibration(state.hint.startsWith('WRONG_') ? 'CLIENT_AUTO_DIRECTION_CONTRADICTION' : 'CLIENT_GATE_FAILED', previous);
+      return;
+    }
+    if (['CANCELLED', 'TIMEOUT', 'ERROR'].includes(state.status) && !['CANCEL', 'USE_PASSWORD'].includes(type)) {
+      stopCalibration('CLIENT_INTERRUPTED', previous);
+      return;
+    }
   }
-  if (session?.mode === 'camera' && ['CANCELLED', 'TIMEOUT', 'ERROR'].includes(state.status) &&
-    !['CANCEL', 'USE_PASSWORD'].includes(type)) {
-    stopCalibration('CLIENT_INTERRUPTED', previous);
-    return;
+
+  // EXPLORATORY mode: end only the current trial on ordinary failure; preserve session for next trial.
+  if (isExploratory() && activeTrialId) {
+    if (session?.mode === 'camera' && type === 'DISCONTINUITY') {
+      void abortExploratoryTrial('CLIENT_INTERRUPTED', previous);
+      return;
+    }
+    if (session?.mode === 'camera' && type === 'OBSERVATION' &&
+      ['WRONG_LEFT', 'WRONG_RIGHT', 'MULTIPLE_FACES', 'TRACK_BROKEN', 'SOURCE_CHANGED', 'ANALYSIS_GAP', 'FACE_LOST'].includes(state.hint)) {
+      const reason = state.hint.startsWith('WRONG_') ? 'CLIENT_AUTO_DIRECTION_CONTRADICTION' : 'CLIENT_GATE_FAILED';
+      void abortExploratoryTrial(reason, previous);
+      return;
+    }
+    if (['TIMEOUT', 'ERROR'].includes(state.status) && !['CANCEL', 'USE_PASSWORD'].includes(type)) {
+      const reason = state.status === 'TIMEOUT' ? 'CLIENT_TIMEOUT' : 'CLIENT_INTERRUPTED';
+      void abortExploratoryTrial(reason, previous);
+      return;
+    }
   }
+
   if (['CANCELLED', 'TIMEOUT', 'ERROR'].includes(state.status)) {
     awaitingCamera = cameraArmed = false;
-    $('approval').checked = false;
+    if (!isExploratory()) $('approval').checked = false;
     clearReports();
   }
   paint();
@@ -142,21 +447,26 @@ function dispatch(type, data = {}, frozen = null) {
       case 'RESET_SMOOTHER': resources?.smoother.reset({ preserveTrack: job.preserveTrack === true }); break;
       case 'CLEAR_PREVIEW': clearPreview(); break;
       case 'SHOW_PREVIEW': previewUrl = URL.createObjectURL(job.blob); $('preview').src = previewUrl; break;
-      case 'CAPTURE_FRAME': return encode(job, frozen, state.policy);
+      case 'CAPTURE_FRAME': return encode(job, frozen, state.policy, activeTrialToken);
       case 'ADVANCE_READY': dispatch(job.type, { epoch: job.epoch }); break;
-      case 'SUBMIT': void reviewAndSubmit(job); break;
+      case 'SUBMIT': void reviewAndSubmit(job, activeTrialToken); break;
       case 'ABORT_SUBMISSION': abortReview(); break;
       default: throw new Error('DIAG_UNKNOWN_EFFECT');
     }
   }
 }
 
-async function encode({ epoch, frameId: id, stage }, frozen, policy) {
+async function encode({ epoch, frameId: id, stage }, frozen, policy, token) {
   try {
-    if (frozen?.epoch !== epoch || frozen.frameId !== id) throw new Error('DIAG_FRAME_BINDING');
+    if (token !== activeTrialToken || frozen?.epoch !== epoch || frozen.frameId !== id) {
+      throw new Error('DIAG_FRAME_BINDING');
+    }
     const blob = await encodeFrozenFrameJpeg(frozen, policy);
+    if (token !== activeTrialToken) return;
     dispatch('FRAME_ENCODED', { epoch, frameId: id, stage, blob });
-  } catch { dispatch('FRAME_ENCODE_FAILED', { epoch, frameId: id, stage }); }
+  } catch {
+    if (token === activeTrialToken) dispatch('FRAME_ENCODE_FAILED', { epoch, frameId: id, stage });
+  }
 }
 
 function onResourceError(job, reason = 'MODEL_UNAVAILABLE') {
@@ -174,25 +484,32 @@ async function generate(job) {
   try {
     if (resources !== job) return;
     if (epoch === state.epoch) {
-      // A fresh unmirrored canvas owns each synthetic source image until the scheduler freezes it.
       const canvas = new OffscreenCanvas(image.width, image.height);
       const ctx = canvas.getContext('2d');
-      ctx.fillStyle = '#7c8589'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = '#7c8589';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
       ctx.drawImage(image, shift, 0);
       draw.drawImage(canvas, 0, 0, draw.canvas.width, draw.canvas.height);
       const ts = now();
       job.source.push({ source: canvas, mediaTimeMs: ts, timestampMs: ts });
     }
   } finally { image.close(); }
-  if (resources === job) job.timer = setTimeout(() => void generate(job).catch(() => onResourceError(job)),
-    Math.max(0, 1000 / GUIDE.analysisHz - (now() - start)));
+  if (resources === job) {
+    job.timer = setTimeout(
+      () => void generate(job).catch(() => onResourceError(job)),
+      Math.max(0, 1000 / GUIDE.analysisHz - (now() - start)),
+    );
+  }
 }
 
 function startCapture() {
   stopCapture();
   const mode = session.mode;
   const fromCamera = mode === 'camera';
-  const permitted = !fromCamera || (allowCamera && cameraArmed && calibration?.captureInProgress && !calibration.stopped && $('approval').checked);
+  const permitted = !fromCamera || (
+    allowCamera && cameraArmed && $('approval').checked && !isSessionLocked()
+    && (isExploratory() ? !!activeTrialId : !!calibration?.captureInProgress)
+  );
   cameraArmed = awaitingCamera = false;
   if (!permitted) { dispatch('RESOURCE_ERROR', { reason: 'CAMERA_PERMISSION_DENIED' }); return; }
   const source = fromCamera
@@ -200,6 +517,9 @@ function startCapture() {
     : createSyntheticFrameSource();
   const job = { source, smoother: createPoseSmoother(), variant: 0, timer: null };
   resources = job;
+  captureStartedAt = now();
+  captureDurationMs = null;
+  trialPhase = 'CAPTURING';
   $('video').hidden = !fromCamera;
   $('canvas').hidden = fromCamera;
   paint();
@@ -207,19 +527,34 @@ function startCapture() {
     job.adapter = createMediaPipeWorkerAdapter({ quality: GUIDE.quality });
     await job.adapter.ready();
     if (resources !== job) return;
-    job.scheduler = createFrameScheduler({ frameSource: source, getEpoch: () => state.epoch, allocateFrameId: () => ++frameId,
-      minIntervalMs: fromCamera ? 1000 / GUIDE.analysisHz : 0, analyze: frame => job.adapter.analyze(frame),
-      onResult: (observation, frozen) => resources === job && dispatch('OBSERVATION', {
-        epoch: frozen.epoch, observation: job.smoother.update(toImageAxisObservation(observation), now()),
-      }, frozen),
-      onDiscontinuity: reason => { if (resources === job) dispatch('DISCONTINUITY', { reason }); }, onError: () => onResourceError(job),
+    job.scheduler = createFrameScheduler({
+      frameSource: source,
+      getEpoch: () => state.epoch,
+      allocateFrameId: () => ++frameId,
+      minIntervalMs: fromCamera ? 1000 / GUIDE.analysisHz : 0,
+      analyze: (frame) => job.adapter.analyze(frame),
+      onResult: (observation, frozen) => {
+        if (resources !== job) return;
+        const smoothed = job.smoother.update(toImageAxisObservation(observation), now());
+        lastObservationSummary = {
+          faceCount: smoothed.faceCount,
+          qualityCode: smoothed.quality?.code ?? null,
+          yaw: smoothed.rawPose?.yaw ?? null,
+        };
+        dispatch('OBSERVATION', { epoch: frozen.epoch, observation: smoothed }, frozen);
+      },
+      onDiscontinuity: (reason) => { if (resources === job) dispatch('DISCONTINUITY', { reason }); },
+      onError: () => onResourceError(job),
     });
     await job.scheduler.start();
     if (resources !== job) return;
     dispatch('SOURCE_READY', { epoch: state.epoch });
     if (!fromCamera) await generate(job);
-  })().catch(err => onResourceError(job, err?.name === 'NotAllowedError' ? 'CAMERA_PERMISSION_DENIED'
-    : job.scheduler && fromCamera ? 'CAPTURE_UNAVAILABLE' : 'MODEL_UNAVAILABLE'));
+  })().catch((err) => onResourceError(
+    job,
+    err?.name === 'NotAllowedError' ? 'CAMERA_PERMISSION_DENIED'
+      : job.scheduler && fromCamera ? 'CAPTURE_UNAVAILABLE' : 'MODEL_UNAVAILABLE',
+  ));
 }
 
 function stageOf(faceCount, rawPose, action) {
@@ -231,61 +566,162 @@ function stageOf(faceCount, rawPose, action) {
   return 'INTERMEDIATE';
 }
 
-function abortReview() {
-  const r = activeReview;
-  activeReview = null;
-  r?.controller.abort();
-  void r?.adapter?.dispose();
+function buildFallbackResultCard(action, receipt, httpStatus, reviewMs, transportMs) {
+  const gates = Object.fromEntries(
+    ['quality', 'directionAndAction', 'continuity', 'passivePad', 'alignmentAndEmbedding']
+      .map((k) => [k, receipt?.gates?.[k]?.status ?? 'NOT_RUN']),
+  );
+  const stat = (key) => {
+    const rows = receipt?.sameFrameComparison?.frames;
+    const out = { match: 0, mismatch: 0, notCompared: 6 };
+    if (!Array.isArray(rows) || rows.length !== 6) return out;
+    for (const row of rows) {
+      if (row[key] === true) { out.match++; out.notCompared--; }
+      if (row[key] === false) { out.mismatch++; out.notCompared--; }
+    }
+    return out;
+  };
+  return {
+    trialId: activeTrialId,
+    number: currentTrials().length + 1,
+    physicalAction: action,
+    overallResult: receipt?.overallStatus === 'PASS' ? 'PASS' : receipt?.overallStatus === 'REJECT' ? 'REJECT' : 'UNKNOWN_RESULT',
+    httpStatus,
+    publicErrorCode: receipt?.publicErrorCode ?? null,
+    captureDurationMs,
+    reviewDurationMs: reviewMs,
+    transportDurationMs: transportMs,
+    frameCount: receipt?.gates?.quality?.totalFrameCount ?? 6,
+    validFrameCount: receipt?.gates?.quality?.validFrameCount ?? null,
+    gates,
+    comparison: {
+      faceCount: stat('faceCountMatches'),
+      stageClass: stat('stageClassMatches'),
+      directionSign: stat('directionSignMatches'),
+    },
+    stopReason: receipt?.overallStatus === 'PASS' ? null : (receipt?.publicErrorCode ?? 'UNKNOWN_RESULT'),
+    stopSource: receipt?.overallStatus === 'PASS' ? null : 'UPSTREAM',
+    stopPhase: receipt?.overallStatus === 'PASS' ? null : 'SUBMIT',
+  };
 }
 
-async function reviewAndSubmit({ epoch, frames, policy }) {
+async function reviewAndSubmit({ epoch, frames, policy }, token) {
   const action = session.action;
+  const trialIdForSubmit = activeTrialId;
   const r = { controller: new AbortController(), adapter: null };
   activeReview = r;
-  const live = () => activeReview === r && state.epoch === epoch && state.status === 'SUBMIT';
+  const live = () => activeReview === r && token === activeTrialToken && state.epoch === epoch && state.status === 'SUBMIT';
+  trialPhase = 'REVIEWING';
+  paint();
+  const reviewStart = now();
+  let reviewDurationMs = null;
   try {
     r.adapter = createMediaPipeWorkerAdapter({ quality: GUIDE.quality });
     await r.adapter.ready();
     const rows = [];
     for (const [frameIndex, { blob }] of frames.entries()) {
       if (!live()) return;
-      // Decode the exact encoded payload. Never read a live video frame or reuse an earlier observation here.
       const bitmap = await createImageBitmap(blob);
       try {
         if (!live()) return;
         const ts = now();
-        const obs = toImageAxisObservation(await r.adapter.analyze({ frameId: ++frameId, epoch, timestampMs: ts, mediaTimeMs: ts, source: bitmap }));
+        const obs = toImageAxisObservation(await r.adapter.analyze({
+          frameId: ++frameId, epoch, timestampMs: ts, mediaTimeMs: ts, source: bitmap,
+        }));
         if (!live()) return;
-        rows.push({ frameIndex, width: bitmap.width, height: bitmap.height, bytes: blob.size, faceCount: obs.faceCount,
-          bbox: obs.bbox, rawPose: obs.rawPose, quality: { code: obs.quality.code }, stageClass: stageOf(obs.faceCount, obs.rawPose, action) });
+        rows.push({
+          frameIndex,
+          width: bitmap.width,
+          height: bitmap.height,
+          bytes: blob.size,
+          faceCount: obs.faceCount,
+          bbox: obs.bbox,
+          rawPose: obs.rawPose,
+          quality: { code: obs.quality.code },
+          stageClass: stageOf(obs.faceCount, obs.rawPose, action),
+        });
       } finally { bitmap.close(); }
     }
     await r.adapter.dispose();
     if (!live()) return;
+    reviewDurationMs = Math.max(0, Math.round(now() - reviewStart));
+    trialPhase = 'SUBMITTING';
+    paint();
+
     const summary = JSON.stringify(rows);
-    // Include conservative header/summary overhead for this separate diagnostic-only wire format.
     const estimated = validateJpegBudget(frames, policy, { challengeId: action }) + 256 + new TextEncoder().encode(summary).length;
     if (estimated > policy.maxRequestBytes) throw new Error('DIAG_REQUEST_LIMIT');
     const body = new FormData();
     body.append('expectedAction', action);
     body.append('clientSummary', summary);
     frames.forEach(({ blob }, n) => body.append('frames', blob, `frame-${String(n).padStart(3, '0')}.jpg`));
-    const response = await fetch('/bridge/diag/analyze', { method: 'POST', body, cache: 'no-store', redirect: 'error', signal: r.controller.signal,
-      ...(session.mode === 'camera' ? { headers: { 'X-D4-Page': calibrationPage } } : {}) });
+
+    const reqHeaders = {};
+    if (session.mode === 'camera' || isExploratory()) reqHeaders['X-D4-Page'] = pageId;
+    if (isExploratory() && trialIdForSubmit) reqHeaders['X-D4-Trial-Id'] = trialIdForSubmit;
+    if (captureDurationMs !== null) reqHeaders['X-D4-Capture-Ms'] = String(captureDurationMs);
+    if (reviewDurationMs !== null) reqHeaders['X-D4-Review-Ms'] = String(reviewDurationMs);
+
+    const netStart = now();
+    const response = await fetch('/bridge/diag/analyze', {
+      method: 'POST',
+      body,
+      cache: 'no-store',
+      redirect: 'error',
+      signal: r.controller.signal,
+      headers: reqHeaders,
+    });
+    const transportMs = Math.max(0, Math.round(now() - netStart));
     const receipt = await response.json();
     if (!live()) return;
     if (!['PASS', 'REJECT'].includes(receipt.overallStatus) || !receipt.gates) throw new Error('DIAG_RESPONSE_INVALID');
+
     $('client-summary').textContent = JSON.stringify(rows, null, 2);
     $('result').textContent = JSON.stringify(receipt, null, 2);
-    if (session?.mode === 'camera') calibration = { ...calibration, nextAction: null };
+
+    latestTrialResult = receipt.workbenchTrial ?? buildFallbackResultCard(action, receipt, response.status, reviewDurationMs, transportMs);
+    trialPhase = 'RESULT';
+    activeTrialId = null;
+
+    if (!isExploratory() && session?.mode === 'camera') {
+      calibration = { ...calibration, nextAction: null };
+    }
     dispatch('SUBMIT_RESULT', { epoch, result: { httpStatus: response.status, code: receipt.publicErrorCode } });
-    if (session?.mode === 'camera') await refreshConfig();
+    await refreshConfig(false);
   } catch {
     if (live()) {
       clearReports();
       $('result').textContent = 'DIAGNOSTIC_UNAVAILABLE';
+      latestTrialResult = {
+        trialId: trialIdForSubmit,
+        number: currentTrials().length + 1,
+        physicalAction: action,
+        overallResult: 'UNKNOWN_RESULT',
+        httpStatus: 0,
+        publicErrorCode: 'D4_DIAGNOSTIC_UNAVAILABLE',
+        captureDurationMs,
+        reviewDurationMs,
+        transportDurationMs: null,
+        frameCount: 6,
+        validFrameCount: null,
+        gates: {
+          quality: 'NOT_RUN', directionAndAction: 'NOT_RUN', continuity: 'NOT_RUN',
+          passivePad: 'NOT_RUN', alignmentAndEmbedding: 'NOT_RUN',
+        },
+        comparison: {
+          faceCount: { match: 0, mismatch: 0, notCompared: 6 },
+          stageClass: { match: 0, mismatch: 0, notCompared: 6 },
+          directionSign: { match: 0, mismatch: 0, notCompared: 6 },
+        },
+        stopReason: 'UPSTREAM_UNREACHABLE',
+        stopSource: 'UPSTREAM',
+        stopPhase: 'SUBMIT',
+      };
+      trialPhase = 'UNKNOWN_RESULT';
+      activeTrialId = null;
       dispatch('SUBMIT_RESULT', { epoch, result: { httpStatus: 0, code: 'DIAGNOSTIC_UNAVAILABLE' } });
-      if (session?.mode === 'camera') stopCalibration('CLIENT_INTERRUPTED');
+      if (!isExploratory() && session?.mode === 'camera') stopCalibration('CLIENT_INTERRUPTED');
+      else await refreshConfig(false);
     }
   } finally {
     if (activeReview === r) activeReview = null;
@@ -293,129 +729,324 @@ async function reviewAndSubmit({ epoch, frames, policy }) {
   }
 }
 
+async function checkUpstreamHealth(signal) {
+  const seq = ++healthSeq;
+  const response = await fetch('/bridge/diag/health', { cache: 'no-store', redirect: 'error', signal });
+  const health = await response.json();
+  if (seq !== healthSeq) return null;
+  if (!response.ok || health.status !== 'UP') throw new Error('DIAG_MODE_UNAVAILABLE');
+  lastHealth = health;
+  $('upstream').textContent = `${health.status} (${health.mode})`;
+  return health;
+}
+
 async function startSession(mode) {
-  if (disposed || healthCall || LIVE.includes(state.status)) return;
-  if (mode === 'camera' && (!allowCamera || !calibration?.nextAction || !$('approval').checked)) return;
+  if (disposed || healthCall || LIVE.includes(state.status) || isSessionLocked()) return;
+  if (mode === 'camera' && (!allowCamera || !$('approval').checked || (!isExploratory() && !calibration?.nextAction))) return;
   if (mode === 'synthetic' && allowCamera) return;
+
+  const token = ++activeTrialToken;
   const controller = new AbortController();
   healthCall = controller;
-  clearReports(); clearPreview();
-  const action = mode === 'camera' ? calibration.nextAction : $('action').value;
+  trialPhase = 'STARTING';
+  clearReports();
+  clearPreview();
+  const action = !isExploratory() && mode === 'camera' ? calibration.nextAction : $('action').value;
   session = { action, mode, scenario: mode === 'camera' ? 'normal' : $('scenario').value, shifted: false };
   trackResets = lastResetRetained = lastResetFrames = 0;
-  $('upstream').textContent = '';
+  captureStartedAt = null;
+  captureDurationMs = null;
+  $('upstream').textContent = '检测中...';
   paint();
+
   try {
-    const response = await fetch('/bridge/diag/health', { cache: 'no-store', redirect: 'error', signal: controller.signal });
-    const health = await response.json();
-    if (healthCall !== controller) return;
-    if (!response.ok || health.status !== 'UP' || health.mode !== (mode === 'camera' ? 'ISOLATED_MODELS' : 'SYNTHETIC_FIXTURE')) {
-      throw new Error('DIAG_MODE_UNAVAILABLE');
-    }
-    if (mode === 'camera') {
+    const health = await checkUpstreamHealth(controller.signal);
+    if (healthCall !== controller || token !== activeTrialToken) return;
+    const expectedUpstream = mode === 'camera' ? 'ISOLATED_MODELS' : 'SYNTHETIC_FIXTURE';
+    if (!health || health.mode !== expectedUpstream) throw new Error('DIAG_MODE_UNAVAILABLE');
+
+    if (isExploratory()) {
+      const reserved = await postWorkbench('trial/start', {
+        'X-D4-Action': action,
+        'X-D4-Module': 'A_POSE_CAPTURE',
+      }, { signal: controller.signal });
+      if (healthCall !== controller || token !== activeTrialToken || disposed) return;
+      if (!reserved?.workbench?.activeTrial?.trialId || reserved.workbench.status !== 'ACTIVE') {
+        throw new Error('DIAG_CAPTURE_NOT_RESERVED');
+      }
+      applyConfig(reserved);
+      activeTrialId = reserved.workbench.activeTrial.trialId;
+    } else if (mode === 'camera') {
       const reserved = await postCalibration('start', { 'X-D4-Action': action }, { signal: controller.signal });
-      if (healthCall !== controller || calibration?.stopped || disposed) return;
+      if (healthCall !== controller || token !== activeTrialToken || calibration?.stopped || disposed) return;
       if (!reserved?.calibration?.captureInProgress || reserved.calibration.stopped) throw new Error('DIAG_CAPTURE_NOT_RESERVED');
       applyConfig(reserved);
     }
+
     healthCall = null;
     $('upstream').textContent = health.mode;
     cameraArmed = mode === 'camera';
     const wall = Date.now();
-    // A local, disposable timing envelope, never a production challenge or a shipped identity claim.
-    dispatch('START', { challenge: { challengeId: crypto.randomUUID(), purpose: 'ENROLL', action,
-      expiresAt: wall + 120000, capturePolicy: POLICY }, serverTimestamp: wall });
+    dispatch('START', {
+      challenge: {
+        challengeId: crypto.randomUUID(),
+        purpose: 'ENROLL',
+        action,
+        expiresAt: wall + 120_000,
+        capturePolicy: POLICY,
+      },
+      serverTimestamp: wall,
+    });
   } catch {
-    if (controller.signal.aborted) return;
+    if (controller.signal.aborted || token !== activeTrialToken) return;
     healthCall = null;
-    $('approval').checked = false;
+    activeTrialId = null;
+    trialPhase = 'IDLE';
+    if (!isExploratory()) $('approval').checked = false;
     state = { ...state, status: 'ERROR', hint: 'DIAGNOSTIC_UNAVAILABLE' };
     paint();
-    if (mode === 'camera') stopCalibration('CLIENT_INTERRUPTED');
+    if (!isExploratory() && mode === 'camera') stopCalibration('CLIENT_INTERRUPTED');
+    else await refreshConfig(false);
   }
 }
 
 function leave(type) {
-  healthCall?.abort(); healthCall = null;
+  activeTrialToken++;
+  healthCall?.abort();
+  healthCall = null;
   awaitingCamera = cameraArmed = false;
-  stopCapture(); abortReview(); clearPreview(); clearReports();
-  $('upstream').textContent = '';
+  stopCapture();
+  abortReview();
+  clearPreview();
+  clearReports();
+  if (!isExploratory()) $('upstream').textContent = '';
   if (LIVE.includes(state.status)) dispatch(type);
-  else { state = { ...createCaptureState(), epoch: state.epoch + 1, status: 'CANCELLED', hint: type }; paint(); }
-  $('approval').checked = false;
+  else {
+    state = { ...createCaptureState(), epoch: state.epoch + 1, status: 'CANCELLED', hint: type };
+    paint();
+  }
+  if (!isExploratory()) $('approval').checked = false;
   paint();
 }
 
-$('start').onclick = () => void startSession('synthetic');
-$('camera').onclick = event => {
-  if (!event.isTrusted || !allowCamera || calibration?.stopped || !$('approval').checked) return;
-  if (awaitingCamera) { cameraArmed = true; startCapture(); }
-  else void startSession('camera');
-};
-$('approval').onchange = paint;
-$('confirm').onclick = () => dispatch('CONFIRM_SUBMIT');
-$('recapture').onclick = () => { if (!allowCamera) dispatch('RECAPTURE'); };
-$('cancel').onclick = () => { if (allowCamera) stopCalibration('OPERATOR_STOPPED'); else leave('CANCEL'); };
-$('password').onclick = () => { if (allowCamera) stopCalibration('OPERATOR_STOPPED'); else leave('USE_PASSWORD'); };
-const STOP_HINTS = {
-  CLIENT_AUTO_DIRECTION_CONTRADICTION: '本地引导检测到方向与指令不符，本轮已停止。',
-  OPERATOR_DIRECTION_MISMATCH: '已记录你报告的方向不一致，本轮已停止。',
-  CLIENT_GATE_FAILED: '本地采集门禁未通过，本轮已停止。',
-  CLIENT_INTERRUPTED: '采集或诊断中断，本轮已停止。',
-  BRIDGE_INTERRUPTED: '页面已更换或采集连接已中断，本轮已停止。',
-  OPERATOR_STOPPED: '已手动停止本轮。',
-  SAME_FRAME_DISAGREEMENT: '同帧对照未全数一致，本轮已停止。',
-  GATE_FAILED: '诊断门禁未通过，本轮已停止。',
-  EVIDENCE_WRITE_FAILED: '无法写入脱敏回执，本轮已停止。',
-  COMPLETED: '两组均已完成，请关闭页面。',
-};
 function applyConfig(value) {
-  // Once stopped, no delayed config or control response can re-arm this page.
-  if (disposed || calibration?.stopped) return;
+  if (disposed) return;
+  const incomingMode = value?.mode === 'EXPLORATORY' ? 'EXPLORATORY' : 'PREREGISTERED';
+  if (incomingMode === 'PREREGISTERED' && calibration?.stopped) return;
+  runMode = incomingMode;
   allowCamera = value?.allowCamera === true;
-  calibration = value?.calibration ?? null;
+  if (value?.clientAssets) {
+    $('meta-client-model').textContent = `MediaPipe ${value.clientAssets.mediaPipeVersion} / ${value.clientAssets.faceLandmarker}`;
+  }
+  if (value?.serverModels) {
+    $('meta-server-model').textContent = `${value.serverModels.modelBundleVersion} / ${value.serverModels.policyVersion}`;
+  }
+  if (isExploratory()) {
+    workbench = value?.workbench ?? workbench;
+    if (workbench?.status !== 'ACTIVE') activeTrialId = null;
+  } else {
+    calibration = value?.calibration ?? null;
+    if (value?.history) preregHistory = value.history;
+  }
   evidenceId = value?.evidenceId ?? null;
   paint();
 }
+
 async function postCalibration(operation, headers = {}, options = {}) {
-  const r = await fetch(`/bridge/calibration/${operation}`, { method: 'POST', cache: 'no-store', redirect: 'error',
-    ...options, headers: { ...headers, 'X-D4-Page': calibrationPage } });
+  const r = await fetch(`/bridge/calibration/${operation}`, {
+    method: 'POST', cache: 'no-store', redirect: 'error',
+    ...options,
+    headers: { ...headers, 'X-D4-Page': pageId },
+  });
   return r.ok ? r.json() : null;
 }
+
+async function postWorkbench(operation, headers = {}, options = {}) {
+  const r = await fetch(`/bridge/workbench/${operation}`, {
+    method: 'POST', cache: 'no-store', redirect: 'error',
+    ...options,
+    headers: { ...headers, 'X-D4-Page': pageId },
+  });
+  return r.ok ? r.json() : null;
+}
+
 async function refreshConfig(initial = false) {
   try {
     const r = await fetch('/bridge/config', { cache: 'no-store', redirect: 'error' });
-    if (!r.ok || disposed || calibration?.stopped) return;
+    if (!r.ok || disposed) return;
     const config = await r.json();
-    if (disposed || calibration?.stopped) return;
+    if (disposed) return;
+    if (config.mode === 'EXPLORATORY') {
+      const value = initial ? await postWorkbench('page') : config;
+      if (value) applyConfig(value);
+      return;
+    }
+    if (calibration?.stopped) return;
     const value = initial && config.allowCamera ? await postCalibration('page') : config;
     if (value) applyConfig(value);
   } catch { /* No live camera can start without the initial Bridge plan. */ }
 }
+
 function stopCalibration(reason, at = state) {
   if (!calibration || calibration.stopped) return;
-  const phase = healthCall || at.status === 'LOAD_CAMERA' ? 'STARTING'
-    : ['CONFIRM', 'SUBMIT'].includes(at.status) ? at.status
-    : (resources || LIVE.includes(at.status) || ['CANCELLED', 'TIMEOUT', 'ERROR'].includes(at.status)) && session?.mode === 'camera'
-      ? at.stage : 'IDLE';
+  const phase = derivePhase(at);
   calibration = { ...calibration, nextAction: null, stopped: reason };
+  trialPhase = 'ABORTED';
   leave('CANCEL');
   void postCalibration('stop', { 'X-D4-Stop-Reason': reason, 'X-D4-Stop-Phase': phase }, { keepalive: true }).catch(() => {});
 }
+
+async function abortExploratoryTrial(reason, at = state, { keepalive = false } = {}) {
+  if (!isExploratory()) return;
+  const phase = derivePhase(at);
+  const trialId = activeTrialId;
+  const elapsedCapture = captureDurationMs ?? (captureStartedAt !== null ? Math.max(0, Math.round(now() - captureStartedAt)) : null);
+  activeTrialId = null;
+  trialPhase = 'ABORTED';
+  leave('CANCEL');
+  const headers = {
+    'X-D4-Stop-Reason': reason,
+    'X-D4-Stop-Phase': phase,
+    ...(trialId ? { 'X-D4-Trial-Id': trialId } : {}),
+    ...(elapsedCapture !== null ? { 'X-D4-Capture-Ms': String(elapsedCapture) } : {}),
+  };
+  try {
+    const updated = await postWorkbench('trial/abort', headers, { keepalive });
+    if (updated) {
+      applyConfig(updated);
+      const last = updated.workbench?.trials?.at(-1);
+      if (last && (!trialId || last.trialId === trialId)) latestTrialResult = last;
+      trialPhase = updated.workbench?.status === 'ACTIVE' ? 'IDLE' : 'ABORTED';
+      paint();
+    }
+  } catch { /* Bridge records disconnect/lock independently if unreachable */ }
+}
+
+async function closeExploratorySession() {
+  if (!isExploratory() || isSessionLocked()) return;
+  activeTrialId = null;
+  trialPhase = 'IDLE';
+  leave('CANCEL');
+  const updated = await postWorkbench('session/close');
+  if (updated) applyConfig(updated);
+}
+
+async function exportSummary(format) {
+  const response = await fetch(`/bridge/workbench/export?format=${format}`, { cache: 'no-store', redirect: 'error' });
+  if (!response.ok) return;
+  const text = await response.text();
+  const blob = new Blob([text], { type: format === 'csv' ? 'text/csv;charset=utf-8' : 'application/json;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `yixun-face-console-${runMode.toLowerCase()}-summary.${format}`;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+}
+
+function selectAction(action) {
+  if ($('action').disabled) return;
+  $('action').value = action;
+  paint();
+}
+
+function switchModule(moduleKey) {
+  if (healthCall || LIVE.includes(state.status)) return;
+  activeModule = moduleKey;
+  const isA = moduleKey === 'A_POSE_CAPTURE';
+  $('module-a-panel').hidden = !isA;
+  $('module-placeholder-panel').hidden = isA;
+  if (!isA) renderPlaceholderModule($('module-placeholder-panel'), moduleKey);
+  paint();
+}
+
+// Wire controls
+$('dir-left').onclick = () => selectAction('TURN_LEFT');
+$('dir-right').onclick = () => selectAction('TURN_RIGHT');
+$('action').onchange = paint;
+$('approval').onchange = paint;
+
+$('start').onclick = () => void startSession('synthetic');
+$('camera').onclick = (event) => {
+  if (!event.isTrusted || !allowCamera || isSessionLocked() || !$('approval').checked) return;
+  if (awaitingCamera) { cameraArmed = true; startCapture(); }
+  else void startSession('camera');
+};
+$('confirm').onclick = () => dispatch('CONFIRM_SUBMIT');
+$('recapture').onclick = () => {
+  if (!allowCamera || isExploratory()) {
+    captureStartedAt = now();
+    captureDurationMs = null;
+    dispatch('RECAPTURE');
+  }
+};
+$('cancel').onclick = () => {
+  if (isExploratory()) void abortExploratoryTrial('OPERATOR_STOPPED');
+  else if (allowCamera) stopCalibration('OPERATOR_STOPPED');
+  else { trialPhase = 'IDLE'; leave('CANCEL'); }
+};
+$('password').onclick = () => {
+  if (isExploratory()) void abortExploratoryTrial('OPERATOR_STOPPED');
+  else if (allowCamera) stopCalibration('OPERATOR_STOPPED');
+  else { trialPhase = 'IDLE'; leave('USE_PASSWORD'); }
+};
+$('stop-calibration').onclick = (event) => {
+  if (!event.isTrusted) return;
+  if (isExploratory()) void abortExploratoryTrial('OPERATOR_DIRECTION_MISMATCH');
+  else stopCalibration('OPERATOR_DIRECTION_MISMATCH');
+};
+$('security-lock').onclick = (event) => {
+  if (!event.isTrusted || !isExploratory()) return;
+  void abortExploratoryTrial('BYSTANDER_OR_UNAUTHORIZED_SUBJECT');
+};
+$('close-session').onclick = () => void closeExploratorySession();
+$('check-health').onclick = async () => {
+  $('upstream').textContent = '检测中...';
+  try { await checkUpstreamHealth(); }
+  catch { $('upstream').textContent = '不可用 (DISCONNECTED)'; }
+};
+$('export-json').onclick = () => void exportSummary('json');
+$('export-csv').onclick = () => void exportSummary('csv');
+
+for (const tab of document.querySelectorAll('.module-nav .nav-tab')) {
+  tab.onclick = () => switchModule(tab.dataset.module);
+}
+for (const btn of document.querySelectorAll('#history-filters .filter-btn')) {
+  btn.onclick = () => {
+    historyFilter = btn.dataset.filter;
+    for (const other of document.querySelectorAll('#history-filters .filter-btn')) {
+      other.classList.toggle('is-active', other === btn);
+    }
+    paint();
+  };
+}
+
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) return;
-  if (allowCamera && (healthCall || LIVE.includes(state.status))) stopCalibration('CLIENT_INTERRUPTED');
-  else leave('CANCEL');
+  if (isExploratory() && (healthCall || LIVE.includes(state.status) || activeTrialId)) {
+    void abortExploratoryTrial('CLIENT_INTERRUPTED');
+  } else if (allowCamera && (healthCall || LIVE.includes(state.status))) {
+    stopCalibration('CLIENT_INTERRUPTED');
+  } else {
+    leave('CANCEL');
+  }
 });
+
 const ticker = setInterval(() => { if (LIVE.includes(state.status)) dispatch('TICK'); }, 100);
+
 window.addEventListener('pagehide', () => {
   disposed = true;
   clearInterval(ticker);
-  if (allowCamera && calibration && !calibration.stopped) stopCalibration('CLIENT_INTERRUPTED');
-  else leave('CANCEL');
+  if (isExploratory() && activeTrialId) {
+    void abortExploratoryTrial('CLIENT_INTERRUPTED', state, { keepalive: true });
+  } else if (allowCamera && calibration && !calibration.stopped) {
+    stopCalibration('CLIENT_INTERRUPTED');
+  } else {
+    leave('CANCEL');
+  }
 }, { once: true });
-$('stop-calibration').onclick = event => {
-  if (event.isTrusted) stopCalibration('OPERATOR_DIRECTION_MISMATCH');
-};
+
 void refreshConfig(true);
 paint();
