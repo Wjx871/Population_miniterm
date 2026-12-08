@@ -29,6 +29,7 @@ import {
 const $ = (id) => document.getElementById(id);
 const now = () => performance.now();
 const pageId = crypto.randomUUID();
+const resumeWithoutInterrupt = window.location.hash === '#resume';
 const draw = $('canvas').getContext('2d');
 
 const POLICY = Object.freeze({
@@ -1484,6 +1485,14 @@ async function refreshConfig(initial = false, expectedToken = null, replacesSess
     if (disposed) return;
     if (expectedToken !== null && expectedToken !== activeTrialToken && !TERMINAL_WORKBENCH_STATUSES.has(config?.workbench?.status)) {
       return;
+    }
+    if (initial && resumeWithoutInterrupt) {
+      if (config.mode !== 'EXPLORATORY') return false;
+      const value = await postWorkbench('page/resume').catch(() => null);
+      if (value) return applyConfig(value, reqSeq, replacesSessionId);
+      applyConfig({ ...config, pageAuthority: false }, reqSeq, replacesSessionId);
+      $('session-action-status').textContent = '未能安全恢复工作台。请先检查原页面，等待试次与在途请求结束后再刷新。';
+      return false;
     }
     if (config.mode === 'EXPLORATORY') {
       const value = initial ? await postWorkbench('page') : config;

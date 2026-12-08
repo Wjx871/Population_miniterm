@@ -32,6 +32,7 @@ const UUID_RE = /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/u;
 const CONTROL_PIPE_RE = /^yixun-face-bridge-[a-f0-9-]{8,64}$/u;
 const SESSION_CONFIRM_PATH = '/bridge/workbench/session/confirm-scope';
 const SESSION_NEW_PATH = '/bridge/workbench/session/new';
+const PAGE_RESUME_PATH = '/bridge/workbench/page/resume';
 const IDENTITY_PREFIX = '/diag/v1/identity/template/';
 const BRIDGE_IDENTITY_PREFIX = '/bridge/diag/identity/template/';
 const CONTENT_TYPES = {
@@ -394,7 +395,7 @@ export async function startDiagnosticsBridge({
     expiryTimer.unref();
   }
 
-  const config = (page = null) => ({
+  const bridgeIdentity = () => ({
     mode: runMode,
     spec: isExploratory ? EXPLORATORY_SPEC : CALIBRATION_SPEC,
     allowCamera,
@@ -409,6 +410,20 @@ export async function startDiagnosticsBridge({
       policyVersion: 'r02-policy-v1',
       preprocessVersion: 'r02-bgr112-sface-minifas80-v1',
     },
+  });
+
+  function browserResumeState(run) {
+    if (run.hasActiveTrial() || upstreamState.inFlight > 0 || clearPending || activeWrites.size > 0 || sessionTransition) {
+      return 'BUSY';
+    }
+    if (bridgeSecurityLocked || shuttingDown || upstreamState.recoveryRequired || upstreamState.remoteCompletionUnverified) {
+      return 'UNAVAILABLE';
+    }
+    return 'READY';
+  }
+
+  const config = (page = null) => ({
+    ...bridgeIdentity(),
     coordinateConvention: {
       previewMirrored: false,
       payloadMirrored: false,
@@ -575,6 +590,20 @@ export async function startDiagnosticsBridge({
       }
 
       if (req.method === 'GET' && path === '/bridge/config') {
+        if (workbenchRun && parsedUrl.search === '?view=browser-resume') {
+          let state = browserResumeState(workbenchRun);
+          if (state === 'READY') {
+            // Observe upstream health without clearing the ordinary recovery gate.
+            let healthy = false;
+            try {
+              const [status, info] = await forward(target, '/diag/v1/health', token, null, null, AbortSignal.timeout(1500));
+              healthy = status === 200 && info.status === 'UP' && info.mode === requiredMode;
+            } catch { /* Availability remains unverified. */ }
+            state = browserResumeState(exploratoryEvidence.run);
+            if (!healthy && state === 'READY') state = 'UNAVAILABLE';
+          }
+          return send(200, { ...bridgeIdentity(), evidenceId: exploratoryEvidence.evidenceId, browserResume: state });
+        }
         await maintainExpiry();
         return send(200, config(req.headers['x-d4-page']));
       }
@@ -618,6 +647,24 @@ export async function startDiagnosticsBridge({
           else await calibrationEvidence.run.stop(page, req.headers['x-d4-stop-reason'], req.headers['x-d4-stop-phase']);
         } catch (error) { throw runError(error); }
         return send(200, config());
+      }
+
+      // Reopening via the launcher must never interrupt the current page's trial.
+      if (req.method === 'POST' && workbenchRun && path === PAGE_RESUME_PATH) {
+        if (req.headers.origin !== origin || req.headers['x-face-diag-token'] !== undefined) {
+          throw new BridgeError(403, 'D4_WRONG_ORIGIN');
+        }
+        const page = req.headers['x-d4-page'];
+        if (!UUID_RE.test(page ?? '') || parsedUrl.search || (await collect(req, 32)).length) {
+          throw new BridgeError(400, 'INVALID_REQUEST');
+        }
+        ensureCurrent();
+        // The gate and owner change happen in the same event-loop turn.
+        const state = browserResumeState(workbenchRun);
+        if (state !== 'READY') throw new BridgeError(409, `D4_BROWSER_RESUME_${state}`);
+        try { workbenchRun.attachIfIdle(page); }
+        catch (error) { throw runError(error); }
+        return send(200, config(page));
       }
 
       // EXPLORATORY workbench control routes.

@@ -192,7 +192,7 @@ function sendShutdown(pipeName) {
   return { pipe, receipt };
 }
 
-async function withExploratoryBridge({ responder, options = {} }, check) {
+async function withExploratoryBridge({ responder, options = {}, healthStatus = () => 200 }, check) {
   const root = await mkdtemp(join(tmpdir(), 'p2-d4-exploratory-test-'));
   const previous = process.env.LOCALAPPDATA;
   process.env.LOCALAPPDATA = root;
@@ -203,7 +203,7 @@ async function withExploratoryBridge({ responder, options = {} }, check) {
     const buf = Buffer.concat(chunks);
     requests.push({ method: req.method, url: req.url, bytes: buf.length });
     if (req.url === '/diag/v1/health') {
-      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+      res.writeHead(healthStatus(), { 'content-type': 'application/json' }).end(JSON.stringify({
         status: 'UP',
         mode: options.allowCamera ? 'ISOLATED_MODELS' : 'SYNTHETIC_FIXTURE',
       }));
@@ -899,6 +899,43 @@ test('R01: Bridge defense-in-depth refuses upload and security-locks session whe
   });
 });
 
+test('OPS2-R02: guarded reopen rechecks idleness, preserves the active page, and attaches once idle', async () => {
+  let upstreamHealthStatus = 200;
+  await withExploratoryBridge({ healthStatus: () => upstreamHealthStatus }, async ({ bridge, config, control, readLedger }) => {
+    const original = randomUUID();
+    const resumed = randomUUID();
+    const observe = async () => (await fetch(`${bridge.origin}/bridge/config?view=browser-resume`)).json();
+    const authority = async (page) => (await (await fetch(`${bridge.origin}/bridge/config`, {
+      headers: { 'X-D4-Page': page },
+    })).json()).pageAuthority;
+    const initialConfig = await (await control('page', original)).json();
+    upstreamHealthStatus = 503;
+    assert.equal((await observe()).browserResume, 'UNAVAILABLE');
+    upstreamHealthStatus = 200;
+    assert.equal((await observe()).browserResume, 'READY');
+
+    // The original page starts a trial after PowerShell's idle check.
+    const trial = (await (await control('trial/start', original, { 'X-D4-Action': 'TURN_LEFT' })).json()).workbench.activeTrial;
+    assert.equal((await observe()).browserResume, 'BUSY');
+    const blocked = await control('page/resume', resumed);
+    assert.equal(blocked.status, 409);
+    assert.equal((await blocked.json()).publicErrorCode, 'D4_BROWSER_RESUME_BUSY');
+    assert.equal((await config()).workbench.activeTrial.trialId, trial.trialId);
+    assert.equal(await authority(original), true);
+    assert.equal(await authority(resumed), false);
+    assert(!(await readLedger()).rows.some((row) => row.kind === 'TRIAL_INTERRUPTED'));
+
+    assert.equal((await control('trial/abort', original, {
+      'X-D4-Trial-Id': trial.trialId, 'X-D4-Stop-Reason': 'OPERATOR_STOPPED', 'X-D4-Stop-Phase': 'FRONT',
+    })).status, 200);
+    const reopened = await (await control('page/resume', resumed)).json();
+    assert.equal(reopened.pageAuthority, true);
+    assert.equal(await authority(original), false);
+    assert.equal(reopened.workbench.sessionId, initialConfig.workbench.sessionId);
+    assert.equal(reopened.evidenceId, initialConfig.evidenceId);
+  });
+});
+
 test('R02: decoupled upstream occupancy blocks concurrent analyze after in-flight trial interruption and requires health recovery, while ordinary rejects stay fast', async () => {
   let releaseSlowUpstream = null;
   let slowReached = null;
@@ -928,12 +965,31 @@ test('R02: decoupled upstream occupancy blocks concurrent analyze after in-fligh
     // Kick off slow upstream submission (keep HTTP connection open while another page interrupts the trial)
     const slowSubmitPromise = submit(page1, t1, 'TURN_LEFT').catch(() => null);
     await slowEntered;
+    const resumePage = randomUUID();
+    const observeResume = async () => (await fetch(`${bridge.origin}/bridge/config?view=browser-resume`)).json();
+    try {
+      assert.equal((await observeResume()).browserResume, 'BUSY');
+      assert.equal((await control('page/resume', resumePage)).status, 409);
+      assert.equal((await config()).workbench.activeTrial.trialId, t1);
+    } catch (error) {
+      releaseSlowUpstream();
+      await slowSubmitPromise;
+      throw error;
+    }
 
     // Reload interrupts & releases activeTrial while old upstream request is STILL in flight
     const afterReload = await (await control('page', page2)).json();
     assert.equal(afterReload.workbench.activeTrial, null);
     assert.equal(afterReload.upstreamGate.busy, true);
     assert.equal(afterReload.upstreamGate.inFlight, 1);
+    try {
+      assert.equal((await observeResume()).browserResume, 'BUSY');
+      assert.equal((await control('page/resume', resumePage)).status, 409);
+    } catch (error) {
+      releaseSlowUpstream();
+      await slowSubmitPromise;
+      throw error;
+    }
 
     // Starting a new trial while old upstream is still in flight MUST be rejected (no concurrent forward)
     const blockedStart = await control('trial/start', page2, { 'X-D4-Action': 'TURN_RIGHT' });
@@ -953,6 +1009,8 @@ test('R02: decoupled upstream occupancy blocks concurrent analyze after in-fligh
     const postExitCfg = await config();
     assert.equal(postExitCfg.upstreamGate.busy, false);
     assert.equal(postExitCfg.upstreamGate.recoveryRequired, true);
+    assert.equal((await observeResume()).browserResume, 'UNAVAILABLE');
+    assert.equal((await config()).upstreamGate.recoveryRequired, true);
     const blockedBeforeHealth = await control('trial/start', page2, { 'X-D4-Action': 'TURN_RIGHT' });
     assert.equal(blockedBeforeHealth.status, 409);
     assert.equal((await blockedBeforeHealth.json()).publicErrorCode, 'D4_UPSTREAM_RECOVERY_REQUIRED');

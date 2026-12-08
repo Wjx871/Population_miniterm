@@ -22,13 +22,14 @@
 
 ## 2. 两种运行模式与启动命令
 
-所有命令在仓库根目录 `D:\学习用\大二下\小学期` 的 Windows PowerShell 5.1 中执行；令牌仅通过临时环境变量注入本地 Bridge，绝不写入脚本、日志或浏览器。
+手动示例在仓库根目录 `D:\学习用\大二下\小学期` 的 Windows PowerShell 5.1 中执行。令牌通过临时环境变量注入本地 Bridge，不写入脚本、日志或浏览器。Azure 隔离容器的环境变量可能保存在宿主机 Docker 元数据中，Docker 或宿主机特权用户可读取；不要分享全量 `docker inspect` 或进程环境。每轮使用新令牌，容器禁用持久日志，停服后核对临时容器已移除。完整边界见 [D.4 启停 SOP](p2-d4-diagnostics-sop.md)。
 
 ### 2.1 模式一：`EXPLORATORY` 自由调试模式（日常开发推荐）
 
 特点：
 - 支持自由选择 `TURN_LEFT` 或 `TURN_RIGHT`、先右后左、连续同方向、左转失败后直接测右转、主动取消后立即发起新试次、突破原有最多两次提交限制（受默认会话有效期 240 分钟与最大试次上限 200 保护，防无限无人值守）。
 - 禁止自动重试与并发试次；普通失败仅结束当前试次并清理本地内存帧，无需重启 Azure / SSH 隧道 / Bridge。
+- 如果关掉了工作台页面，可再次运行 `start-face-workbench.bat`。当前工作台健康且空闲时只重开页面；试次仍活跃或请求在途时保留原页面的控制权。先处理原试次，结算后再运行启动入口。`-NoBrowser` 始终不会打开页面。
 - 旁人入镜、数据安全边界破坏或本地脱敏回执写入失败会**立即锁定整个会话**，不可自动恢复。
 - 独立脱敏日志落盘至：`%LOCALAPPDATA%\yixun\p2-d4-evidence\exploratory\p2-d4-exploratory-<utc>-<rand>.jsonl`。
 
@@ -154,6 +155,17 @@ Chrome `158.0.8127.108` 两个入口均为 `SYNTHETIC_FIXTURE`：页面与 Worke
 - **E1**：冻结 Python 诊断专项 128 项通过，0 失败、0 跳过。Vite 生产构建扫描 169 个产物，无工作台引用、`.task` 或 `.wasm`。
 
 实际 Azure 启停与净核留待独立验收，首次验收不开启摄像头。与模型质量、真人活体或生产认证无关，检查点维持 `12 / 28 PASS`。
+
+### 4.2 P2-OPS.2 复核收口（E1）
+
+以下命令均退出 `0`，未连接 Azure、未启用真实摄像头：
+
+| 专项 | 从仓库根或文中指定目录运行 | 实测 |
+| --- | --- | --- |
+| Windows 启停编排 | 仓库根：分别用 `powershell.exe` 和 `pwsh.exe` 执行 `-NoLogo -NoProfile -File scripts/windows/tests/face-workbench-ops.tests.ps1` | 5.1.26100.7462、7.6.9 各 18 项通过，0 失败。Windows 仓库路径比较不再受盘符大小写影响。 |
+| 部分上传及残留恢复 | 仓库根：分别用上述两版 PowerShell 执行 `-NoLogo -NoProfile -File scripts/windows/tests/face-workbench-remote-stage.tests.ps1` | 各 7 个场景通过。Git Bash 实际执行生成的远端 shell，对临时目录做真实文件检查与 SHA-256 核对；主机身份、Docker、监听与模型挂载使用夹具，不验证远端锁竞争。 |
+| 页面恢复与同组回归 | `frontend/`：`node --test tools/p2-d4-diagnostics/diag-evidence.test.mjs tools/p2-d4-diagnostics/workbench.test.mjs` | 49 项通过，0 失败、0 跳过。覆盖检查后出现活跃试次、请求在途及恢复状态未确认时拒绝接管。 |
+| 浏览器合成回归 | `frontend/`：`node tools/p2-d4-diagnostics/verify_d4_diagnostics.mjs` 与 `node tools/p2-d4-diagnostics/verify_workbench.mjs` | Chrome 158.0.8127.108，严格模式 3 个场景和自由模式 A/B/C、会话与安全锁均通过。无真实相机、页面外联或新截图。 |
 
 ## 5. 模块 D 后续接入最小扩展点
 

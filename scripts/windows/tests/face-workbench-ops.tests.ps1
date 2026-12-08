@@ -60,6 +60,7 @@ function Reset-Fake {
         events = [Collections.Generic.List[string]]::new()
         token = $null; id = $null; bridge = $false; tunnel = $false; localBusy = $false
         readyBusy = $false; receipt = $true; evidence = $script:FixtureEvidence
+        resumeState = 'READY'; openedUrl = $null
         failAt = $null; errorCode = $null; launchDisconnect = $false
     }
 }
@@ -114,7 +115,10 @@ $script:FakeAdapter = {
                     Assert-Test (!$script:Fake.bridge -and !$script:Fake.tunnel) 'Remote teardown began before local shutdown'
                     $script:Fake.id = $null
                 }
-                'verify' { Assert-Test (!$script:Fake.id) 'Remote container still running' }
+                'verify' {
+                    Assert-Test (!$script:Fake.id) 'Remote container still running'
+                    if ($Ctx.State.remote.stagePhase -ceq 'PENDING') { return 'STAGE_ABSENT' }
+                }
             }
         }
         'Plan' {
@@ -147,8 +151,9 @@ $script:FakeAdapter = {
         }
         'ObserveLocal' {
             Assert-Test ($script:Fake.tunnel -and $script:Fake.bridge) 'Local ownership missing'
-            return $script:Fake.evidence
+            return [pscustomobject]@{ evidenceId = $script:Fake.evidence; browserResume = $script:Fake.resumeState }
         }
+        'Open' { $script:Fake.openedUrl = $Ctx.Url }
         'StopLocal' {
             if ($Ctx.Kind -ceq 'Bridge') {
                 $wasRunning = $script:Fake.bridge
@@ -177,7 +182,8 @@ try {
         try {
             $settings = Get-WbSettings -StatePath '.\relative.json'
             Assert-Test ($settings.StatePath -ceq (Join-Path $script:TestRoot 'relative.json')) 'Relative state path resolution differs'
-            Assert-Test ($script:WbRepo -ceq (git -C $script:WbRepo rev-parse --show-toplevel).Replace('/', '\')) 'Repository root changed with cwd'
+            $gitRoot = (git -C $script:WbRepo rev-parse --show-toplevel).Replace('/', '\')
+            Assert-Test ([string]::Equals($script:WbRepo, $gitRoot, [StringComparison]::OrdinalIgnoreCase)) 'Repository root changed with cwd'
         } finally { Pop-Location }
     }
 
@@ -239,11 +245,13 @@ try {
         Assert-Test (!$json.Contains($script:Fake.token) -and !$json.Contains('FACE_DIAG_TOKEN')) 'Secret leaked into runtime state'
         $script:Fake.evidence = $script:FixtureEvidence.Replace('deadbeef', '0123abcd')
         $script:Fake.readyBusy = $true
-        Invoke-WbStart $s -Adapter $script:FakeAdapter
+        $script:Fake.resumeState = 'BUSY'
+        $repeatOutput = Invoke-WbStart $s -Adapter $script:FakeAdapter 6>&1
         $repeated = Get-WbState $s
         Assert-Test ($repeated.runId -ceq $run.runId -and $repeated.evidenceId -cne $run.evidenceId -and $repeated.status -ceq 'RUNNING') 'Repeat altered live run or retained stale evidence'
         Assert-Test (@($script:Fake.events | Where-Object { $_ -ceq 'Spawn:Bridge' }).Count -eq 1) 'Repeat started a second bridge'
         Assert-Test ($script:Fake.events -cnotcontains 'Open') 'NoBrowser/repeat opened a browser'
+        Assert-Test (($repeatOutput -join ' ') -match 'original page') 'Busy repeat did not explain how to continue'
         Assert-Test (@($script:Fake.events | Where-Object { $_ -ceq 'Ready' }).Count -eq 1) 'Busy repeat used mutating readiness'
         Invoke-WbStop $s -Adapter $script:FakeAdapter
         $stopped = Get-WbState $s
@@ -251,6 +259,28 @@ try {
         $events = $script:Fake.events.Count
         Invoke-WbStop $s -Adapter $script:FakeAdapter
         Assert-Test ($script:Fake.events.Count -eq ($events + 1) -and $script:Fake.events[-1] -ceq 'Ports') 'Idempotent stop made an SSH call'
+    }
+
+    Test-Case 'idle repeat reopens the guarded URL without starting anything; NoBrowser and unverified health skip it' {
+        Reset-Fake
+        $s = Get-TestSettings browser-resume
+        Invoke-WbStart $s -NoBrowser -Adapter $script:FakeAdapter
+        $run = Get-WbState $s
+        $script:Fake.events.Clear()
+        Invoke-WbStart $s -NoBrowser -Adapter $script:FakeAdapter
+        Assert-Test ($script:Fake.events -cnotcontains 'Open') 'NoBrowser reopened a healthy live runtime'
+        $script:Fake.events.Clear()
+        $script:Fake.resumeState = 'UNAVAILABLE'
+        $repeatOutput = Invoke-WbStart $s -Adapter $script:FakeAdapter 6>&1
+        Assert-Test ($script:Fake.events -cnotcontains 'Open') 'Unverified health opened a browser'
+        Assert-Test (($repeatOutput -join ' ') -match 'idle, healthy workbench could not be confirmed') 'Unverified repeat lacked a hint'
+        $script:Fake.events.Clear()
+        $script:Fake.resumeState = 'READY'
+        Invoke-WbStart $s -Adapter $script:FakeAdapter
+        Assert-Test ($script:Fake.openedUrl -ceq 'http://127.0.0.1:8766/#resume') 'Repeat opened an unguarded URL'
+        Assert-Test (($script:Fake.events -join '|') -ceq 'Connect:False|Remote:observe|ObserveLocal|Open') 'Repeat did more than observe and open'
+        $repeated = Get-WbState $s
+        Assert-Test ($repeated.runId -ceq $run.runId -and $repeated.remote.containerId -ceq $run.remote.containerId) 'Repeat changed owned runtime'
     }
 
     Test-Case 'explicit public route retained for cleanup and no-state stop touches no process' {

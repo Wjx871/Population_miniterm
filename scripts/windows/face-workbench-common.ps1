@@ -240,7 +240,8 @@ function Assert-WbState {
         }
     }
     if ($s.remote.stagePhase -cne 'NONE' -and (!$s.sourceHashes -or !$s.remote.formalSnapshot) -or
-        $s.remote.launchPending -and $s.remote.stagePhase -cne 'UPLOADED') { Stop-WbWith 'INVALID_STATE' }
+        $s.remote.launchPending -and $s.remote.stagePhase -cne 'UPLOADED' -or
+        !$s.remote.launchPending -and ($s.remote.containerId -or $s.bridge -or $s.tunnel)) { Stop-WbWith 'INVALID_STATE' }
     foreach ($proc in @($s.bridge, $s.tunnel)) {
         if ($null -eq $proc) { continue }
         Assert-WbFields $proc @('exePath', 'commandSha256', 'pid', 'startUtcTicks') -Complete
@@ -420,9 +421,10 @@ function Start-WbOwnedProcess {
 }
 
 function New-WbSourceExport {
-    param($State)
+    param($State, [switch]$Recovery)
     $git = (Get-Command git.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
-    $root = Get-WbLocalPath (Join-Path ([IO.Path]::GetTempPath()) ('yixun-face-workbench-' + $State.runId)) -OutsideRepo
+    $exportId = if ($Recovery) { [guid]::NewGuid().ToString('N') } else { $State.runId }
+    $root = Get-WbLocalPath (Join-Path ([IO.Path]::GetTempPath()) ('yixun-face-workbench-' + $exportId)) -OutsideRepo
     if ([IO.Directory]::Exists($root) -or [IO.File]::Exists($root)) { Stop-WbWith 'SOURCE_TEMP_EXISTS' }
     $null = [IO.Directory]::CreateDirectory($root)
     $zip = Join-Path $root 'diagnostics.zip'
@@ -480,6 +482,41 @@ function Remove-WbSourceExport {
         [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs,
         [Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin,
         [Microsoft.VisualBasic.FileIO.UICancelOption]::ThrowException)
+}
+
+function Assert-WbPartialSourceProof {
+    param($State, [string]$Proof)
+    if ($State.remote.launchPending -or $State.remote.stagePhase -cne 'PENDING' -or
+        $Proof -cnotmatch '^STAGE_PARTIAL(?:\|[0-3]:[0-9]{1,7}:[a-f0-9]{64}){0,4}$') {
+        Stop-WbWith 'REMOTE_PARTIAL_STAGE_UNVERIFIED'
+    }
+    $entries = @($Proof.Split('|') | Select-Object -Skip 1)
+    if (!$entries.Count) { return }
+    $export = $null
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        # Reconstruct from the saved Git commit; ignore the mutable worktree and
+        # any original temporary export left behind when the process was interrupted.
+        try { $export = New-WbSourceExport $State -Recovery }
+        catch { Stop-WbWith 'RECOVERY_FROZEN_SOURCE_UNAVAILABLE' }
+        $previous = -1
+        foreach ($entry in $entries) {
+            $index, $size, $digest = $entry.Split(':')
+            $index = [int]$index
+            $size = [int]$size
+            $name = $script:WbSourceNames[$index]
+            if ($index -le $previous -or $State.sourceHashes.PSObject.Properties[$name].Value -cne
+                $export.Hashes.PSObject.Properties[$name].Value) { Stop-WbWith 'REMOTE_PARTIAL_STAGE_UNVERIFIED' }
+            $previous = $index
+            $bytes = [IO.File]::ReadAllBytes($export.Files[$index])
+            if ($size -gt $bytes.Length -or $size -gt 1MB) { Stop-WbWith 'REMOTE_PARTIAL_STAGE_UNVERIFIED' }
+            $prefixHash = [BitConverter]::ToString($sha.ComputeHash($bytes, 0, $size)).Replace('-', '').ToLowerInvariant()
+            if ($digest -cne $prefixHash) { Stop-WbWith 'REMOTE_PARTIAL_STAGE_UNVERIFIED' }
+        }
+    } finally {
+        $sha.Dispose()
+        if ($export) { Remove-WbSourceExport $export }
+    }
 }
 
 function Get-WbConnection {
@@ -574,6 +611,51 @@ verify_stage() (
   seen=$(sha256sum --binary -- "${sources[@]}") || exit 1
   test "$seen" = "$source_pins"
 )
+owned_stage_entry() {
+  local meta
+  test ! -L "$1" || return 1
+  meta=$(stat -c '%u:%a' -- "$1") || return 1
+  [[ "$meta" =~ ^([0-9]+):([0-7]+)$ ]] && test "${BASH_REMATCH[1]}" = "$EUID" &&
+    (( (8#${BASH_REMATCH[2]} & 0022) == 0 ))
+}
+pending_stage_proof() (
+  local dir next file index meta size seen proof=STAGE_PARTIAL
+  shopt -s dotglob nullglob
+  # prepare can stop between mkdirs. Treat an absent child as incomplete only
+  # when the parent contains no other entries and ownership is verified.
+  dir="$root"
+  for next in "$root/tools" "$stage"; do
+    test -d "$dir" && owned_stage_entry "$dir" || fail REMOTE_PARTIAL_STAGE_UNVERIFIED
+    entries=("$dir"/*)
+    if test "${#entries[@]}" -eq 0; then printf 'WB_OK %s\n' "$proof"; exit 0; fi
+    test "${#entries[@]}" -eq 1 && test "${entries[0]}" = "$next" || fail REMOTE_PARTIAL_STAGE_UNVERIFIED
+    dir="$next"
+  done
+  test -d "$stage" && owned_stage_entry "$stage" && cd -- "$stage" || fail REMOTE_PARTIAL_STAGE_UNVERIFIED
+  entries=(*)
+  for file in "${entries[@]}"; do
+    case "$file" in
+      __init__.py|diagnostic_evaluator.py|diag_server.py|identity_matcher.py) ;;
+      *) fail REMOTE_PARTIAL_STAGE_UNVERIFIED ;;
+    esac
+    test -f "$file" && owned_stage_entry "$file" || fail REMOTE_PARTIAL_STAGE_UNVERIFIED
+  done
+  for index in "${!sources[@]}"; do
+    file="${sources[$index]}"
+    if ! test -e "$file" && ! test -L "$file"; then continue; fi
+    meta=$(stat -c '%h:%s' -- "$file") || fail REMOTE_PARTIAL_STAGE_UNVERIFIED
+    [[ "$meta" =~ ^1:([0-9]{1,7})$ ]] || fail REMOTE_PARTIAL_STAGE_UNVERIFIED
+    size="${BASH_REMATCH[1]}"
+    test "$size" -le 1048576 || fail REMOTE_PARTIAL_STAGE_UNVERIFIED
+    seen=$(sha256sum --binary -- "$file") || fail REMOTE_PARTIAL_STAGE_UNVERIFIED
+    [[ "$seen" =~ ^([a-f0-9]{64})\ \* ]] || fail REMOTE_PARTIAL_STAGE_UNVERIFIED
+    proof+="|$index:$size:${BASH_REMATCH[1]}"
+  done
+  if verify_stage; then printf 'WB_OK STAGE_FROZEN\n'; exit 0; fi
+  # Local recovery authenticates the bounded proof against the saved source pins.
+  # This branch never changes the remote filesystem or later reuses this path.
+  printf 'WB_OK %s\n' "$proof"
+)
 audit_container() {
   local diff line dir
   diff=$(docker container diff "$cid") || fail REMOTE_DIFF_UNVERIFIED
@@ -632,6 +714,7 @@ prepare)
   printf 'WB_OK\n'
   ;;
 launch)
+  test "$stage_phase" = UPLOADED && test "$launch_pending" = 1 || fail REMOTE_LAUNCH_INTENT_UNVERIFIED
   IFS= read -r FACE_DIAG_TOKEN || fail TEMPORARY_TOKEN_REQUIRED
   [[ "$FACE_DIAG_TOKEN" =~ ^[A-Za-z0-9_-]{43}$ ]] || fail TEMPORARY_TOKEN_REQUIRED
   trap 'unset FACE_DIAG_TOKEN' EXIT
@@ -683,12 +766,20 @@ verify)
   if test "$launch_pending" = 1 || test -e "$base" || test -L "$base"; then lock_base; fi
   formal_unchanged
   verify_models || fail REMOTE_MODELS_MISMATCH
+  remaining=$(cid_by_name "$name") || fail REMOTE_DOCKER_UNAVAILABLE
+  if test -n "$remaining"; then
+    test "$launch_pending" = 1 || fail REMOTE_CONTAINER_NOT_OWNED
+    fail REMOTE_CONTAINER_STILL_PRESENT
+  fi
+  port_free || fail REMOTE_PORT_BUSY
+  if test "$stage_phase" = PENDING && test "$launch_pending" = 0; then
+    if ! test -e "$root" && ! test -L "$root"; then printf 'WB_OK STAGE_ABSENT\n'; exit 0; fi
+    pending_stage_proof
+    exit 0
+  fi
   if test "$stage_phase" = UPLOADED || test -e "$root" || test -L "$root"; then
     verify_stage || fail REMOTE_SOURCE_MISMATCH
   fi
-  remaining=$(cid_by_name "$name") || fail REMOTE_DOCKER_UNAVAILABLE
-  test -z "$remaining" || fail REMOTE_CONTAINER_STILL_PRESENT
-  port_free || fail REMOTE_PORT_BUSY
   printf 'WB_OK\n'
   ;;
 esac
@@ -825,8 +916,9 @@ function Test-WbLocalOwnership {
 }
 
 function Get-WbBridgeConfig {
-    param($State)
-    $rawConfig = Get-WbLocalHttp $State.bridgePort '/bridge/config' 'application/json'
+    param($State, [switch]$ForResume)
+    $route = if ($ForResume) { '/bridge/config?view=browser-resume' } else { '/bridge/config' }
+    $rawConfig = Get-WbLocalHttp $State.bridgePort $route 'application/json'
     if (!$rawConfig) { return $null }
     try { $bridgeConfig = ConvertFrom-Json $rawConfig -ErrorAction Stop }
     catch { return $null }
@@ -1013,8 +1105,7 @@ function Invoke-WbProduction {
         'Ready' { Test-WbBridgeReady $state }
         'ObserveLocal' {
             if (!(Test-WbLocalOwnership $state)) { Stop-WbWith 'RUNNING_STATE_UNVERIFIED' }
-            $config = Get-WbBridgeConfig $state
-            if ($config) { $config.evidenceId }
+            Get-WbBridgeConfig $state -ForResume
         }
         'StopLocal' { Stop-WbLocalProcess $state $Context.Kind -Rollback:$Context.Rollback }
         'Wait' { Start-Sleep -Milliseconds 600 }
@@ -1033,6 +1124,8 @@ function Set-WbRecovery {
 function Invoke-WbRetire {
     param($Settings, $State, [scriptblock]$Adapter, [switch]$PublicFallback, [switch]$Rollback)
     $issue = $null
+    $remoteIssue = $null
+    $stageDisposition = $null
     foreach ($kind in @('Bridge', 'Tunnel')) {
         try {
             if (!(& $Adapter StopLocal @{ State = $State; Kind = $kind; Rollback = [bool]$Rollback })) {
@@ -1046,9 +1139,25 @@ function Invoke-WbRetire {
             if ($State.remote.launchPending) {
                 $null = & $Adapter Remote @{ State = $State; Connection = $conn; Action = 'retire'; Secret = $null }
             }
-            $null = & $Adapter Remote @{ State = $State; Connection = $conn; Action = 'verify'; Secret = $null }
+            $proof = & $Adapter Remote @{ State = $State; Connection = $conn; Action = 'verify'; Secret = $null }
+            if (!$proof -and $State.remote.stagePhase -ceq 'PENDING') { Stop-WbWith 'REMOTE_RESULT_UNVERIFIED' }
+            if ($proof) {
+                if ($State.remote.stagePhase -cne 'PENDING' -or $State.remote.launchPending) { Stop-WbWith 'REMOTE_RESULT_UNVERIFIED' }
+                switch -CaseSensitive ($proof) {
+                    'STAGE_ABSENT' { $stageDisposition = 'No source stage was created for this run.' }
+                    'STAGE_FROZEN' { $stageDisposition = 'The complete frozen source stage was verified and retained.' }
+                    { $_.StartsWith('STAGE_PARTIAL', [StringComparison]::Ordinal) } {
+                        Assert-WbPartialSourceProof $State $proof
+                        $stageDisposition = 'The incomplete source stage was verified and retained; a new run uses a new stage.'
+                    }
+                    default { Stop-WbWith 'REMOTE_RESULT_UNVERIFIED' }
+                }
+            }
         }
-    } catch { if (!$issue) { $issue = Get-WbErrorCode $_ } }
+    } catch {
+        $remoteIssue = Get-WbErrorCode $_
+        if (!$issue) { $issue = $remoteIssue }
+    }
     try {
         $listeners = @(& $Adapter Ports @{ State = $State })
         if ($listeners.Count -and
@@ -1060,11 +1169,24 @@ function Invoke-WbRetire {
     if ($issue) {
         Set-WbRecovery $Settings $State $issue
         Write-Host "[WARN] face-workbench recovery pending: $issue"
+        if ($remoteIssue) {
+            if ($remoteIssue -cne $issue) { Write-Host "[WARN] Remote verification also failed: $remoteIssue" }
+            if ($State.remote.stagePhase -cne 'NONE') {
+                Write-Host ('Inspect $HOME/' + (Get-WbRemoteStage $State) + ' on the recorded SSH route, including its run directory, with read-only commands.')
+                Write-Host 'Check the exact diagnostic container name, recorded run ID label and port. Preserve unknown entries, containers, and prior evidence for the operator.'
+                if ($remoteIssue -ceq 'WB_RECOVERY_FROZEN_SOURCE_UNAVAILABLE') {
+                    Write-Host ('Restore read access to the saved Git commit ' + $State.frozenDiagCommit + ' and retry stop with the same state file.')
+                } else {
+                    Write-Host 'Have the authorized operator resolve the ownership or availability issue, then retry stop with the same state file.'
+                }
+            }
+        }
         return $false
     }
     $State.status = 'STOPPED'
     $State.lastIssue = $null
     Save-WbState $Settings $State
+    if ($stageDisposition) { Write-Host "[face-workbench] $stageDisposition" }
     return $true
 }
 
@@ -1091,17 +1213,27 @@ function Invoke-WbStart {
             try {
                 $conn = & $Adapter Connect @{ State = $state; PublicFallback = [bool]$PublicFallback }
                 $id = & $Adapter Remote @{ State = $state; Connection = $conn; Action = 'observe'; Secret = $null }
-                $readyEvidence = & $Adapter ObserveLocal @{ State = $state }
+                $local = & $Adapter ObserveLocal @{ State = $state }
                 if ($id -cne $state.remote.containerId) { Stop-WbWith 'RUNNING_STATE_UNVERIFIED' }
-                if ((Test-WbEvidenceId $readyEvidence) -and $readyEvidence -cne $state.evidenceId) {
-                    $state.evidenceId = $readyEvidence
+                if ((Test-WbEvidenceId $local.evidenceId) -and $local.evidenceId -cne $state.evidenceId) {
+                    $state.evidenceId = $local.evidenceId
                     Save-WbState $Settings $state
                 }
             } catch {
                 Set-WbRecovery $Settings $state (Get-WbErrorCode $_)
                 Stop-WbWith 'RECOVERY_REQUIRED'
             }
-            Write-Host ('[PASS] face-workbench ALREADY_RUNNING http://127.0.0.1:' + $state.bridgePort + '/')
+            $url = 'http://127.0.0.1:' + $state.bridgePort + '/#resume'
+            Write-Host "[PASS] face-workbench ALREADY_RUNNING $url"
+            if ($NoBrowser) { return }
+            switch -CaseSensitive ($local.browserResume) {
+                'READY' {
+                    try { & $Adapter Open @{ Url = $url } }
+                    catch { Write-Host '[face-workbench] Browser launch unavailable. Open the resume URL above.' }
+                }
+                'BUSY' { Write-Host '[face-workbench] Browser not opened: a trial or request is still in progress. Continue in the original page and retry when it finishes.' }
+                default { Write-Host '[face-workbench] Browser not opened: an idle, healthy workbench could not be confirmed. Check the existing workbench and retry.' }
+            }
             return
         }
         if ($state -and $state.status -ne 'STOPPED') { Stop-WbWith 'RECOVERY_REQUIRED' }
@@ -1127,12 +1259,13 @@ function Invoke-WbStart {
             Save-WbState $Settings $state
             $null = & $Adapter Remote @{ State = $state; Connection = $conn; Action = 'prepare'; Secret = $null }
             & $Adapter Upload @{ State = $state; Connection = $conn; Export = $export }
+            $state.remote.stagePhase = 'UPLOADED'
+            Save-WbState $Settings $state
             & $Adapter RemoveExport @{ Export = $export }
             $export = $null
-            $state.remote.stagePhase = 'UPLOADED'
+            $secret = Get-WbToken
             $state.remote.launchPending = $true
             Save-WbState $Settings $state
-            $secret = Get-WbToken
             $id = & $Adapter Remote @{ State = $state; Connection = $conn; Action = 'launch'; Secret = $secret }
             if ($id -cnotmatch '^[a-f0-9]{64}$') { Stop-WbWith 'REMOTE_CONTAINER_UNVERIFIED' }
             $state.remote.containerId = $id
@@ -1201,6 +1334,6 @@ function Invoke-WbStop {
         if (!(Invoke-WbRetire $Settings $state $Adapter -PublicFallback:($PublicFallback -or $state.publicFallback))) {
             Stop-WbWith 'RECOVERY_REQUIRED'
         }
-        Write-Host '[PASS] face-workbench STOPPED (owned runtime gone; saved source stage retained)'
+        Write-Host '[PASS] face-workbench STOPPED (owned runtime gone; source history preserved)'
     } finally { $lock.Dispose() }
 }

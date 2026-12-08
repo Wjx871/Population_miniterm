@@ -694,6 +694,7 @@ export function createExploratoryRun(append, {
     view,
     ensureExpiryRecorded,
     closedRecorded: () => terminalRecorded,
+    hasActiveTrial: () => activeTrial !== null,
     scopeView: () => ({ ...operatorScope }),
     pageHasAuthority(page) {
       checkExpiry();
@@ -763,6 +764,11 @@ export function createExploratoryRun(append, {
       }
       if (sessionStatus === 'ACTIVE') owner = page;
       return view();
+    },
+    attachIfIdle(page) {
+      if (activeTrial) throw sessionError('D4_TRIAL_IN_PROGRESS');
+      checkExpiry();
+      if (sessionStatus === 'ACTIVE') owner = page;
     },
     async startTrial(page, action, module = CONSOLE_MODULES.POSE_CAPTURE, testType = 'A_POSE_CAPTURE',
       sampleCategory = allowCamera ? 'LIVE_HUMAN' : 'SYNTHETIC_FIXTURE', assertAccepting = () => {}) {
