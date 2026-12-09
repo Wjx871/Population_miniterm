@@ -280,7 +280,7 @@ function validTemplateState(state, requiredMode) {
  * Serve the isolated Face Auth Development Test Console and same-origin loopback bridge.
  * Supports PREREGISTERED (strict v3-capture-lock, default) and EXPLORATORY (multi-trial dev mode).
  * Browser headers never reach the upstream inference diagnostic server.
- * @param {{port?:number, upstream?:string, allowCamera?:boolean, token?:string, mode?:string, diagnosticRuleVersion?:string, sessionTtlMs?:number, maxTrials?:number, controlPipe?:string, evidenceDir?:string, businessUpstream?:string, businessProfile?:string, businessIdentity?:{secret:string,instanceId:string,pid:number}}} [options]
+ * @param {{port?:number, upstream?:string, allowCamera?:boolean, token?:string, mode?:string, diagnosticRuleVersion?:string, sessionTtlMs?:number, maxTrials?:number, controlPipe?:string, evidenceDir?:string, businessUpstream?:string, businessProfile?:string, businessIdentity?:{secret:string,instanceId:string,pid:number,configDigest?:string}, businessRecoveryStatePath?:string}} [options]
  */
 export async function startDiagnosticsBridge({
   port = 8766,
@@ -296,6 +296,7 @@ export async function startDiagnosticsBridge({
   businessUpstream,
   businessProfile,
   businessIdentity,
+  businessRecoveryStatePath,
 } = {}) {
   const target = validateLoopbackUpstream(upstream);
   const runMode = normalizeRunMode(mode);
@@ -314,15 +315,16 @@ export async function startDiagnosticsBridge({
   }
   let businessTarget;
   let expectedBusinessInstance;
-  if (businessUpstream !== undefined || businessProfile !== undefined || businessIdentity !== undefined) {
+  if (businessUpstream !== undefined || businessProfile !== undefined || businessIdentity !== undefined || businessRecoveryStatePath !== undefined) {
     if (!isExploratory || !BUSINESS_PROFILES.includes(businessProfile)) throw new Error('D4_INVALID_OPTIONS');
+    if (businessRecoveryStatePath !== undefined && businessProfile !== 'ISOLATED_MYSQL') throw new Error('D4_INVALID_OPTIONS');
     try { businessTarget = validateLoopbackUpstream(businessUpstream); }
     catch { throw new Error('D4_INVALID_OPTIONS'); }
     if (businessTarget.port === target.port || businessTarget.port === port) throw new Error('D4_INVALID_OPTIONS');
-    expectedBusinessInstance = validateBusinessIdentity(businessIdentity);
+    expectedBusinessInstance = validateBusinessIdentity(businessIdentity, businessProfile);
   }
-  const business = businessTarget ? createBusinessProxy(businessTarget, businessProfile, expectedBusinessInstance) : null;
   if (typeof token !== 'string' || !/^[\x21-\x7e]{32,256}$/u.test(token)) throw new Error('D4_TOKEN_REQUIRED');
+  const business = businessTarget ? createBusinessProxy(businessTarget, businessProfile, expectedBusinessInstance, businessRecoveryStatePath) : null;
 
   const assets = await mountAssets();
   const calibrationEvidence = !isExploratory && allowCamera ? await createLocalCalibrationEvidence() : null;
@@ -457,6 +459,8 @@ export async function startDiagnosticsBridge({
     businessAuth: {
       enabled: Boolean(business), profile: business ? businessProfile : null,
       reason: business ? null : isExploratory ? 'BUSINESS_UPSTREAM_NOT_CONFIGURED' : 'PREREGISTERED_MODE_LOCKED',
+      ...(business && businessProfile === 'ISOLATED_MYSQL' ? { configDigest: expectedBusinessInstance.configDigest,
+        recoveryStateConfigured: businessRecoveryStatePath !== undefined } : {}),
     },
     clientAssets: {
       mediaPipeVersion: '0.10.35',
@@ -1323,6 +1327,7 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
       else if (arg === '--upstream' && args[i + 1]) options.upstream = args[++i];
       else if (arg === '--business-upstream' && args[i + 1]) options.businessUpstream = args[++i];
       else if (arg === '--business-profile' && args[i + 1]) options.businessProfile = args[++i];
+      else if (arg === '--business-recovery-state' && args[i + 1]) options.businessRecoveryStatePath = args[++i];
       else if (arg === '--mode' && args[i + 1]) options.mode = args[++i];
       else if (arg === '--diagnostic-rule-version' && args[i + 1]) options.diagnosticRuleVersion = args[++i];
       else if (arg === '--control-pipe' && CONTROL_PIPE_RE.test(args[i + 1] ?? '')) options.controlPipe = args[++i];
@@ -1338,9 +1343,10 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
       } else throw new Error('D4_INVALID_OPTIONS');
     }
     if (options.businessUpstream || options.businessProfile) {
-      const { D1_HARNESS_SECRET, D1_HARNESS_INSTANCE_ID, D1_HARNESS_PID } = process.env;
+      const { D1_HARNESS_SECRET, D1_HARNESS_INSTANCE_ID, D1_HARNESS_PID, D2_HARNESS_CONFIG_DIGEST } = process.env;
       delete process.env.D1_HARNESS_SECRET;
-      options.businessIdentity = { secret: D1_HARNESS_SECRET, instanceId: D1_HARNESS_INSTANCE_ID, pid: Number(D1_HARNESS_PID) };
+      options.businessIdentity = { secret: D1_HARNESS_SECRET, instanceId: D1_HARNESS_INSTANCE_ID, pid: Number(D1_HARNESS_PID),
+        ...(options.businessProfile === 'ISOLATED_MYSQL' ? { configDigest: D2_HARNESS_CONFIG_DIGEST } : {}) };
     }
     const bridge = await startDiagnosticsBridge(options);
     console.log(bridge.origin);
@@ -1350,7 +1356,8 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
       }).catch(() => { process.exitCode = 1; });
     });
   } catch (error) {
-    const safe = ['D4_UPSTREAM_MUST_BE_IPV4_LOOPBACK', 'D4_TOKEN_REQUIRED', 'D4_INVALID_OPTIONS', 'D4_UNSAFE_EVIDENCE_DIRECTORY'];
+    const safe = ['D4_UPSTREAM_MUST_BE_IPV4_LOOPBACK', 'D4_TOKEN_REQUIRED', 'D4_INVALID_OPTIONS', 'D4_UNSAFE_EVIDENCE_DIRECTORY',
+      'D4_UNSAFE_BUSINESS_RECOVERY_STATE'];
     console.error(safe.includes(error?.message) ? error.message : 'D4_BRIDGE_START_FAILED');
     process.exitCode = 1;
   }

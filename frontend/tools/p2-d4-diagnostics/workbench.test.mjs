@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { once } from 'node:events';
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer, request } from 'node:http';
 import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
@@ -2234,6 +2237,8 @@ const BUSINESS_ROOT = '/bridge/business/';
 const BUSINESS_TEST_CHALLENGE = randomBytes(32).toString('base64url');
 const BUSINESS_PROOF_PATH = '/_d1/instance';
 const BUSINESS_PROFILE = 'ISOLATED_H2';
+const MYSQL_PROFILE = 'ISOLATED_MYSQL';
+const MYSQL_DIGEST = createHash('sha256').update('isolated synthetic MySQL fixture').digest('hex');
 const BUSINESS_UUID = /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/u;
 const BUSINESS_HEALTH = { database: 'UP', revocationMode: 'SINGLE_INSTANCE_LOCAL', revocationStoreStatus: 'LOCAL_MEMORY' };
 
@@ -2249,6 +2254,16 @@ function businessProof(identity, nonce, port, operationId, operationState, profi
     'D1-HARNESS-V1', nonce, instanceId, String(pid), address, String(port), profile, operationId ?? '-', operationState,
   ].join('\n'), 'utf8').digest('hex');
   return { instanceId, pid, address, port, profile, operationState, proof };
+}
+
+function mysqlBusinessProof(identity, nonce, port, operationId, operationState) {
+  const { instanceId, pid, configDigest } = identity;
+  const address = '127.0.0.1';
+  const proof = createHmac('sha256', Buffer.from(identity.secret, 'base64url')).update(
+    `D2-HARNESS-V1\n${nonce}\n${instanceId}\n${pid}\n${address}\n${port}\n${MYSQL_PROFILE}\n${configDigest}\n${operationId ?? '-'}\n${operationState}`,
+    'utf8',
+  ).digest('hex');
+  return { instanceId, pid, address, port, profile: MYSQL_PROFILE, configDigest, operationState, proof };
 }
 
 function writeBusinessProof(res, proof, headers = {}) {
@@ -2279,7 +2294,9 @@ async function withBusinessBridge(responder, check, options = {}, upstream = {})
   const calls = [];
   const proofs = [];
   const traffic = [];
-  const identity = makeBusinessIdentity();
+  const profile = options.businessProfile ?? BUSINESS_PROFILE;
+  const mysql = profile === MYSQL_PROFILE;
+  const identity = options.businessIdentity ?? { ...makeBusinessIdentity(), ...(mysql ? { configDigest: MYSQL_DIGEST } : {}) };
   const proofBySocket = new WeakMap();
   const java = createServer(async (req, res) => {
     try {
@@ -2292,7 +2309,7 @@ async function withBusinessBridge(responder, check, options = {}, upstream = {})
         const cleanHeaders = req.method === 'GET' && body.length === 0 && !('authorization' in req.headers)
           && !('x-face-diag-token' in req.headers) && !('x-d4-page' in req.headers)
           && /^[A-Za-z0-9_-]{43}$/u.test(nonce ?? '') && (operationId === undefined || BUSINESS_UUID.test(operationId));
-        const payload = businessProof(identity, nonce, req.socket.localPort, operationId,
+        const payload = (mysql ? mysqlBusinessProof : businessProof)(identity, nonce, req.socket.localPort, operationId,
           operationId === undefined ? 'NONE' : (upstream.operationState?.(operationId) ?? 'UNKNOWN'));
         const earlierProof = proofBySocket.get(req.socket);
         const entry = { nonce, operationId, cleanHeaders, proof: payload.proof,
@@ -2318,7 +2335,7 @@ async function withBusinessBridge(responder, check, options = {}, upstream = {})
     await new Promise((resolve, reject) => { java.once('error', reject); java.listen(0, '127.0.0.1', resolve); });
     await withExploratoryBridge({
       options: { businessUpstream: `http://127.0.0.1:${java.address().port}`,
-        businessProfile: BUSINESS_PROFILE, businessIdentity: identity, ...options },
+        businessProfile: profile, businessIdentity: identity, ...options },
     }, async (fixture) => {
       const page = randomUUID();
       const call = (route, {
@@ -2782,4 +2799,265 @@ test('D R01: shutdown reports a dispatched mutation with unknown remote completi
     assert([identity.secret, identity.instanceId, operation, BUSINESS_TEST_CHALLENGE]
       .every((value) => !JSON.stringify(receipt).includes(value)));
   }, pipeName ? { controlPipe: pipeName } : {});
+});
+const MYSQL_HEALTH = { database: 'UP', revocationMode: 'DURABLE_DB_REQUIRED', revocationStoreStatus: 'DB_PRIMARY_UP' };
+const MYSQL_STATUS = { status: 'NOT_ENROLLED', enrolledAt: null, updatedAt: null, revokedAt: null, templateVersion: null,
+  roleRestricted: false, faceServiceAvailable: true, canEnroll: true, canUpdate: false, canRevoke: false,
+  consent: { version: 'fixture-v1' } };
+const MYSQL_USER = { username: 'viewer', roleCode: 'QUERY_VIEWER', roleLevel: 'L1', dataScope: 'ALL' };
+const dummyJwt = () => Array.from({ length: 3 }, () => randomBytes(24).toString('base64url')).join('.');
+const readMarker = async (file) => JSON.parse(await readFile(file, 'utf8'));
+
+async function withRecoveryPath(check) {
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'p2-d4-d2-recovery-test-'));
+  try { await check(join(root, 'state.json'), root); }
+  finally { await rm(root, { recursive: true, force: true }); }
+}
+
+test('D2: only MySQL accepts a digest and a safe off-repo recovery path', async () => {
+  await withRecoveryPath(async (stateFile, root) => {
+    const common = { port: 0, token: randomBytes(32).toString('base64url'), mode: 'exploratory',
+      businessUpstream: 'http://127.0.0.1:18790', businessProfile: MYSQL_PROFILE };
+    const identity = makeBusinessIdentity();
+    for (const configDigest of [undefined, 'a'.repeat(63), 'B'.repeat(64), 'z'.repeat(64)]) {
+      await assert.rejects(startDiagnosticsBridge({ ...common, businessIdentity: { ...identity, configDigest } }), /D4_INVALID_OPTIONS/u);
+    }
+    const businessIdentity = { ...identity, configDigest: MYSQL_DIGEST };
+    await assert.rejects(startDiagnosticsBridge({ ...common, businessProfile: BUSINESS_PROFILE, businessIdentity }), /D4_INVALID_OPTIONS/u);
+    await assert.rejects(startDiagnosticsBridge({ ...common, businessProfile: BUSINESS_PROFILE, businessIdentity: identity,
+      businessRecoveryStatePath: stateFile }), /D4_INVALID_OPTIONS/u);
+    const nested = join(root, 'nested');
+    const linked = join(root, 'linked');
+    await mkdir(nested);
+    await symlink(nested, linked, 'junction');
+    for (const businessRecoveryStatePath of ['relative.json', join(REPO_ROOT, 'state.json'), join(linked, 'state.json'), stateFile]) {
+      if (businessRecoveryStatePath === stateFile) await writeFile(stateFile, '{"unexpected":"invalid marker"}');
+      await assert.rejects(startDiagnosticsBridge({ ...common, businessIdentity, businessRecoveryStatePath }),
+        /D4_UNSAFE_BUSINESS_RECOVERY_STATE/u);
+    }
+  });
+});
+
+test('D2: MySQL proof binds configuration and socket before any business bytes; persistence is required for writes', async () => {
+  for (const respondToProof of [
+    ({ res, payload }) => writeBusinessProof(res, { ...payload, extra: true }),
+    ({ res, payload: { configDigest, ...payload } }) => writeBusinessProof(res, payload),
+    ({ req, res, identity, nonce }) => writeBusinessProof(res, mysqlBusinessProof(
+      { ...identity, configDigest: '0'.repeat(64) }, nonce, req.socket.localPort, undefined, 'NONE')),
+    ({ req, res, identity, nonce }) => writeBusinessProof(res,
+      { ...businessProof(identity, nonce, req.socket.localPort, undefined, 'NONE', MYSQL_PROFILE), configDigest: MYSQL_DIGEST }),
+    ({ res, payload }) => writeBusinessProof(res, payload, { connection: 'close' }),
+  ]) {
+    await withBusinessBridge((_, res) => businessApiResponse(res, 200, MYSQL_HEALTH), async ({ page, control, call, calls }) => {
+      assert.equal((await control('page', page)).status, 200);
+      await businessError(await call('health'), 502, 'BUSINESS_UPSTREAM_UNVERIFIED');
+      assert.deepEqual(calls, []);
+    }, { businessProfile: MYSQL_PROFILE }, { respondToProof });
+  }
+  await withBusinessBridge((_, res) => businessApiResponse(res, 200, MYSQL_HEALTH), async ({ page, control, config, call, calls }) => {
+    assert.equal((await control('page', page)).status, 200);
+    assert.deepEqual((await config()).businessAuth, { enabled: true, profile: MYSQL_PROFILE, reason: null,
+      configDigest: MYSQL_DIGEST, recoveryStateConfigured: false });
+    assert.deepEqual((await (await call('health')).json()).data, MYSQL_HEALTH);
+    await businessError(await call('auth/login', { method: 'POST', data: { username: 'viewer', password: 'fixture' } }),
+      503, 'BUSINESS_RECOVERY_STATE_UNAVAILABLE');
+    assert.deepEqual(calls, [{ method: 'GET', url: '/api/health' }]);
+  }, { businessProfile: MYSQL_PROFILE });
+});
+
+test('D2: mutation is marked UNKNOWN before dispatch; only a terminal reply reconciles it; failed storage sends no bytes', async () => {
+  await withRecoveryPath(async (stateFile) => {
+    const jwt = dummyJwt();
+    const password = randomBytes(24).toString('base64url');
+    let before;
+    await withBusinessBridge(async (_, res) => {
+      before = await readMarker(stateFile);
+      businessApiResponse(res, 200, { token: jwt, tokenType: 'Bearer', expiresIn: 600, user: MYSQL_USER }, { message: password });
+    }, async ({ page, identity, control, call, calls }) => {
+      assert.equal((await control('page', page)).status, 200);
+      const login = { method: 'POST', data: { username: 'viewer', password } };
+      assert.equal((await call('auth/login', login)).status, 200);
+      assert.deepEqual(before, { schemaVersion: 1, profile: MYSQL_PROFILE, status: 'UNKNOWN', instanceId: identity.instanceId,
+        pid: identity.pid, configDigest: MYSQL_DIGEST, step: 'D-01', path: 'auth/login', updatedAtUtc: before.updatedAtUtc });
+      assert.equal((await readMarker(stateFile)).status, 'RECONCILED');
+      const response = await call('export');
+      const raw = await response.text();
+      const report = JSON.parse(raw);
+      assert.equal(report.profile, MYSQL_PROFILE);
+      assert.equal(report.configDigest, MYSQL_DIGEST);
+      assert.equal(report.evidenceLevel, 'E2_ISOLATED_MYSQL_CONSOLE');
+      assert.equal(report.countsTowardFormalCp, false);
+      assert.equal(report.steps[0].delivery, 'RESULT_CONFIRMED');
+      assert(Number.isSafeInteger(report.steps[0].durationMs) && report.steps[0].durationMs >= 0);
+      for (const sensitive of [password, jwt, identity.secret, identity.instanceId, 'viewer']) {
+        assert(!raw.includes(sensitive));
+        if (sensitive !== identity.instanceId) assert(!(await readFile(stateFile, 'utf8')).includes(sensitive));
+      }
+      await writeFile(stateFile, '{}'); // Simulate a storage replacement after Bridge startup.
+      await businessError(await call('auth/login', login), 503, 'BUSINESS_RECOVERY_STATE_UNAVAILABLE');
+      assert.deepEqual(calls, [{ method: 'POST', url: '/api/auth/login' }]);
+      assert.equal((await (await call('state')).json()).steps.at(-1).delivery, 'NOT_SENT');
+    }, { businessProfile: MYSQL_PROFILE, businessRecoveryStatePath: stateFile });
+  });
+});
+
+test('D2: inherited UNKNOWN stays write-locked across reload, failed recovery login, and missing face-status check', async () => {
+  await withRecoveryPath(async (stateFile, root) => {
+    const jwt = dummyJwt();
+    const password = randomBytes(24).toString('base64url');
+    const login = { method: 'POST', data: { username: 'viewer', password } };
+    const revoke = { method: 'POST', data: { currentPassword: password } };
+    const recover = { method: 'POST', data: { confirmPriorInstanceStopped: true } };
+    let firstIdentity;
+    const replyLogin = (res) => businessApiResponse(res, 200, { token: jwt, tokenType: 'Bearer', expiresIn: 600, user: MYSQL_USER });
+    await withBusinessBridge((req, res) => {
+      if (req.url === '/api/auth/login') replyLogin(res);
+      else res.destroy();
+    }, async ({ page, identity, control, call }) => {
+      firstIdentity = identity;
+      assert.equal((await control('page', page)).status, 200);
+      assert.equal((await call('auth/login', login)).status, 200);
+      await businessError(await call('face/revoke', revoke), 502, 'BUSINESS_RESULT_UNKNOWN');
+      await businessError(await call('session/recover', recover), 409, 'BUSINESS_RESULT_STILL_UNCONFIRMED');
+      assert.equal((await (await call('state')).json()).recovery.status, 'UNKNOWN');
+    }, { businessProfile: MYSQL_PROFILE, businessRecoveryStatePath: stateFile });
+    const prior = await readMarker(stateFile);
+    assert.equal(prior.status, 'UNKNOWN');
+    for (const [businessIdentity, error] of [
+      [firstIdentity, 'BUSINESS_PRIOR_INSTANCE_STILL_ACTIVE'],
+      [{ ...makeBusinessIdentity(), configDigest: '0'.repeat(64) }, 'BUSINESS_PRIOR_INSTANCE_CONFIG_MISMATCH'],
+    ]) {
+      await withBusinessBridge((_, res) => businessApiResponse(res, 200, MYSQL_HEALTH), async ({ page, control, call, calls }) => {
+        assert.equal((await control('page', page)).status, 200);
+        await businessError(await call('auth/login', login), 409, error);
+        await businessError(await call('session/recover', recover), 409, error);
+        assert.deepEqual(calls, []);
+      }, { businessProfile: MYSQL_PROFILE, businessRecoveryStatePath: stateFile, businessIdentity });
+    }
+
+    let dropLogin = true;
+    let operation;
+    let operationState = 'IN_FLIGHT';
+    await withBusinessBridge((req, res) => {
+      if (req.url === '/api/auth/login') {
+        operation = req.headers['x-d1-operation-id'];
+        if (dropLogin) res.destroy();
+        else replyLogin(res);
+      } else if (req.url === '/api/me/face/status' && req.headers.authorization === 'Bearer ' + jwt) {
+        businessApiResponse(res, 200, MYSQL_STATUS);
+      } else if (req.url === '/api/health') businessApiResponse(res, 200, MYSQL_HEALTH);
+      else businessApiResponse(res, 401, null);
+    }, async ({ page, identity, control, call, calls, proofs, traffic }) => {
+      assert.equal((await control('page', page)).status, 200);
+      const state = async () => (await call('state')).json();
+      assert.equal((await state()).recovery.status, 'PRIOR_INSTANCE_UNKNOWN');
+      assert.equal((await call('health')).status, 200);
+      await businessError(await call('session/reset', { method: 'POST' }), 409, 'BUSINESS_RESULT_UNKNOWN');
+      await businessError(await call('face/revoke', revoke), 409, 'BUSINESS_RESULT_UNKNOWN');
+      await businessError(await call('session/recover', recover), 409, 'BUSINESS_RECOVERY_REQUIRES_REAUTH_AND_STATUS_CHECK');
+      await businessError(await call('auth/login', login), 502, 'BUSINESS_RESULT_UNKNOWN');
+      const sideMarkerFile = join(root, `state.json.login-${identity.instanceId}`);
+      assert.equal((await readMarker(sideMarkerFile)).status, 'UNKNOWN');
+      assert.deepEqual(await readMarker(stateFile), prior);
+      await businessError(await call('session/recover', recover), 409, 'BUSINESS_RESULT_STILL_UNCONFIRMED');
+      await businessError(await call('session/recover', { method: 'POST' }), 409, 'BUSINESS_RESULT_STILL_UNCONFIRMED');
+      operationState = 'FINISHED';
+      assert.equal((await call('session/recover', { method: 'POST' })).status, 200);
+      assert.equal((await readMarker(sideMarkerFile)).status, 'RECONCILED');
+      assert.deepEqual(await readMarker(stateFile), prior);
+      assert.equal((await state()).recovery.status, 'PRIOR_INSTANCE_UNKNOWN');
+      dropLogin = false;
+      assert.equal((await call('auth/login', login)).status, 200);
+      await businessError(await call('session/recover', recover), 409, 'BUSINESS_RECOVERY_REQUIRES_REAUTH_AND_STATUS_CHECK');
+      assert.equal((await call('face/status', { headers: { 'X-Business-Auth-Mode': 'NONE' } })).status, 401);
+      assert.equal((await state()).manualReconcileReady, false);
+      assert.equal((await call('face/status')).status, 200);
+      assert.equal((await state()).manualReconcileReady, true);
+      const nextPage = randomUUID();
+      assert.equal((await control('page', nextPage)).status, 200);
+      await businessError(await call('session/recover', { ...recover, who: nextPage }), 409,
+        'BUSINESS_RECOVERY_REQUIRES_REAUTH_AND_STATUS_CHECK');
+      assert.equal((await call('auth/login', { ...login, who: nextPage })).status, 200);
+      assert.equal((await call('face/status', { who: nextPage })).status, 200);
+      await businessError(await call('session/recover', { ...recover, who: nextPage, data: { confirmPriorInstanceStopped: false } }),
+        400, 'INVALID_REQUEST');
+      const reply = await call('session/recover', { ...recover, who: nextPage });
+      assert.equal(reply.status, 200);
+      assert.equal((await reply.json()).recovery, null);
+      const report = await (await call('export', { who: nextPage })).json();
+      assert.deepEqual(report.recoveryHistory.map(({ status, path }) => [status, path]), [
+        ['PRIOR_INSTANCE_UNKNOWN', 'face/revoke'], ['UNKNOWN', 'auth/login'], ['UPSTREAM_FINISHED', 'auth/login'],
+        ['MANUAL_STATE_RECONCILED', 'face/revoke'],
+      ]);
+      assert(!report.steps.some(({ route }) => route === 'face/revoke'));
+      assert(!calls.some(({ url }) => url === '/api/me/face/revoke'));
+      assert(proofs.filter((proof) => proof.operationId).every((proof) => proof.sameSocketAsNonceProof));
+      assert(traffic.every(({ leakedNonce }) => !leakedNonce));
+      const reconciled = await readMarker(stateFile);
+      assert.deepEqual(reconciled, { ...prior, status: 'RECONCILED', updatedAtUtc: reconciled.updatedAtUtc });
+      assert.deepEqual((await readdir(root)).sort(), ['state.json', `state.json.login-${identity.instanceId}`].sort());
+    }, { businessProfile: MYSQL_PROFILE, businessRecoveryStatePath: stateFile }, {
+      operationState: (candidate) => candidate === operation ? operationState : 'UNKNOWN',
+    });
+  });
+});
+
+test('D2: a killed Bridge process leaves a durable marker before business request headers reached the fixture', { timeout: 10_000 }, async () => {
+  await withRecoveryPath(async (stateFile, root) => {
+    const identity = { ...makeBusinessIdentity(), configDigest: MYSQL_DIGEST };
+    let received;
+    const reached = new Promise((resolve) => { received = resolve; });
+    const java = createServer((req, res) => {
+      if (req.url === BUSINESS_PROOF_PATH) {
+        writeBusinessProof(res, mysqlBusinessProof(identity, req.headers['x-d1-nonce'], req.socket.localPort, undefined, 'NONE'));
+      } else {
+        req.resume();
+        received({ method: req.method, path: req.url });
+        // Intentionally leave the request unanswered; only the dedicated child is killed.
+      }
+    });
+    let child;
+    let exited;
+    try {
+      java.listen(0, '127.0.0.1');
+      await once(java, 'listening');
+      child = spawn(process.execPath, [fileURLToPath(new URL('./diag-bridge-server.mjs', import.meta.url)),
+        '--port', '0', '--mode', 'exploratory', '--business-profile', MYSQL_PROFILE,
+        '--business-upstream', `http://127.0.0.1:${java.address().port}`,
+        '--business-recovery-state', stateFile, '--evidence-dir', join(root, 'evidence')], {
+        windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env,
+          FACE_DIAG_TOKEN: randomBytes(32).toString('base64url'), D1_HARNESS_SECRET: identity.secret,
+          D1_HARNESS_INSTANCE_ID: identity.instanceId, D1_HARNESS_PID: String(identity.pid), D2_HARNESS_CONFIG_DIGEST: MYSQL_DIGEST },
+      });
+      child.stderr.resume();
+      exited = once(child, 'exit');
+      const lines = createInterface({ input: child.stdout });
+      const [origin] = await Promise.race([once(lines, 'line'), exited.then(() => { throw new Error('Fixture Bridge exited during startup'); })]);
+      const page = randomUUID();
+      const headers = { Origin: origin, 'X-D4-Page': page };
+      assert.equal((await fetch(origin + '/bridge/workbench/page', { method: 'POST', headers })).status, 200);
+      const abandoned = fetch(origin + BUSINESS_ROOT + 'auth/login', { method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: MYSQL_USER.username, password: 'fixture-only' }),
+        signal: AbortSignal.timeout(5000) }).catch((error) => error);
+      const first = await Promise.race([reached, abandoned.then(() => { throw new Error('Fixture never received the mutation'); })]);
+      assert.deepEqual(first, { method: 'POST', path: '/api/auth/login' });
+      const marker = await readMarker(stateFile);
+      assert.equal(marker.status, 'UNKNOWN');
+      assert.equal(marker.instanceId, identity.instanceId);
+      assert(child.kill('SIGKILL'));
+      await exited;
+      assert(await abandoned instanceof Error);
+      assert.deepEqual(await readMarker(stateFile), marker);
+      await withBusinessBridge((_, res) => businessApiResponse(res, 200, MYSQL_HEALTH), async ({ page: freshPage, control, call }) => {
+        assert.equal((await control('page', freshPage)).status, 200);
+        assert.equal((await (await call('state')).json()).recovery.status, 'PRIOR_INSTANCE_UNKNOWN');
+      }, { businessProfile: MYSQL_PROFILE, businessRecoveryStatePath: stateFile });
+    } finally {
+      if (child && child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+      await exited?.catch(() => {});
+      java.closeAllConnections();
+      await new Promise((resolve) => java.close(resolve));
+    }
+  });
 });

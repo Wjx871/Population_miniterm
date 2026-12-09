@@ -16,6 +16,8 @@ const STEPS = Object.freeze([
 ].map((label, index) => [`D-${String(index + 1).padStart(2, '0')}`, label]));
 const READ_STEPS = new Set(['D-02', 'D-05', 'D-09', 'D-10']);
 const OBSERVATION_ACTIONS = new Set(['STATE', 'HEALTH', 'EXPORT', ...READ_STEPS]);
+const RECOVERY_STATES = new Set(['UNKNOWN', 'PRIOR_INSTANCE_UNKNOWN']);
+const elapsed = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
 const HINTS = Object.freeze({
   LOAD_CAMERA: '正在准备帧源', FACE_FORWARD: '请正视镜头', RETURN_FORWARD: '请缓慢回正',
   HOLD: '请保持当前姿态', NO_FACE: '请进入取景区域', READY: '等待手动确认人脸登录',
@@ -96,10 +98,15 @@ export function createBusinessConsole({ pageId, onChange, onBystander }) {
     rows.set(id, { row, button, status, detail, decision: 'PENDING', receipts: [] });
   }
   const available = () => context.enabled && context.visible && !context.locked && !localLock;
-  const recovery = () => view?.recovery?.status === 'UNKNOWN' ? view.recovery : localUncertainty;
+  const recovery = () => RECOVERY_STATES.has(view?.recovery?.status) ? view.recovery : localUncertainty;
   const observationOnly = () => !!recovery();
-  const canWrite = () => available() && stateRead === 'READY' && view?.busy === false && !observationOnly();
+  const priorUnknown = () => recovery()?.status === 'PRIOR_INSTANCE_UNKNOWN';
+  const stateReady = () => available() && stateRead === 'READY' && view?.busy === false;
+  const canWrite = () => stateReady() && context.recoveryStateConfigured !== false && !observationOnly();
+  const canRecoveryLogin = () => stateReady() && priorUnknown();
+  const canRecover = () => stateReady() && observationOnly() && (!priorUnknown() || view.manualReconcileReady === true);
   const synthetic = () => !context.allowCamera;
+  const h2Synthetic = () => synthetic() && context.profile === 'ISOLATED_H2';
   const canCapture = () => canWrite() && (synthetic() || context.cameraConfirmed) && !document.hidden;
 
   function announce(status, note) {
@@ -112,36 +119,43 @@ export function createBusinessConsole({ pageId, onChange, onBystander }) {
     panel.hidden = !context.visible;
     $('business-profile').textContent = context.enabled ? context.profile : '不可用';
     $('business-availability').textContent = context.enabled
-      ? '仅限受控的隔离测试后端。此结果不计入正式检查点。'
+      ? context.recoveryStateConfigured === false
+        ? '未配置 MySQL 恢复状态文件，只允许查询。此结果不计入正式检查点。'
+        : '仅限受控的隔离测试后端。此结果不计入正式检查点。'
       : context.reason === 'PREREGISTERED_MODE_LOCKED'
         ? 'PREREGISTERED_MODE_LOCKED · 严格模式不开放业务测试。'
-        : 'BUSINESS_UPSTREAM_NOT_CONFIGURED · 模块 D 需要受信任启动的本机 ISOLATED_H2 测试实例。';
+        : 'BUSINESS_UPSTREAM_NOT_CONFIGURED · 模块 D 需要受信任启动的本机 ISOLATED_H2 或 ISOLATED_MYSQL 测试实例。';
     const disabled = !available() || !!operation || !!stateRequest;
     const writeDisabled = disabled || !canWrite();
     for (const control of ['business-health', 'business-export']) $(control).disabled = disabled;
     $('business-state-refresh').disabled = disabled || !!stateRequest;
     $('business-recover').hidden = !observationOnly();
-    $('business-recover').disabled = disabled || !!stateRequest || !observationOnly();
-    for (const control of ['business-reset', 'business-password', 'business-identity', 'business-consent']) {
+    $('business-recover').disabled = disabled || !canRecover();
+    $('business-recover').textContent = priorUnknown() ? '确认旧实例已停止并解除锁定' : '检查上游完成并恢复';
+    for (const control of ['business-reset', 'business-identity', 'business-consent']) {
       $(control).disabled = writeDisabled;
     }
-    $('business-username').disabled = disabled || observationOnly();
-    $('business-identity-wrap').hidden = !synthetic();
-    $('business-run-all').hidden = !synthetic();
-    $('business-run-all').disabled = writeDisabled || !synthetic();
+    $('business-password').disabled = disabled || (!canWrite() && !canRecoveryLogin());
+    $('business-username').disabled = disabled || (observationOnly() && !canRecoveryLogin());
+    $('business-identity-wrap').hidden = !h2Synthetic();
+    $('business-run-all').hidden = !h2Synthetic();
+    $('business-run-all').disabled = writeDisabled || !h2Synthetic();
     for (const [id, row] of rows) {
       const read = READ_STEPS.has(id);
-      row.button.disabled = read ? disabled : writeDisabled;
+      row.button.disabled = read ? disabled : disabled || (!canWrite() && !(id === 'D-01' && canRecoveryLogin()));
       row.button.textContent = read && observationOnly() ? '观察' : '执行';
     }
     const unresolved = recovery();
     const lastRecovery = Array.isArray(view?.recoveryHistory) ? view.recoveryHistory.at(-1) : null;
+    const recovered = ['UPSTREAM_FINISHED', 'MANUAL_STATE_RECONCILED'].includes(lastRecovery?.status);
     const recoveryBanner = $('business-recovery');
-    recoveryBanner.hidden = !context.enabled || (!unresolved && lastRecovery?.status !== 'UPSTREAM_FINISHED'
+    recoveryBanner.hidden = !context.enabled || (!unresolved && !recovered
       && stateRead === 'READY' && !view?.busy);
-    recoveryBanner.dataset.state = unresolved ? 'UNKNOWN' : lastRecovery?.status === 'UPSTREAM_FINISHED' ? 'OBSERVATION' : 'PENDING';
+    recoveryBanner.dataset.state = unresolved ? 'UNKNOWN' : recovered ? 'OBSERVATION' : 'PENDING';
     const stepLabel = (entry) => rows.has(entry?.step) ? `${entry.step} · ` : '';
-    const recoveryNote = unresolved
+    const recoveryNote = priorUnknown()
+      ? `${stepLabel(unresolved)}PRIOR_INSTANCE_UNKNOWN · 旧 MySQL 实例有未确认写入。请先从工作台外核实旧进程已停止、在途事务已结束；再执行 D-01 密码登录与 D-02 查询本人模板状态，最后确认解除锁定。请勿重放原请求。`
+      : unresolved
       ? `${stepLabel(unresolved)}BUSINESS_RESULT_UNKNOWN · 请求结果未知。当前只允许查看与检查恢复；查询结果仅供观察，请勿重放请求。`
       : context.locked ? '当前会话未开放业务写入。'
         : stateRead !== 'READY' ? stateRead === 'UNAVAILABLE'
@@ -151,7 +165,9 @@ export function createBusinessConsole({ pageId, onChange, onBystander }) {
             : lastRecovery?.status === 'UPSTREAM_FINISHED'
               ? `${stepLabel(lastRecovery)}UPSTREAM_FINISHED · 上游请求已结束，原业务结果仍未知。`
                 + (view?.auth?.activeJwtStored ? '可核对本人状态。' : '请用密码重新登录后核对本人状态。')
-              : '';
+              : lastRecovery?.status === 'MANUAL_STATE_RECONCILED'
+                ? `${stepLabel(lastRecovery)}MANUAL_STATE_RECONCILED · 已完成旧实例状态核对，原请求结果仍未知。`
+                : '';
     if (recoveryBanner.textContent !== recoveryNote) recoveryBanner.textContent = recoveryNote;
     const status = capture?.state.status ?? 'IDLE';
     $('business-capture').hidden = !capture;
@@ -190,16 +206,21 @@ export function createBusinessConsole({ pageId, onChange, onBystander }) {
     for (const [id, item] of rows) {
       const recorded = Array.isArray(view?.steps) ? view.steps.filter(r => r?.step === id).map(r => ({
         status: Number.isInteger(r.httpStatus) ? r.httpStatus : null, code: Number.isInteger(r.code) ? r.code : null,
-        errorCode: safeCode(r.errorCode),
+        errorCode: safeCode(r.errorCode), durationMs: elapsed(r.durationMs),
       })) : [];
       const decision = unresolved?.step === id && item.decision !== 'BUSY' ? 'UNKNOWN'
         : item.decision === 'PENDING' && recorded.length ? 'RECORDED' : item.decision;
-      const receipts = item.decision === 'PENDING' ? recorded : item.receipts;
+      const latest = recorded.slice(Math.max(0, recorded.length - item.receipts.length));
+      const receipts = item.decision === 'PENDING' ? recorded : item.receipts.map((r, i) => {
+        const entry = latest[i];
+        return entry?.status === r.status && entry.code === r.code && entry.errorCode === r.errorCode ? entry : r;
+      });
       item.row.dataset.state = decision;
       item.status.textContent = ({ PENDING: '未执行', BUSY: '进行中', PASS: 'PASS', FAIL: 'FAIL', CANCELLED: '已取消',
         UNKNOWN: '结果未知', OBSERVATION: '仅观察', RECORDED: '已有回执' })[decision];
       item.detail.textContent = receipts.length ? receipts.map(r =>
-        `${r.status ?? '无 HTTP'}/${r.code ?? '—'}${r.errorCode ? `/${r.errorCode}` : ''}`).join(' · ') : '—';
+        `${r.status ?? '无 HTTP'}/${r.code ?? '—'}${r.errorCode ? `/${r.errorCode}` : ''}`
+          + (r.durationMs != null ? ` · ${r.durationMs} ms` : '')).join(' · ') : '—';
     }
   }
 
@@ -265,7 +286,9 @@ export function createBusinessConsole({ pageId, onChange, onBystander }) {
     requireOperation();
     const { method, step } = options;
     const write = method === 'POST' && step ? { step } : null;
-    if (write && !canWrite()) throw new Error(observationOnly() ? 'BUSINESS_RESULT_UNKNOWN' : 'BUSINESS_STATE_UNAVAILABLE');
+    if (write && !canWrite() && !(route === 'auth/login' && step === 'D-01' && canRecoveryLogin())) {
+      throw new Error(observationOnly() ? 'BUSINESS_RESULT_UNKNOWN' : 'BUSINESS_STATE_UNAVAILABLE');
+    }
     if (write) op.write = write;
     let reply;
     try {
@@ -314,7 +337,7 @@ export function createBusinessConsole({ pageId, onChange, onBystander }) {
   function adoptState(response, explicitRecovery = false) {
     const value = response.value;
     if (response.status !== 200 || value?.profile !== context.profile || typeof value?.busy !== 'boolean'
-      || (value.recovery !== null && value.recovery?.status !== 'UNKNOWN')) {
+      || (value.recovery !== null && !RECOVERY_STATES.has(value.recovery?.status))) {
       throw new Error('BUSINESS_STATE_UNAVAILABLE');
     }
     view = value;
@@ -608,10 +631,13 @@ export function createBusinessConsole({ pageId, onChange, onBystander }) {
   }
 
   async function operate(action) {
-    if (!available() || operation || stateRequest || (action === 'ALL' && !synthetic())
-      || (action === 'RECOVER' ? !observationOnly() : !OBSERVATION_ACTIONS.has(action) && !canWrite())) return;
+    if (!available() || operation || stateRequest || (action === 'ALL' && !h2Synthetic())
+      || (action === 'RECOVER' ? !canRecover()
+        : !OBSERVATION_ACTIONS.has(action) && !canWrite() && !(action === 'D-01' && canRecoveryLogin()))) return;
+    const manualRecovery = action === 'RECOVER' && priorUnknown();
+    if (manualRecovery && !window.confirm('确认旧隔离 Java 进程已停止，旧请求已无在途事务，且已核对当前本人的模板状态？')) return;
     const op = { controller: new AbortController(), username: $('business-username').value.trim(),
-      consent: $('business-consent').checked, identity: action === 'ALL' ? 'identity-a' : $('business-identity').value,
+      consent: $('business-consent').checked, identity: action === 'ALL' || !h2Synthetic() ? 'identity-a' : $('business-identity').value,
       write: null, writeReplied: false };
     let password = ['ALL', 'D-01', 'D-03', 'D-06', 'D-11', 'D-13'].includes(action) ? $('business-password').value : '';
     if (password || action === 'RESET') $('business-password').value = '';
@@ -640,12 +666,16 @@ export function createBusinessConsole({ pageId, onChange, onBystander }) {
       } else if (action === 'RECOVER') {
         challenge = null;
         const prior = view?.recoveryHistory?.at(-1);
-        const reply = await api(op, 'session/recover', { method: 'POST' });
+        const reply = await api(op, 'session/recover', {
+          method: 'POST', ...(manualRecovery ? { body: { confirmPriorInstanceStopped: true } } : {}),
+        });
         if (reply.status !== 200) throw new Error(reply.errorCode ?? 'BUSINESS_RECOVERY_UNAVAILABLE');
         adoptState(reply, true);
         const terminal = view?.recoveryHistory?.at(-1);
         const ended = terminal?.status === 'UPSTREAM_FINISHED' && (terminal.at !== prior?.at || terminal.step !== prior?.step);
-        announce(observationOnly() ? 'UNKNOWN' : 'OBSERVATION', ended
+        announce(observationOnly() ? 'UNKNOWN' : 'OBSERVATION', manualRecovery
+          ? '旧实例写入锁已解除；原业务结果仍未知。'
+          : ended
           ? '已确认上游请求结束。原结果仍未知；请用密码重新登录并核对本人状态。'
           : '恢复检查已返回。请核对当前登录和本人状态，勿重放未确认的请求。');
       } else if (action === 'RESET') {
@@ -674,7 +704,9 @@ export function createBusinessConsole({ pageId, onChange, onBystander }) {
           await runStep(op, id, password);
           current.decision = 'PASS';
         }
-        announce('PASS', action === 'ALL' ? '合成闭环 D-01～D-14 均按预期执行。' : `${action} 已按预期执行。`);
+        announce(priorUnknown() ? 'OBSERVATION' : 'PASS', priorUnknown()
+          ? '本实例密码登录成功。请执行 D-02 核对本人模板状态。'
+          : action === 'ALL' ? '合成闭环 D-01～D-14 均按预期执行。' : `${action} 已按预期执行。`);
       }
     } catch (error) {
       const code = safeCode(error?.message) ?? 'BUSINESS_REQUEST_UNAVAILABLE';

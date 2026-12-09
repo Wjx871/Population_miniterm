@@ -7,6 +7,7 @@ import com.wjx871.population.PopulationMinitermApplication;
 import com.wjx871.population.faceauth.inference.FaceInferenceClient;
 import com.wjx871.population.faceauth.inference.HttpFaceInferenceClient;
 import jakarta.servlet.DispatcherType;
+import jakarta.servlet.Filter;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
@@ -64,7 +65,7 @@ public final class IsolatedBusinessHarnessMain {
     private static final String PROFILE = "ISOLATED_H2";
     private static final Pattern PASSWORD = Pattern.compile("[A-Za-z0-9_-]{24,64}");
     // A 32-byte value has 43 unpadded Base64URL characters and two trailing zero bits.
-    private static final Pattern PROOF_VALUE = Pattern.compile("[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]");
+    static final Pattern PROOF_VALUE = Pattern.compile("[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]");
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final SecureRandom RANDOM = new SecureRandom();
 
@@ -199,8 +200,9 @@ public final class IsolatedBusinessHarnessMain {
     private enum OperationState { NONE, UNKNOWN, IN_FLIGHT, FINISHED }
 
     /** Registered only by main, on its verified business connector. */
-    private static final class HarnessInstance extends OncePerRequestFilter implements AutoCloseable {
+    static final class HarnessInstance extends OncePerRequestFilter implements AutoCloseable {
         private static final String PATH = "/_d1/instance";
+        static final String TIMING_PATH = "/_d2/timing-summary";
         private static final String OPERATION_HEADER = "X-D1-Operation-Id";
         private static final int MAX_OPERATIONS = 4096;
         private static final Pattern OPERATION_ID = Pattern.compile(
@@ -209,26 +211,58 @@ public final class IsolatedBusinessHarnessMain {
                 "/api/me/face/reauth", "/api/me/face/enroll", "/api/me/face/template/update", "/api/me/face/revoke",
                 "/api/auth/face/challenge", "/api/auth/face/login");
         private final byte[] key;
-        private final String instanceId = UUID.randomUUID().toString();
-        private final long pid = ProcessHandle.current().pid();
+        private final String configDigest;
+        private final IsolatedMySqlBusinessHarnessMain.InferenceTimings timings;
+        final String instanceId = UUID.randomUUID().toString();
+        final long pid = ProcessHandle.current().pid();
         // Bounded for the lifetime of one fixture. Never reopen a finished ID by evicting it.
         private final Map<String, OperationState> operations = new HashMap<>();
         private volatile int port;
+        private boolean closed;
 
         HarnessInstance(byte[] key) {
+            this(key, null, null);
+        }
+
+        HarnessInstance(byte[] key, String configDigest, IsolatedMySqlBusinessHarnessMain.InferenceTimings timings) {
             this.key = key;
+            this.configDigest = configDigest;
+            this.timings = timings;
         }
 
         FilterRegistrationBean<HarnessInstance> registration() {
             var registration = new FilterRegistrationBean<>(this);
             var paths = new ArrayList<>(POST_PATHS);
             paths.add(PATH);
+            if (configDigest != null) paths.add(TIMING_PATH);
             registration.setUrlPatterns(paths);
             registration.setDispatcherTypes(DispatcherType.REQUEST);
             // These handlers commit synchronously. Prevent future servlet async work from escaping the tracking scope.
             registration.setAsyncSupported(false);
             registration.setOrder(Ordered.HIGHEST_PRECEDENCE);
             return registration;
+        }
+
+        FilterRegistrationBean<Filter> readinessRegistration() {
+            Filter gate = (request, response, chain) -> {
+                if (!onReadyListener((HttpServletRequest) request)) {
+                    ((HttpServletResponse) response).setStatus(503);
+                    return;
+                }
+                chain.doFilter(request, response);
+            };
+            var registration = new FilterRegistrationBean<>(gate);
+            registration.setName("p2D2HarnessReadinessGate");
+            registration.addUrlPatterns("/*");
+            registration.setDispatcherTypes(DispatcherType.REQUEST);
+            registration.setAsyncSupported(true);
+            registration.setOrder(Ordered.HIGHEST_PRECEDENCE);
+            return registration;
+        }
+
+        private boolean onReadyListener(HttpServletRequest request) {
+            return port != 0 && port == request.getLocalPort()
+                    && LOOPBACK.equals(request.getLocalAddr()) && LOOPBACK.equals(request.getRemoteAddr());
         }
 
         void ready(int actualPort) {
@@ -241,13 +275,16 @@ public final class IsolatedBusinessHarnessMain {
                 throws IOException, ServletException {
             String path = request.getRequestURI();
             String method = request.getMethod();
-            if (port == 0 || port != request.getLocalPort() || !LOOPBACK.equals(request.getLocalAddr())
-                    || !LOOPBACK.equals(request.getRemoteAddr())) {
+            if (!onReadyListener(request)) {
                 response.setStatus(503);
                 return;
             }
             if (PATH.equals(path)) {
                 prove(request, response, method);
+                return;
+            }
+            if (configDigest != null && TIMING_PATH.equals(path)) {
+                timings.serve(this, configDigest, request, response);
                 return;
             }
             // Reject aliases that the container might map to one of the exact registered paths.
@@ -302,25 +339,40 @@ public final class IsolatedBusinessHarnessMain {
                 state = operationId == null ? OperationState.NONE
                         : operations.getOrDefault(operationId, OperationState.UNKNOWN);
             }
-            String message = String.join("\n", "D1-HARNESS-V1", nonce, instanceId, Long.toString(pid), LOOPBACK,
-                    Integer.toString(port), PROFILE, operationId == null ? "-" : operationId, state.name());
+            String profile = configDigest == null ? PROFILE : IsolatedMySqlBusinessHarnessMain.PROFILE;
+            String op = operationId == null ? "-" : operationId;
+            String message = configDigest == null
+                    ? String.join("\n", "D1-HARNESS-V1", nonce, instanceId, Long.toString(pid), LOOPBACK,
+                            Integer.toString(port), profile, op, state.name())
+                    : String.join("\n", "D2-HARNESS-V1", nonce, instanceId, Long.toString(pid), LOOPBACK,
+                            Integer.toString(port), profile, configDigest, op, state.name());
             String proof;
             try {
-                Mac mac = Mac.getInstance("HmacSHA256");
-                mac.init(new SecretKeySpec(key, "HmacSHA256"));
-                proof = HexFormat.of().formatHex(mac.doFinal(message.getBytes(StandardCharsets.UTF_8)));
+                proof = sign(message);
             } catch (GeneralSecurityException failure) {
                 response.setStatus(503);
                 return;
             }
-            byte[] body = JSON.writeValueAsBytes(Map.of("instanceId", instanceId, "pid", pid, "address", LOOPBACK,
-                    "port", port, "profile", PROFILE, "operationState", state.name(), "proof", proof));
+            var fields = Map.<String, Object>of("instanceId", instanceId, "pid", pid, "address", LOOPBACK,
+                    "port", port, "profile", profile, "operationState", state.name(), "proof", proof);
+            if (configDigest != null) {
+                fields = new HashMap<>(fields);
+                fields.put("configDigest", configDigest);
+            }
+            byte[] body = JSON.writeValueAsBytes(fields);
             response.setContentType("application/json");
             response.setContentLength(body.length);
             response.getOutputStream().write(body);
         }
 
-        private static String singleHeader(HttpServletRequest request, String name) {
+        synchronized String sign(String message) throws GeneralSecurityException {
+            if (closed) throw new GeneralSecurityException();
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(key, "HmacSHA256"));
+            return HexFormat.of().formatHex(mac.doFinal(message.getBytes(StandardCharsets.UTF_8)));
+        }
+
+        static String singleHeader(HttpServletRequest request, String name) {
             var values = request.getHeaders(name);
             if (!values.hasMoreElements()) return null;
             String value = values.nextElement();
@@ -328,7 +380,8 @@ public final class IsolatedBusinessHarnessMain {
         }
 
         @Override
-        public void close() {
+        public synchronized void close() {
+            closed = true;
             Arrays.fill(key, (byte) 0);
         }
     }

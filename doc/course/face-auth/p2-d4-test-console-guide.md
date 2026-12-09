@@ -15,7 +15,7 @@
 | **双模式隔离（EXPLORATORY / PREREGISTERED）** | **已实现** | 通过 Bridge 启动参数 `--mode exploratory` / `--mode preregistered` 固定；测试开始后不可在界面切换。默认 `preregistered` 100% 保持原 v3 捕获锁行为。 |
 | **模块 B：主动与被动活体检测** | **已实现（仅自由模式；本轮只跑合成夹具）** | B1 完整活体诊断、B2 独立被动 PAD、B3 主动与连续性。显示失败类别、未执行门禁、分模型与融合计数，按专项和样本类别保留脱敏统计。 |
 | **模块 C：人脸登记与 1:1 身份核验** | **已实现（仅自由模式；本轮只跑合成夹具）** | 独立登记、模板状态、显式替换与清除，同一会话内的 1:1 核验。测试结果不签发 JWT、不接入数据库、不构成正式登录。 |
-| **模块 D：完整认证业务链路测试** | **已实现（仅自由模式下受信任启动的 `ISOLATED_H2`；D1 使用合成数据）** | 验证 FAPI-01～FAPI-07、JWT/RBAC、密码回退、登出与脱敏步骤。默认工作台不启用；不复用模块 C 临时模板。 |
+| **模块 D：完整认证业务链路测试** | **仅自由模式；`ISOLATED_H2` 已完成合成闭环，`ISOLATED_MYSQL` 待实机联调** | 验证 FAPI-01～FAPI-07、JWT/RBAC、密码回退、登出与脱敏步骤。默认工作台不启用；不复用模块 C 临时模板。 |
 | **Windows 个人自主启停** | **P2-OPS.2 / P2-F-R03 阶段二；本次版本的真实 Azure 一键启停待独立验收** | 本人范围逐会话确认，独立 Bridge、隧道与临时容器；不继承往轮真人准入。历次人工探索性证据单独归档。 |
 
 ---
@@ -193,7 +193,7 @@ Python 从 `services/face-auth/` 执行；Node 和构建从 `frontend/` 执行�
 
 ## 5. 模块 D：隔离业务链路
 
-模块 D 使用单独的受控业务代理，正式采集核心仍从 `/core/index.js` 复用。启动器、A/B/C 默认配置和严格预注册模式保持原样；未给自由模式配置业务上游时，D 显示 `BUSINESS_UPSTREAM_NOT_CONFIGURED`。模块 D 仅接入测试 classpath 启动的 `ISOLATED_H2`，不直接接入 MySQL 或 `face-mock`。回环地址和 Profile 标签只是配置，Bridge 还要核对同一条业务连接上的实例证明，再转发业务请求。业务数据不进入 A/B/C 的诊断试次或模板库。
+模块 D 使用单独的受控业务代理，正式采集核心仍从 `/core/index.js` 复用。启动器、A/B/C 默认配置和严格预注册模式保持原样；未给自由模式配置业务上游时，D 显示 `BUSINESS_UPSTREAM_NOT_CONFIGURED`。模块 D 只接入测试 classpath 启动的 `ISOLATED_H2` 或 `ISOLATED_MYSQL`，不直接接入数据库或 `face-mock`。回环地址和 Profile 标签只是配置，Bridge 还要核对同一条业务连接上的实例证明，再转发业务请求。业务数据不进入 A/B/C 的诊断试次或模板库。
 
 **复验 D1（只用合成数据）**：在 `frontend/` 运行 `node tools/p2-d4-diagnostics/verify_business_console.mjs`。脚本启动本机隔离 Java、H2、回环合成推理替身、Bridge 和 Chrome，结束后关闭其自有进程及监听。合成口令和实例证明密钥由脚本临时生成，密钥通过 Java stdin 和 Bridge 的启动配置在内存中交付。
 
@@ -261,7 +261,9 @@ JWT 仅按当前页面托管在 Bridge 内存；步骤导出是白名单摘要�
 
 如果看到 `BUSINESS_RESULT_UNKNOWN`，先停下业务写入和一键闭环，不要重放原请求。刷新页面、重置页面状态和新建 A/B/C 会话都不能消除未知结果。可以检查健康、刷新 Bridge 状态、查看脱敏步骤；D-02、D-05、D-09、D-10 在此时仅观察状态或权限，不能确认旧写入的结果。点击「检查上游完成并恢复」；`BUSINESS_RESULT_STILL_UNCONFIRMED` 表示隔离实例尚未提供该请求的可信终态，写入继续锁定。出现 `UPSTREAM_FINISHED` 只证明上游请求已结束，不能判定是否成功或回滚。Bridge 清除旧托管登录态，须先用密码重新登录，再核对本人状态。
 
-未确认记录保存在 Bridge 内存；如需留证，在停机前导出脱敏步骤。联调完结束会话并按 `Ctrl+C` 停止自有 Bridge 和合成夹具；关闭 Java 的 stdin，核对本次独立 Java 及监听均已退出。停机回执的 `businessProxyStopped` 说明本地代理是否停止，`businessRemoteCompletionUnverified` 仍可为真。若因异常重启失去恢复记录，应先停净旧测试实例，再用新建的一次性 H2 实例开始；重新启动不能证明旧请求未提交。真人采集另需本轮书面准入与本人范围确认，手动开始和确认提交；D1 未运行真人模式。完整契约和配置见 [后端联调草案](p2-d-backend-handoff.md)。
+`ISOLATED_H2` 的未确认记录保存在 Bridge 内存；如需留证，在停机前导出脱敏步骤。联调完结束会话并按 `Ctrl+C` 停止自有 Bridge 和合成夹具；关闭 Java 的 stdin，核对本次独立 Java 及监听均已退出。停机回执的 `businessProxyStopped` 说明本地代理是否停止，`businessRemoteCompletionUnverified` 仍可为真。若因异常重启失去恢复记录，应先停净旧测试实例，再用新建的一次性 H2 实例开始；重新启动不能证明旧请求未提交。真人采集另需本轮书面准入与本人范围确认，手动开始和确认提交；D1 未运行真人模式。完整契约和配置见 [后端联调草案](p2-d-backend-handoff.md)。
+
+**D2 受控 MySQL 档位**：按 [D2 启停与准入 SOP](p2-d2-real-integration-plan-and-sop.md) 启动。MySQL 证明额外绑定隔离库与正式推理版本配置，写入前必须有仓外恢复文件。旧实例未确认时，先核实旧进程和在途事务已结束，再执行 D-01 密码重登、D-02 查询本人模板状态，最后确认解除锁定。同一进程内的未知结果仍需签名 `FINISHED`，不支持手工跳过。步骤表与脱敏导出显示业务耗时；D2-A 仅完成离线验证，MySQL 档位的导出标签不表示 D2-B/C 已实测。
 
 下节保留模块 C 当时的验证记录，模块 D 的现状以上述说明为准。
 
