@@ -88,7 +88,7 @@ Java 将 `requestId`、`purpose`、`expectedAction`、三项版本和有序 `fra
 ## 证据边界与 D2/D3 待办
 
 - E0：冻结契约、默认关闭、源码/产物和配置隔离核对。E1：`face-mock`、合成数据下的正常 Java + H2 + 私有 HTTP 替身及模块 D 浏览器验收。D1 不用 H2 或合成替身代替真实模型与真实数据库评价。
-- 既有 E2：[P1 MySQL 8.4](p1-mysql84-e2-evidence.md)、[P2-C 隔离模型容器](p2-c-runtime-verification-evidence.md)分别证明数据库与模型侧指定范围，未串通成 D2 真实闭环。E3 真机真实模型业务链路仍待验证；既有个人探索性诊断不能替代该验收。
+- E2：[P1 MySQL 8.4](p1-mysql84-e2-evidence.md)和 [P2-C 隔离模型容器](p2-c-runtime-verification-evidence.md)分别证明数据库和模型侧范围。[D2-B 串联验收](p2-d2-real-integration-plan-and-sop.md#5-d2-b-无真人样本串联记录)已验证独立 MySQL、Java、Bridge 和正式模型联网工作，覆盖真实 `NO_FACE` 拒绝、挑战消费、持久 JWT 撤销及推理断连隔离。有效模板和真人端到端（E3）仍待 D2-C；个人探索性诊断不能替代。
 
 | D1 基线本机实测 | 结果 |
 | --- | --- |
@@ -102,5 +102,5 @@ P2-D1-R01 隔离回归（E1）：Node 79 项、Windows PowerShell 5.1 启停 27 
 
 ### 后续交付
 
-- D2：按 [D2-A/B/C 计划与 SOP](p2-d2-real-integration-plan-and-sop.md) 在获准的独立 MySQL、模型和 Java 环境核对版本、迁移及持久撤销。`ISOLATED_MYSQL` Bridge 必须取得绑定配置摘要的隔离实例证明；可写时提前落盘脱敏恢复标记。新 Java 实例只能在旧实例确已停止并由操作者重登、核对本人状态后解除旧锁，不能重放旧请求。D2-A 只做离线验证；D2-B 先区分 Java 私有推理耗时与 FAPI 的完整响应时间，D2-C 另行放行本人测试。读取超时保持 5000 ms，待实测再决定是否提出调整。
+- D2：按 [D2-A/B/C 计划与 SOP](p2-d2-real-integration-plan-and-sop.md) 使用隔离实例证明和固定恢复标记。D2-B 验证了 Java 的服务不可用 `503`、Bridge 的 `502 BUSINESS_RESULT_UNKNOWN` 以及同实例签名完成后的恢复；不得将完成证明解释为原操作成功或重放旧挑战。正常链路 6 次私有推理均为视觉拒绝，P95 为 1,067 ms，0 超时；完整真人路径仍未验证，读取超时维持 5000 ms。D2-C 本人测试须另行放行。
 - D3：与张蕊联调正式页面，重点核对局部 401、同意版本、服务下发策略、本地重拍、失效挑战、代理非 JSON、旧 JWT 拒绝及功能关闭时原登录体验。验收完成后更新本指南，不前置放行正式 CP。

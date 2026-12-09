@@ -1,6 +1,6 @@
 # P2-D2 隔离 MySQL 与正式推理集成计划
 
-本轮 D2-A 只实现启动前守卫、测试工作台接入和离线验证。下列实机命令仅供 D2-B/C 获准后执行；D2-A 不连接 MySQL/Azure，不启停容器或隧道，不开摄像头。D2-B 是无真人样本的隔离串联，D2-C 才是另行准入的本人测试。正式 CP 保持 `12/28 PASS`，G0–G3 保持 `BLOCKED`。公共契约以 [Face API](../../api/face-auth-api.md) 和 [后端交付草案](p2-d-backend-handoff.md) 为准。
+D2-A 只做离线验证。2026-12-09 完成 D2-B 无真人样本的隔离串联验收（E2，见 §5）；D2-C 本人业务闭环尚未运行，须另行准入。下列实机命令须经当轮授权后执行。正式 CP 保持 `12/28 PASS`，G0–G3 保持 `BLOCKED`。公共契约以 [Face API](../../api/face-auth-api.md) 和 [后端交付草案](p2-d-backend-handoff.md) 为准。
 
 ## 1. D2-A 离线验收
 
@@ -14,13 +14,13 @@
 
 ## 2. D2-B 准入清单
 
-- [ ] **独立数据库**：单独的 MySQL 8.4.x 数据目录、进程、回环端口、实例 UUID。规范化实际 `@@datadir` 后与批准目录比对；不用系统默认目录、P1 历史目录、3306、33060、3301、3304、13308 或其他已占用端口。建议独立候选 `13328`，实际以验收记录为准。数据库、Java 业务端口与推理隧道端口不得重叠。
-- [ ] **结构与水位**：仅在 D2 新库部署批准的基线和 [V4_020](../../database/migrations/V4_020_jwt_revocation.sql)、[V4_022](../../database/migrations/V4_022_face_auth_core.sql)。按迁移文件在同一连接设置 `@r00_expected_schema` 和 `@r00_verified_existing`，禁止硬编码 `USE population_miniterm`。V4_020 带 `UNINITIALIZED` 占位；由隔离库维护方按其测试激活流程使 `GLOBAL_JWT_CUTOFF` 的 `checkpoint_status` 为 `READY` 且 `min_valid_iat_epoch_ms` 有效。Harness 只读验证，不激活、不切换到本机撤销模式。
-- [ ] **九张 InnoDB 表**：`sys_user`、`sys_role`、`operation_log`、`jwt_revocation_checkpoint`、`jwt_revocation`、`face_template`、`face_consent_record`、`face_challenge`、`face_rate_limit`。按已确认的冻结迁移与 Java Mapper 使用实际表名；任务单的 `jwt_revocation_event`、`face_auth_challenge`、`face_auth_rate_limit` 是笔误，不另造同名表。验证 `face_template` 的唯一索引 `uk_face_template_active_user` 与 `face_challenge` 的 CHECK `ck_face_challenge_bindings`。
-- [ ] **账号与连接池**：schema 为 `face_d2_app` 或批准的 `face_d2_app_…`；应用账号为 `face_d2_app@127.0.0.1` 或同命名空间的专用账号，不使用 root。除全局 `USAGE` 外，仅允许目标 schema 的 `SELECT, INSERT, UPDATE, DELETE`。默认 `partial_revokes=OFF` 时，授权语句中的 schema 下划线要按 MySQL schema grant 模式转义，并核对 `SHOW GRANTS` 显示的范围；不为方便放行而授予全局权限。维护账号与业务账号分离。会话 `REPEATABLE-READ`、UTC，实例非只读。正式撤销使用 `DURABLE_DB_REQUIRED`，最小池 6、默认 10、上限 32；按[池容量公式](p2-d-backend-handoff.md#隔离联调与配置核对)预留并发与独立撤销连接，核对数据库保留连接和 `max_connections`。
-- [ ] **样本和客户端**：D2-B 只使用程序生成的合成帧和专用合成账号；不缓存原图。浏览器复用已核验的 [MediaPipe 0.10.35 / float16/1](p2-d2-client-guide-assets-admission.md)，启动前运行 `node frontend/tools/p2-d2-guide-assets/fetch_and_verify_assets.mjs --verify-only` 离线核对资产。D2-C 另核实本人采集、客户端资产真机使用、跨境传输和保留策略的当轮书面放行。
-- [ ] **私网与远端身份**：复用 [Tailscale 和 SSH SOP](p2-d4-diagnostics-sop.md)。`100.105.79.96` 为唯一默认目标；Ed25519 指纹 `SHA256:Ap0EyLD8gSqbjC6f/bBFvLrOSzG4L1+VMMnK5YvR978`，`StrictHostKeyChecking=yes`。禁止自动公网回退、修改 NSG 或自动启停 VM。先核对已获准的正式容器 `yixun-face-auth-p2-c`，不以 D4 诊断容器代用。
-- [ ] **运行资产**：固定镜像 `sha256:54d47d0d6ff95f1a9277114ab3f4545b1e69a55761eba903079fa3c3f31e594d`；四 ONNX 与 `manifest.json` 的文件类型、字节数、SHA-256 和三版本逐项对照 [P2-C 固定清单](p2-c-runtime-verification-evidence.md)。只允许远端 `127.0.0.1:8870` 经 SSH 转到本机 `127.0.0.1:18870`；正式容器已停时由获准运维按 [P2-C 部署说明](../../../services/face-auth/deploy/p2-c/README.md) 处置，不从工作台自动启动。
+- [x] **独立数据库**：单独的 MySQL 8.4.x 数据目录、进程、回环端口、实例 UUID。规范化实际 `@@datadir` 后与批准目录比对；不用系统默认目录、P1 历史目录、3306、33060、3301、3304、13308 或其他已占用端口。D2-B 实用 `13328`。数据库、Java 业务端口与推理隧道端口不得重叠。
+- [x] **结构与水位**：仅在 D2 新库部署批准的基线和 [V4_020](../../database/migrations/V4_020_jwt_revocation.sql)、[V4_022](../../database/migrations/V4_022_face_auth_core.sql)。按迁移文件在同一连接设置 `@r00_expected_schema` 和适用的 `@r00_verified_existing`，禁止硬编码 `USE population_miniterm`。按冻结测试激活流程使 `GLOBAL_JWT_CUTOFF` 水位转为 `READY`。Harness 只读验证，不激活、不切换到本机撤销模式。
+- [x] **九张 InnoDB 表**：`sys_user`、`sys_role`、`operation_log`、`jwt_revocation_checkpoint`、`jwt_revocation`、`face_template`、`face_consent_record`、`face_challenge`、`face_rate_limit`。按冻结迁移与 Java Mapper 的实际表名核验。验证 `face_template` 的唯一索引 `uk_face_template_active_user` 与 `face_challenge` 的 CHECK `ck_face_challenge_bindings`。
+- [x] **账号与连接池**：应用账号为专用账号，仅有全局 `USAGE` 和目标 schema 的 `SELECT, INSERT, UPDATE, DELETE`。默认 `partial_revokes=OFF` 时按 MySQL schema grant 模式转义下划线。维护账号与业务账号分离；会话 `REPEATABLE-READ`、UTC，实例非只读。使用 `DURABLE_DB_REQUIRED`，D2-B 实用 Hikari 池 10；其他环境按[池容量公式](p2-d-backend-handoff.md#隔离联调与配置核对)复核容量。
+- [x] **样本和客户端**：D2-B 只用内存程序合成帧及专用合成账号，无浏览器和摄像头参与；`node frontend/tools/p2-d2-guide-assets/fetch_and_verify_assets.mjs --verify-only` 退出 0，锁版 [MediaPipe 0.10.35 / float16/1](p2-d2-client-guide-assets-admission.md) 通过 13 个 npm 成员、4 个模型成员和 9 个部署资产的校验。真机使用准入留待 D2-C。
+- [x] **私网与远端身份**：复用 [Tailscale 和 SSH SOP](p2-d4-diagnostics-sop.md)。目标 `100.105.79.96`；Ed25519 指纹 `SHA256:Ap0EyLD8gSqbjC6f/bBFvLrOSzG4L1+VMMnK5YvR978`，`StrictHostKeyChecking=yes`。无公网回退、未修改 NSG、未启停 VM。未使用 D4 诊断容器。
+- [x] **运行资产**：固定镜像、四 ONNX 和 `manifest.json` 按 [P2-C 固定清单](p2-c-runtime-verification-evidence.md) 复核，实际仅远端 `127.0.0.1:8870` → 本机 `127.0.0.1:18870`。正式容器仅按批准的 [P2-C 部署说明](../../../services/face-auth/deploy/p2-c/README.md) 受控启停，不由工作台自动启动。
 
 ## 3. 受控启动模板：Windows PowerShell 5.1／7
 
@@ -203,19 +203,91 @@ try {
 
 ## 5. D2-B 无真人样本串联记录
 
-1. 固定本轮源码、Java 证明摘要、库与固定推理资产；记录签名探针和 FAPI-01、密码登录、RBAC 的真实结果。可手动送合规程序合成帧；真实模型出现 `NO_FACE` 等合同内拒绝按实际 `errorCode` 记为合法拒绝。没有已通过的模板状态就不强行完成依赖步骤，标为 `NOT_RUN`；不使用替身或直接写库伪造模板。
-2. 用 D-03/04 或 D-07/08 的独立合成尝试触发私有推理，记录有效样本数及拒绝／超时。密码回退、合法本人撤销（有可撤销模板时）须与推理可用性独立。若需注入连接故障，仅在维护者批准后中断本轮自有 SSH 隧道；不得停止共享容器。应用侧失败后按 §4 核对状态，再申请新挑战。
-3. Java 私有推理耗时来自 `/_d2/timing-summary` 的签名脱敏摘要；Bridge 单项业务 `durationMs` 从模块 D 导出，两组口径单独统计。摘要最多取前 4096 次调用，P50/P95 采用 nearest-rank；`droppedCount` 另列。`timeoutCount` 指耗时达到 Java `5000 ms` 门槛的 `FACE_SERVICE_UNAVAILABLE`，并不识别被正式边界合并的底层网络原因。若出现超时、P95 接近预算或样本数不足，记录原因后另行评估，不能临时扩大超时。只保存脱敏摘要。
+2026-12-09（北京时间）。分支 `personal/walker/face-auth/p2-d2-real-integration`，冻结运行提交 `6f19d4270d3c054f4bd4788c7462a12c0ba2ebc2`。**E2 隔离串联通过**：真实 MySQL、正常 Java Profile、Bridge、SSH 与正式 Python 推理；HTTP 验证使用 Node 回环客户端，未开浏览器或摄像头。六张程序几何 JPEG 为 320×240、11,153–11,801 B，仅在内存生成。正常和断隧道驱动均退出 0，分别确认 47 和 16 条 HTTP 观察；其中 39 和 12 条写入脱敏业务步骤导出。未修改业务代码、模型、配置、迁移或阈值。
 
-| 项目 | N | P50 / P95 / max（ms） | 超时 / 拒绝 | 状态与说明 |
+**独立库与实例证明。** 独立 MySQL 8.4.8（PID `5268`，`127.0.0.1:13328`，UUID `da6700e2-f388-11f1-8000-080058000005`），`@@datadir=D:\tmp\yixun-d2-mysql84\data\`，`REPEATABLE-READ`、`+00:00`、`read_only=0`、`super_read_only=0`、`partial_revokes=0`、`max_connections=151`。新建 `face_d2_app`（`utf8mb4/utf8mb4_unicode_ci`），实例中无 `population_miniterm`。基线投影及 V4_001–022 均执行成功，末三份使用冻结 SQL；正式激活脚本返回 `GLOBAL_JWT_CUTOFF=READY`、`min_valid_iat_epoch_ms=1796790659000`、`readiness_verified=1`。九表均为 InnoDB；唯一索引正确绑定单列 `active_user_id`，CHECK 为 `ENFORCED=YES`。应用 `SHOW GRANTS` 恰两条：全局 `USAGE`、字面目标 schema 的 DML 四权；迁移账号独立。普通合成账号为 `QUERY_VIEWER`，限制验证账号为 `SYSTEM_ADMIN`；其他历史种子已禁用。独立 Java JDBC 守卫和两账号 BCrypt 自检均通过。
+
+Java Harness PID `11072`，仅监听 `127.0.0.1:10093`，Hikari 上限 `10`，读取超时仍为 `5000 ms`，使用 `DURABLE_DB_REQUIRED`。通过受控 Bridge 的 `/bridge/business/health` 调用 Java `/api/health`：200，`database=UP`、`revocationStoreStatus=DB_PRIMARY_UP`。`D2-HARNESS-V1` 同连接证明有效，配置摘要 `a4a593fe85c13c717db149fd5b4a46c0a4c6cd363dcb535f3378619f072b3c02`。READY 报告版本为 `r02-bundle-v1 / r02-bgr112-sface-minifas80-v1 / r02-policy-v1`。
+
+**Azure 运行边界。** 只启动既有 `yixun-face-auth-p2-c`（`exited → running → exited`）。镜像 ID `sha256:54d47d0d6ff95f1a9277114ab3f4545b1e69a55761eba903079fa3c3f31e594d`。UID/GID `10001:10001`、只读根及模型挂载、2 vCPU、1536 MiB 无额外 Swap、PID 上限 128、`CapDrop=ALL`、`no-new-privileges:true`、32 MiB 受限 `/tmp`。五份文件均为普通文件、`0644 root:root`，下表值启动前后均一致。
+
+| 运行资产 | 字节 | SHA-256 |
+| --- | ---: | --- |
+| `face_detection_yunet_2023mar.onnx` | 232589 | `8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4` |
+| `face_recognition_sface_2021dec.onnx` | 38696353 | `0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79` |
+| `minifasnet_v1se.onnx` | 1742705 | `6be38f400148acbdcab7dd8f0bea0896f109421104b1c8cb50b4afd4d01397e5` |
+| `minifasnet_v2.onnx` | 1743537 | `be6bcfaf3761382444f15cde7a8291692be51d63a24f85c0d02ee27857bde7fe` |
+| `manifest.json` | 1708 | `02c5d967ad778bff03448a83fe688c8bfaed19527ef1a31dbfb9c93ac94335d5` |
+
+隧道首启 PID `42300`、故障后重建 PID `40028`，监听归属均为本轮 SSH。两次通过相同四项探针：无凭证健康 `401`（空体）、诊断健康 `404`、认证健康 `200 UP`、认证就绪 `200 READY`。远端仅转发回环 `8870`；运行令牌从远端 `0600` 配置经 SSH 临时读入内存，未写本机文件。Bridge PID `47024`，仅本机 `127.0.0.1:8766`；不开相机，`8879` 始终无诊断上游。
+
+### 5.1 业务与故障矩阵
+
+| 操作 | 实测 HTTP / 业务码 | 结论 |
+| --- | --- | --- |
+| D-01 密码登录；D-02 FAPI-01 | 普通和管理员均 `200 / 200` | JWT 由 Bridge 托管，浏览器响应合同使用脱敏占位。普通账号 `NOT_ENROLLED`、`canEnroll=true`；管理员 `roleRestricted=true`、不能登记或更新 |
+| D-03 FAPI-02 密码复验 | 错密 `422 / 422 REAUTH_FAILED`，之后本人接口 `200 / 200`；三次正确复验 `200 / 200` | 挑战含随机左/右动作，120 秒，目标 6 帧、上限 8 帧；管理员 ENROLL/UPDATE 复验各 `403 / 403 FACE_FORBIDDEN` |
+| D-04 FAPI-03 合成登记 | 三次独立提交（3、6、6 帧）均 `422 / 422 NO_FACE` | 正式推理拒绝；登记挑战均已消费，模板表仍为零 |
+| D-04 已确认消费后单次验证 | `409 / 409 CHALLENGE_INVALID` | 同一会话重交一次已消费挑战；ENROLL 的实际推理调用总数仍为 3 |
+| D-07 FAPI-06；D-08 FAPI-07 | 取三次公开挑战均 `200 / 200`；三次登录提交（3、6、6 帧）均 `422 / 422 NO_FACE` | 正式视觉门禁早于账号/模板裁决，符合冻结契约；三次后原密码会话的本人接口均 `200`。预期的后置 `401 FACE_AUTH_FAILED` 分支本轮未到达，管理员也未走到后置角色检查。未签发人脸 JWT |
+| D-09 本人 JWT；D-10 RBAC | 本人 `200 / 200`；人口权限 `200 / 200`；审批越权 `403 / 403`；无 JWT `401 / 401` | 正常授权与拒绝均经过正式应用 |
+| D-13 密码回退/登出；D-14 旧 JWT | 回退和登出 `200 / 200`；旧 JWT 调本人、FAPI-01、人口列表分别 `401 / 401` | Bridge 在每次 401 后释放旧 JWT，故每个探针使用独立登录/登出周期。正常阶段 4 次登出（含管理员）对应撤销记录增加 4 条；断隧道阶段另 2 次登出，最终 6 条。未记录 JTI |
+| 断隧道 FAPI-03 | Java `503 / 503 FACE_SERVICE_UNAVAILABLE`；Bridge `502 BUSINESS_RESULT_UNKNOWN` | 仅关闭本轮 SSH 隧道，容器仍运行。进程内只读观测器只输出此 Java 响应的状态码和允许的离散错误类。ENROLL `CONSUMED` 从 3 增至 4，模板仍为零 |
+| 断隧道恢复与普通业务 | 同实例签名 `FINISHED`，恢复端点 `200`；密码登录、本人、FAPI-01、登出均 `200 / 200` | 确认旧请求已结束；不把签名当作事务结果，不重放旧挑战。工作台未清空恢复文件；重建隧道后认证健康和就绪均恢复 |
+
+**明确 `NOT_RUN`：** 成功登记、D-05 ACTIVE 检查、D-06 有效模板更新、D-08 成功身份比对和人脸 JWT、D-11 有效模板撤销、D-12 撤销后拒绝，均缺有效模板或合格真人样本前置条件；未直接写模板。无模板 FAPI-05 探测为可选，本轮不执行。真人、活体或识别效果及 D2-C 流程均未验证。
+
+### 5.2 脱敏耗时
+
+Java 私有推理 HTTP 数据来自 `/_d2/timing-summary`，已核验 `D2-TIMING-RESPONSE-V1` HMAC、实例 ID 和配置摘要。P50/P95 均用 nearest-rank。计时器的超时数指耗时达到 Java `5000 ms` 门槛的服务不可用；它不能细分底层网络原因。
+
+| Java → Python 私有 HTTP 口径 | N | P50 / P95 / max（ms） | 超时 / 丢弃 | 结果 |
 | --- | ---: | --- | --- | --- |
-| Java → 正式 Python 私有推理 HTTP | — | — | — | `NOT_RUN` |
-| Bridge → Java FAPI（分路由） | — | — | — | `NOT_RUN` |
-| 密码登录、授权读取及故障隔离 | — | — | — | `NOT_RUN` |
-| 本人撤销、撤销后人脸拒绝与旧 JWT 拒绝 | — | — | — | `NOT_RUN` |
+| 正常隧道 | 6 | 722 / 1067 / 1067 | 0 / 0 | ENROLL 3、LOGIN 3，视觉拒绝 6 |
+| 加入断隧道请求后的累计签名样本 | 7 | 722 / 1067 / 1067 | 0 / 0 | ENROLL 4、LOGIN 3；新增 1 次连接不可用，无模型输出 |
+
+| 正常阶段 Bridge 导出（分路由） | N | P50 / P95 / max（ms） | HTTP 拒绝数 |
+| --- | ---: | --- | ---: |
+| `auth/login` | 5 | 93 / 220 / 220 | 0 |
+| `face/status`（FAPI-01） | 4 | 9 / 39 / 39 | 1 |
+| `face/reauth`（FAPI-02） | 6 | 97 / 126 / 126 | 3 |
+| `face/enroll`（FAPI-03，进入私有推理） | 3 | 931 / 1110 / 1110 | 3 |
+| `face/enroll`（已消费挑战，提前拒绝） | 1 | 45 / 45 / 45 | 1 |
+| `face/challenge`（FAPI-06） | 3 | 41 / 43 / 43 | 0 |
+| `face/login`（FAPI-07，进入私有推理） | 3 | 719 / 769 / 769 | 3 |
+| `auth/me` | 6 | 8 / 10 / 10 | 1 |
+| `rbac/persons` | 3 | 6 / 55 / 55 | 2 |
+| `rbac/approvals-pending` | 1 | 16 / 16 / 16 | 1 |
+| `auth/logout` | 4 | 42 / 53 / 53 | 0 |
+
+断隧道阶段 Bridge 的登记 1 次为 `32 ms`（拒绝 1，结果未确认），FAPI-01 3 次为 `9/9/9 ms`、FAPI-02 1 次为 `93/93/93 ms`。密码登录 3 次为 `88/92/92 ms`，本人查询 2 次为 `8/8/8 ms`，登出 2 次为 `40/46/46 ms`，均无拒绝。无 HTTP 等待超时。正常 6 次私有推理调用都收到真实模型拒绝，尚无通过检测后走完后续推理的样本；`1067 ms` 不代表真人全链路时延，不能据此调整 `5000 ms`。
+
+### 5.3 收尾与证据索引
+
+Bridge 命名管道返回 `SHUTDOWN_COMPLETE`、`inFlightSettled=true`、`sessionClosed=true`、`evidenceFlushed=true`、`businessRemoteCompletionUnverified=false`；未使用独立诊断临时模板，`templateCleared=false`。Bridge 与 JVM 退出码均为 0，关闭本轮隧道。远端 `docker diff` 为 0 行，容器 `/tmp` 为 0 个常规文件，原有及本次累计 46 行日志在远端检查 0 命中，未复制原日志。容器已恢复为 `exited`，`8870` 释放；主机普通网卡仍仅 TCP/22，另有启动前就存在且已核对归属 `tailscaled` 的两个 tailnet 专用监听。未停 VM。
+
+本机独立 MySQL 经 `mysqladmin shutdown` 优雅关闭（退出 0、日志 `Shutdown complete`）；停机前特定测试库活跃会话及未完成 InnoDB 事务为 0。PID `5268` 已释放，`8080/8766/8879/10093/13308/13328/18870` 无监听，系统 `3306/33060` 仍为原 PID `7228`；未连接系统 MySQL 或 P1。保留 D2 数据目录、`%LOCALAPPDATA%\yixun\d2-local-secrets\mysql-d2-creds.dpapi.json`（仅当前用户 DPAPI 密文）和固定 `%LOCALAPPDATA%\yixun\d2-business-recovery\face_d2_app.json`（`RECONCILED`）。未使用重置、换路径或删除标记绕锁。
+
+执行入口：`mysqld --initialize-insecure` 与独立实例启动成功；`mvn.cmd -o -q '-DskipTests' test-compile dependency:build-classpath '-DincludeScope=test' '-Dmdep.outputFile=<本轮临时文件>'` 退出 0，classpath 已移入回收站。仓外 `p2-d2b-run.ps1` 编排真实资源，两条 `p2-d2b-http.mjs normal|outage` 分阶段命令和编排器均退出 0；没有重复跑 D2-A 的离线回归。
+
+仓外证据根为 `D:\tmp\yixun-d2-mysql84\evidence\`。仅保留脱敏结果，未保留任何样本、JWT、推理令牌、证明密钥或明文向量。证据、两份文档和恢复标记共 14 项，敏感内容核验未发现未解释命中；文档 21 条相对引用目标存在。
+
+| 核心回执 | 字节 | SHA-256 |
+| --- | ---: | --- |
+| `physical-schema-proof.txt` | 1274 | `a76400c287acf8109b6af62cd241589ffb018c9dcf11eb078d09e59d2b220c25` |
+| `p2-d2b-http-normal.json` | 25550 | `dabe38539a6a443c4222be7120dedfb9be05dca475ee129a970160083397d50c` |
+| `p2-d2b-http-outage.json` | 9840 | `695804d3049001267e027eefce44d92041c4314655cab23565597383026b8e58` |
+| `p2-d2b-java-503.jsonl` | 94 | `75b4da224f6691727fa9438a64c4638f1f4382cbaadb2344f564addeac3d281e` |
+| `p2-d2b-integration-receipt-20261209T043420Z.json` | 4975 | `20736948476f1e0a7e24357e5c39f03b3dd399cfd3d12b57bbf1c7dfc4cb1057` |
+| `final-readonly-aggregate.json` | 685 | `501553661cf800258d1253e7e58fa27097cbab2f89ea34122a776a1e9cd9b3fc` |
 
 ## 6. D2-C 本人业务闭环
 
 仅在 D2-B 接入验收和本轮书面准入后执行。操作者仅 walker 本人，用独立合成账号绑定本人，不使用其他人、人口档案资料或真实账号；每轮明确同意、手动开相机、手动采集和确认提交。不保存原图、视频、明文模板、网络日志、截图或连续分数；脱敏报表只记录合同结果和统计，不替代独立测试。
+
+- [ ] 由指挥方独立复核 D2-B 证据，书面确认 D2-C 本人采集、锁版客户端资产真机使用、境外处理和 SSH 传输、证据保留及硬停规则。
+- [ ] 复核冻结提交、独立实例 UUID、数据目录、撤销水位、固定恢复标记及前轮净核；重新核验私有 SSH、正式容器、模型散列和签名就绪。
+- [ ] 冻结合成业务账号及本人操作范围。若要跨进程保留合法模板，先确认模板密钥和版本的获准保管渠道；本人撤销清除密文后复核。
+- [ ] 只在当轮放行后显式启用相机，由本人逐次确认，不重放挑战。分开记录真实全链路时延、故障及公开登录后置拒绝；不凭本轮合成拒绝推进 CP。
 
 D-01 密码登录 → D-02 查询本人状态 → D-03 复验和同意 → D-04 登记 → D-05 查 ACTIVE → D-06 复验和更新并核对模板版本 → D-07 取登录挑战 → D-08 本人登录 → D-09 本人 JWT → D-10 RBAC → D-11 撤销 → D-12 撤销后拒绝 → D-13 密码回退并登出 → D-14 旧 JWT 拒绝。失败后按合同处理；遇环境身份、权限、越界、旁人入镜或隐私问题立刻停。未确认写入按 §4 恢复，不补发旧请求。D2-C 当前 `NOT_RUN`。
