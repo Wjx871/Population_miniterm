@@ -15,7 +15,9 @@ import pytest
 from test_p2_d4_diagnostics import GOOD, HEADERS, TOKEN, UNIT, Detector, Pad, Recognizer, pixel_frame, statuses
 from test_p2_e_liveness_console import assert_auditable
 from tools.p2_d4_diagnostics import diag_server, identity_matcher
-from tools.p2_d4_diagnostics.diag_server import _fixture_evaluator, create_app
+from tools.p2_d4_diagnostics.diag_server import (
+    DIAGNOSTIC_RULE_POSE_DIAGNOSTIC, DIAGNOSTIC_RULE_STRICT, _fixture_evaluator, create_app,
+)
 from tools.p2_d4_diagnostics.diagnostic_evaluator import DiagnosticEvaluator
 from tools.p2_d4_diagnostics.identity_matcher import (
     TemporaryTemplateStore, compare_embeddings, cosine_float64, validate_float32_unit_vector,
@@ -218,16 +220,19 @@ def test_http_expiry_closes_without_comparison_and_bounds_template_ttl(monkeypat
     ("advance", "ENROLL_SUCCESS", 2),
     ("expire", "TEMPLATE_EXPIRED", None),
 ])
-def test_enroll_keeps_original_generation_and_ttl_during_streaming_upload(during_upload, outcome, remaining):
+@pytest.mark.parametrize("rule", [DIAGNOSTIC_RULE_STRICT, DIAGNOSTIC_RULE_POSE_DIAGNOSTIC])
+def test_enroll_keeps_original_generation_and_ttl_during_streaming_upload(during_upload, outcome, remaining, rule):
     now = [100.0]
     store = TemporaryTemplateStore(monotonic=lambda: now[0])
 
     async def run():
         waiting, resume = asyncio.Event(), asyncio.Event()
-        app = create_app(TOKEN, _fixture_evaluator, fixture=True, template_store=store)
+        app = create_app(TOKEN, _fixture_evaluator, fixture=True, template_store=store, diagnostic_rule_version=rule)
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             url = ROOT + "/enroll"
-            request = client.build_request("POST", url, files=multipart("enroll", ttl="5"))
+            request = client.build_request("POST", url, files=multipart(
+                "enroll", ttl="5", disagree=rule == DIAGNOSTIC_RULE_POSE_DIAGNOSTIC,
+            ))
             body = await request.aread()
 
             async def upload():
@@ -259,19 +264,23 @@ def test_enroll_keeps_original_generation_and_ttl_during_streaming_upload(during
 
 
 @pytest.mark.parametrize("field", VERSIONS)
-def test_http_version_mismatch_never_dispatches_compare(field, monkeypatch):
+@pytest.mark.parametrize("rule", [DIAGNOSTIC_RULE_STRICT, DIAGNOSTIC_RULE_POSE_DIAGNOSTIC])
+def test_http_version_mismatch_never_dispatches_compare(field, rule, monkeypatch):
     store = TemporaryTemplateStore()
     old_versions = VERSIONS | {field: "different-version"}
     original = install(store, versions=old_versions)
     monkeypatch.setattr(identity_matcher, "compare_embeddings", lambda *_: pytest.fail("wrong version compared"))
-    with TestClient(create_app(TOKEN, _fixture_evaluator, fixture=True, template_store=store)) as client:
-        assert_identity(post(client, "verify"), "VERSION_MISMATCH", complete=True)
+    with TestClient(create_app(TOKEN, _fixture_evaluator, fixture=True, template_store=store,
+                               diagnostic_rule_version=rule)) as client:
+        assert_identity(post(client, "verify", disagree=rule == DIAGNOSTIC_RULE_POSE_DIAGNOSTIC),
+                        "VERSION_MISMATCH", complete=True)
         assert status(client)["templateId"] == original["templateId"]
         assert status(client)["versions"] == old_versions
 
 
 @pytest.mark.parametrize("operation", ["clear", "replace", "expire"])
-def test_in_flight_verify_revalidates_template_under_lock(operation, monkeypatch):
+@pytest.mark.parametrize("rule", [DIAGNOSTIC_RULE_STRICT, DIAGNOSTIC_RULE_POSE_DIAGNOSTIC])
+def test_in_flight_verify_revalidates_template_under_lock(operation, rule, monkeypatch):
     now = [100.0]
     store = TemporaryTemplateStore(monotonic=lambda: now[0])
     original = install(store, ttl=1)
@@ -289,9 +298,10 @@ def test_in_flight_verify_revalidates_template_under_lock(operation, monkeypatch
     monkeypatch.setattr(identity_matcher, "compare_embeddings", lambda *_: pytest.fail("stale comparison ran"))
 
     async def run():
-        app = create_app(TOKEN, factory, fixture=True, template_store=store)
+        app = create_app(TOKEN, factory, fixture=True, template_store=store, diagnostic_rule_version=rule)
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            request = asyncio.create_task(client.post(ROOT + "/verify", files=multipart("verify"), headers=HEADERS))
+            files = multipart("verify", disagree=rule == DIAGNOSTIC_RULE_POSE_DIAGNOSTIC)
+            request = asyncio.create_task(client.post(ROOT + "/verify", files=files, headers=HEADERS))
             try:
                 assert await asyncio.to_thread(entered.wait, 2)
                 if operation == "clear":

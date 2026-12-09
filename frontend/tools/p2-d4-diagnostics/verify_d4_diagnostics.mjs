@@ -139,6 +139,11 @@ async function verifySubmission(page, action, expected, requests) {
   const receipt = JSON.parse(await page.locator('#result').textContent());
   const summary = JSON.parse(await page.locator('#client-summary').textContent());
   assert.equal(receipt.overallStatus, expected);
+  await expect(page.locator('#result-card .backend-outcome')).toHaveAttribute('data-gate-outcome', expected);
+  await expect(page.locator('#result-card .result-versions')).toContainText('p2-d4-strict-same-frame-v1');
+  await expect(page.locator('#result-card [data-axis="faceCount"]')).toContainText('必需一致');
+  await expect(page.locator('#result-card [data-axis="stageClass"]')).toContainText('必需一致');
+  await expect(page.locator('#result-card [data-axis="directionSign"]')).toContainText('必需一致');
   assert.deepEqual(Object.keys(receipt.gates).sort(), [...GATES].sort());
   assert.deepEqual(GATES.map((gate) => receipt.gates[gate].status), expected === 'PASS' ? Array(5).fill('PASS')
     : ['PASS', 'FAIL', 'NOT_RUN', 'NOT_RUN', 'NOT_RUN']);
@@ -287,6 +292,8 @@ async function verify() {
 
     const cases = [await verifySubmission(page, 'TURN_LEFT', 'PASS', requests),
       await verifySubmission(page, 'TURN_RIGHT', 'REJECT', requests)];
+    await expect(page.locator('#meta-diagnostic-rule')).toHaveText('p2-d4-strict-same-frame-v1');
+    await expect(page.locator('#diagnostic-rule-status')).toBeHidden();
     await page.locator('#scenario').selectOption('track-break');
     await page.locator('#action').selectOption('TURN_LEFT');
     const beforeEpoch = Number(await page.locator('#state').getAttribute('data-epoch'));

@@ -43,6 +43,10 @@ _ROW_FIELDS = frozenset({"frameIndex", "width", "height", "bytes", "faceCount", 
 _CONFIG = FaceAuthConfig()
 _SESSION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 _IDENTITY_ROOT = "/diag/v1/identity/template"
+DIAGNOSTIC_RULE_STRICT = "p2-d4-strict-same-frame-v1"
+DIAGNOSTIC_RULE_POSE_DIAGNOSTIC = "p2-f-r03-pose-diagnostic-v1"
+_DIAGNOSTIC_RULES = frozenset({DIAGNOSTIC_RULE_STRICT, DIAGNOSTIC_RULE_POSE_DIAGNOSTIC})
+_DIAGNOSTIC_RULE_ENV = "FACE_DIAG_RULE_VERSION"
 
 
 def validate_bind(host: str, port: int) -> None:
@@ -53,6 +57,20 @@ def validate_bind(host: str, port: int) -> None:
 def _validate_token(token: str) -> None:
     if not 32 <= len(token) <= 256 or any(not 33 <= ord(value) <= 126 for value in token):
         raise ValueError("DIAG_TOKEN_INVALID")
+
+
+def _validate_diagnostic_rule(value: str) -> None:
+    if type(value) is not str or value not in _DIAGNOSTIC_RULES:
+        raise ValueError("DIAG_RULE_VERSION_INVALID")
+
+
+def _configured_diagnostic_rule(*values: str | None) -> str:
+    configured = [value for value in values if value is not None]
+    for value in configured:
+        _validate_diagnostic_rule(value)
+    if len(set(configured)) > 1:
+        raise ValueError("DIAG_RULE_VERSION_CONFLICT")
+    return configured[0] if configured else DIAGNOSTIC_RULE_STRICT
 
 
 def _authorized(request: Request, token: bytes) -> bool:
@@ -284,8 +302,35 @@ def _identity_analysis(evaluate_for_count, action, summary, frames, *, enroll, f
         del images
 
 
-def create_app(token: str, evaluate_for_count, *, fixture: bool, on_ready=None, template_store=None) -> FastAPI:
+def _same_frame_failure(report: dict, frame_count: int, rule: str) -> str | None:
+    comparison = report.get("sameFrameComparison")
+    rows = comparison.get("frames") if type(comparison) is dict else None
+    if type(rows) is not list or len(rows) != frame_count:
+        return "UPSTREAM_PROTOCOL_ERROR"
+
+    disagreement = False
+    for index, row in enumerate(rows):
+        if type(row) is not dict:
+            return "UPSTREAM_PROTOCOL_ERROR"
+        frame_index = row.get("frameIndex")
+        client_count, service_count = row.get("clientFaceCount"), row.get("serviceFaceCount")
+        face = row.get("faceCountMatches")
+        stage, direction = row.get("stageClassMatches"), row.get("directionSignMatches")
+        if (type(frame_index) is not int or frame_index != index
+                or any(type(count) is not int or not 0 <= count <= 2 for count in (client_count, service_count))
+                or any(type(match) is not bool for match in (face, stage, direction))
+                or face != (client_count == service_count)):
+            return "UPSTREAM_PROTOCOL_ERROR"
+        if (not face or client_count != 1 or service_count != 1
+                or (rule == DIAGNOSTIC_RULE_STRICT and not (stage and direction))):
+            disagreement = True
+    return "SAME_FRAME_DISAGREEMENT" if disagreement else None
+
+
+def create_app(token: str, evaluate_for_count, *, fixture: bool, on_ready=None, template_store=None,
+               diagnostic_rule_version: str = DIAGNOSTIC_RULE_STRICT) -> FastAPI:
     _validate_token(token)
+    _validate_diagnostic_rule(diagnostic_rule_version)
     expected = token.encode("ascii")
     slot = asyncio.Lock()
     store = template_store if template_store is not None else TemporaryTemplateStore()
@@ -309,7 +354,9 @@ def create_app(token: str, evaluate_for_count, *, fixture: bool, on_ready=None, 
 
     api = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 
-    def send(result):
+    def send(result, *, liveness: bool):
+        if liveness:
+            result["diagnosticRuleVersion"] = diagnostic_rule_version
         status = 200 if result["overallStatus"] == "PASS" else ERROR_HTTP_STATUS[result["publicErrorCode"]]
         return JSONResponse(result, status_code=status, headers=_NO_STORE)
 
@@ -317,13 +364,15 @@ def create_app(token: str, evaluate_for_count, *, fixture: bool, on_ready=None, 
     async def health(request: Request):
         if not _authorized(request, expected):
             return Response(status_code=401, headers=_NO_STORE)
-        return JSONResponse({"status": "UP", "mode": "SYNTHETIC_FIXTURE" if fixture else "ISOLATED_MODELS"}, headers=_NO_STORE)
+        return JSONResponse({"status": "UP", "mode": "SYNTHETIC_FIXTURE" if fixture else "ISOLATED_MODELS",
+                             "diagnosticRuleVersion": diagnostic_rule_version}, headers=_NO_STORE)
 
     async def analyze(request: Request, *, liveness: bool):
         test_type = None
 
         def failure(code):
-            return send(liveness_rejected(code, test_type, fixture=fixture) if liveness else rejected(code))
+            return send(liveness_rejected(code, test_type, fixture=fixture) if liveness else rejected(code),
+                        liveness=liveness)
 
         if not _authorized(request, expected):
             return Response(status_code=401, headers=_NO_STORE)
@@ -346,7 +395,7 @@ def create_app(token: str, evaluate_for_count, *, fixture: bool, on_ready=None, 
                     )
                 finally:
                     del frames
-                return send(result)
+                return send(result, liveness=liveness)
             except FaceAnalyzeError as error:
                 return failure(error.code)
             except TimeoutError:
@@ -362,8 +411,11 @@ def create_app(token: str, evaluate_for_count, *, fixture: bool, on_ready=None, 
     async def analyze_liveness(request: Request):
         return await analyze(request, liveness=True)
 
-    def identity_bad_request():
-        return JSONResponse({"status": "REJECT", "errorCode": "INVALID_REQUEST"}, status_code=400, headers=_NO_STORE)
+    def identity_bad_request(*, scoped=False):
+        report = {"status": "REJECT", "errorCode": "INVALID_REQUEST"}
+        if scoped:
+            report["diagnosticRuleVersion"] = diagnostic_rule_version
+        return JSONResponse(report, status_code=400, headers=_NO_STORE)
 
     @api.get(_IDENTITY_ROOT + "/status")
     async def template_status(request: Request):
@@ -404,6 +456,7 @@ def create_app(token: str, evaluate_for_count, *, fixture: bool, on_ready=None, 
                 report["publicErrorCode"] = code
             report.update(identityOutcome=outcome,
                           identityComparisonStatus="RAN" if outcome in {"MATCH", "NO_MATCH"} else "NOT_RUN",
+                          diagnosticRuleVersion=diagnostic_rule_version,
                           templateId=template_id, template=template)
             if category is not None:
                 report["failureCategory"] = category
@@ -414,7 +467,7 @@ def create_app(token: str, evaluate_for_count, *, fixture: bool, on_ready=None, 
         if not _authorized(request, expected):
             return Response(status_code=401, headers=_NO_STORE)
         if request.url.query:
-            return identity_bad_request()
+            return identity_bad_request(scoped=True)
         if slot.locked():
             return result("SERVICE_UNAVAILABLE", code="SERVICE_NOT_READY")
         async with slot:
@@ -425,13 +478,14 @@ def create_app(token: str, evaluate_for_count, *, fixture: bool, on_ready=None, 
                 try:
                     session_id = fields.get("sessionId", "")
                     action, summary = fields.get("expectedAction"), fields.get("clientSummary")
+                    frame_count = len(frames)
                     if (not _SESSION_ID.fullmatch(session_id) or action not in ACTION_NAMES or summary is None
-                            or not _CONFIG.min_frames <= len(frames) <= _CONFIG.max_frames):
-                        return identity_bad_request()
+                            or not _CONFIG.min_frames <= frame_count <= _CONFIG.max_frames):
+                        return identity_bad_request(scoped=True)
                     if enroll:
                         ttl, replace = fields.get("sessionRemainingTtlSec", ""), fields.get("replaceExisting")
                         if not re.fullmatch(r"[1-9][0-9]{0,7}", ttl) or replace not in {"false", "true"}:
-                            return identity_bad_request()
+                            return identity_bad_request(scoped=True)
                         deadline = store.deadline(int(ttl), started=started)
                         outcome, ticket = store.enroll_ticket(session_id, replace == "true")
                         if outcome is None and ticket != upload_generation:
@@ -450,10 +504,11 @@ def create_app(token: str, evaluate_for_count, *, fixture: bool, on_ready=None, 
                                else "SERVICE_UNAVAILABLE" if code == "INTERNAL_ERROR" else "UNKNOWN_RESULT")
                     return result(outcome, report=report, code=code)
                 try:
-                    rows = report["sameFrameComparison"]["frames"]
-                    if not all(row[key] is True for row in rows
-                               for key in ("faceCountMatches", "stageClassMatches", "directionSignMatches")):
-                        return result("UNKNOWN_RESULT", report=report, category="SAME_FRAME_DISAGREEMENT")
+                    comparison_failure = _same_frame_failure(report, frame_count, diagnostic_rule_version)
+                    if comparison_failure == "UPSTREAM_PROTOCOL_ERROR":
+                        return result("UNKNOWN_RESULT", code="INTERNAL_ERROR", category=comparison_failure)
+                    if comparison_failure:
+                        return result("UNKNOWN_RESULT", report=report, category=comparison_failure)
                     vector = validate_float32_unit_vector(chosen)
                 finally:
                     del chosen
@@ -514,9 +569,11 @@ def main(argv=None) -> int:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=_DEFAULT_PORT)
     parser.add_argument("--synthetic-fixture", action="store_true")
+    parser.add_argument("--diagnostic-rule-version", action="append", default=[], metavar="VERSION")
     args = parser.parse_args(argv)
     try:
         validate_bind(args.host, args.port)
+        diagnostic_rule = _configured_diagnostic_rule(*args.diagnostic_rule_version, os.environ.get(_DIAGNOSTIC_RULE_ENV))
         _validate_token(os.environ.get("FACE_DIAG_TOKEN", ""))
         if args.synthetic_fixture:
             factory = _fixture_evaluator
@@ -528,10 +585,10 @@ def main(argv=None) -> int:
             listener.listen(8)
             address = f"http://127.0.0.1:{listener.getsockname()[1]}"
             api = create_app(os.environ["FACE_DIAG_TOKEN"], factory, fixture=args.synthetic_fixture,
-                             on_ready=lambda: print(address, flush=True))
+                             on_ready=lambda: print(address, flush=True), diagnostic_rule_version=diagnostic_rule)
             config = uvicorn.Config(api, host=args.host, port=args.port, log_level="critical", access_log=False,
                                     proxy_headers=False, server_header=False, ws="none", http="h11",
-                                    backlog=8, timeout_keep_alive=2)
+                                    backlog=8, timeout_keep_alive=10)
             server = uvicorn.Server(config)
             server.run(sockets=[listener])
             return 0 if server.started else 1

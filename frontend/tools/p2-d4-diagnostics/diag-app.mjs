@@ -14,7 +14,10 @@ import {
 } from '/core/index.js';
 import { renderYawFrame } from '/d2/render-yaw.mjs';
 import { imageYawForSyntheticAction, toImageAxisObservation } from './diag-direction.mjs';
-import { computeWorkbenchStats, expectedFramesForTestType, IDENTITY_TEST_TYPES, RESULT_SCOPE_BY_TEST_TYPE } from './diag-stats.mjs';
+import {
+  computeWorkbenchStats, DIAGNOSTIC_RULE_POSE, DIAGNOSTIC_RULE_STRICT, DIAGNOSTIC_RULE_VERSIONS,
+  expectedFramesForTestType, IDENTITY_TEST_TYPES, RESULT_SCOPE_BY_TEST_TYPE,
+} from './diag-stats.mjs';
 import { createPadCaptureReducer } from './pad-capture-machine.mjs';
 import {
   formatAction,
@@ -168,6 +171,8 @@ let exploratoryPreviewError = null;
 let preregHistory = { stats: computeWorkbenchStats([]), trials: [] };
 let evidenceId = null;
 let lastHealth = null;
+let configuredDiagnosticRule = null;
+let upstreamDiagnosticRuleMismatch = false;
 let healthCall = null;
 let healthSeq = 0;
 let configSeq = 0;
@@ -318,6 +323,17 @@ function paintModeAndSession() {
   const notice = $('mode-notice');
   const sessionBadge = $('session-status-badge');
   $('session-controls').hidden = !isExploratory();
+  $('meta-diagnostic-rule').textContent = configuredDiagnosticRule ?? '未确认';
+  const ruleStatus = $('diagnostic-rule-status');
+  const healthRule = lastHealth?.diagnosticRuleVersion;
+  const ruleMismatch = upstreamDiagnosticRuleMismatch || (lastHealth && configuredDiagnosticRule
+    && (healthRule != null || configuredDiagnosticRule === DIAGNOSTIC_RULE_POSE)
+    && configuredDiagnosticRule !== healthRule);
+  ruleStatus.hidden = !ruleMismatch && configuredDiagnosticRule !== DIAGNOSTIC_RULE_POSE;
+  ruleStatus.dataset.status = ruleMismatch ? 'MISMATCH' : 'CONFIGURED';
+  ruleStatus.textContent = ruleMismatch
+    ? '诊断规则版本不一致（DIAGNOSTIC_RULE_VERSION_MISMATCH）。请核对 Bridge 和诊断服务的启动配置。'
+    : 'B1、B3、C1、C2 的同帧阶段类别和方向符号差异仅告警；脸数需一致。A 保持严格对照；B2 不对照阶段和方向。';
 
   if (isExploratory()) {
     badge.className = 'badge badge-exploratory';
@@ -933,7 +949,10 @@ function buildFallbackResultCard(action, receipt, httpStatus, reviewMs, transpor
   };
   return {
     ...scope,
-    fullLivenessChainCompleted: receipt?.fullLivenessChainCompleted === true,
+    diagnosticRuleVersion: DIAGNOSTIC_RULE_STRICT,
+    backendGateOutcome: ['PASS', 'REJECT'].includes(receipt?.overallStatus) ? receipt.overallStatus : 'NOT_RUN',
+    fullLivenessChainCompleted: receipt?.fullLivenessChainCompleted === true
+      || Object.values(gates).every((status) => status === 'PASS'),
     failureCategory: receipt?.failureCategory ?? null,
     versions: receipt?.versions ?? null,
     passivePassedCount: pad?.fusion?.passedCount ?? pad?.passedCount,
@@ -1196,11 +1215,21 @@ async function reviewAndSubmit({ epoch, frames, policy }, token) {
 
 async function checkUpstreamHealth(signal) {
   const seq = ++healthSeq;
-  const response = await fetch('/bridge/diag/health', { cache: 'no-store', redirect: 'error', signal });
-  const health = await response.json();
+  let response, health;
+  try {
+    response = await fetch('/bridge/diag/health', { cache: 'no-store', redirect: 'error', signal });
+    health = await response.json();
+  } catch (error) {
+    if (seq === healthSeq && !signal?.aborted) {
+      upstreamDiagnosticRuleMismatch = false;
+      lastHealth = null;
+    }
+    throw error;
+  }
   if (seq !== healthSeq) return null;
+  upstreamDiagnosticRuleMismatch = health.publicErrorCode === 'DIAGNOSTIC_RULE_VERSION_MISMATCH';
+  lastHealth = response.ok && health.status === 'UP' ? health : null;
   if (!response.ok || health.status !== 'UP') throw new Error('DIAG_MODE_UNAVAILABLE');
-  lastHealth = health;
   if (isExploratory()) {
     upstreamGate = {
       ...upstreamGate,
@@ -1394,6 +1423,10 @@ function applyConfig(value, seq = ++configSeq, replacesSessionId = null) {
   lastAppliedConfigSeq = seq;
   runMode = incomingMode;
   allowCamera = value?.allowCamera === true;
+  if (value && Object.hasOwn(value, 'diagnosticRuleVersion')) {
+    configuredDiagnosticRule = DIAGNOSTIC_RULE_VERSIONS.includes(value.diagnosticRuleVersion)
+      ? value.diagnosticRuleVersion : null;
+  }
   if (value?.clientAssets) {
     $('meta-client-model').textContent = `MediaPipe ${value.clientAssets.mediaPipeVersion} / ${value.clientAssets.faceLandmarker}`;
   }

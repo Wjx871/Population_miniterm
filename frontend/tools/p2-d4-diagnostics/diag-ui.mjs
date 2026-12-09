@@ -3,7 +3,10 @@
  * Uses textContent-only DOM construction (no unsafe innerHTML) and strict allowlist display.
  */
 
-import { GATE_KEYS, IDENTITY_TEST_TYPES, PAD_MODEL_STATUSES, SAMPLE_CATEGORIES, TEST_TYPES, expectedFramesForTestType } from './diag-stats.mjs';
+import {
+  DIAGNOSTIC_RULE_VERSIONS, GATE_KEYS, IDENTITY_TEST_TYPES, LEGACY_DIAGNOSTIC_RULE, PAD_MODEL_STATUSES,
+  SAMPLE_CATEGORIES, TEST_TYPES, expectedFramesForTestType, usesPoseDiagnostics,
+} from './diag-stats.mjs';
 
 const GATE_LABELS = Object.freeze({
   quality: '质量检查',
@@ -53,6 +56,12 @@ const SKIPPED_GATES = Object.freeze({
   B2_PASSIVE_PAD_ONLY: ['directionAndAction', 'continuity', 'alignmentAndEmbedding'],
   B3_ACTIVE_CONTINUITY: ['passivePad', 'alignmentAndEmbedding'],
 });
+
+const COMPARISON_AXES = Object.freeze([
+  ['faceCount', '脸数'],
+  ['stageClass', '阶段类别'],
+  ['directionSign', '方向符号'],
+]);
 
 const RESULT_BADGE = Object.freeze({
   PASS: { text: 'PASS 通过', cls: 'badge badge-pass' },
@@ -125,10 +134,15 @@ function renderKeyValues(items) {
   return grid;
 }
 
-function renderVersions(versions) {
+function renderVersions(trial) {
   const section = el('section', 'result-versions');
-  section.append(el('h3', null, '服务端实际版本'),
-    renderKeyValues(VERSION_FIELDS.map(([field, label]) => [`${label} · ${field}`, versions[field]])));
+  const rule = DIAGNOSTIC_RULE_VERSIONS.includes(trial.diagnosticRuleVersion)
+    ? trial.diagnosticRuleVersion : LEGACY_DIAGNOSTIC_RULE;
+  section.append(el('h3', null, '试次版本'),
+    renderKeyValues([
+      ['工作台诊断规则 · diagnosticRuleVersion', rule],
+      ...VERSION_FIELDS.map(([field, label]) => [`${label} · ${field}`, trial.versions?.[field]]),
+    ]));
   return section;
 }
 
@@ -180,11 +194,7 @@ export function formatDiagnosticFailure(trial) {
 
 function renderLivenessDetails(trial, latest) {
   const frag = document.createDocumentFragment();
-  const chainLabel = trial.testType === 'B1_FULL_LIVENESS' && trial.outcome === 'SAME_FRAME_DISAGREEMENT'
-    ? '工作台完整活体链：未通过同帧对照'
-    : `完整活体链：${trial.fullLivenessChainCompleted === true ? '已完成' : '未完成'}`;
-  const scope = el('p', 'diagnostic-scope',
-    `${trial.resultScope} · ${SCOPE_NOTES[trial.testType]} ${chainLabel}`);
+  const scope = el('p', 'diagnostic-scope', `${trial.resultScope} · ${SCOPE_NOTES[trial.testType]}`);
   scope.dataset.scope = trial.resultScope;
   if (latest) scope.id = 'result-scope';
   const sample = el('p', 'sample-notice', trial.sampleCategory === 'SYNTHETIC_FIXTURE'
@@ -196,12 +206,69 @@ function renderLivenessDetails(trial, latest) {
   return frag;
 }
 
+function renderBackendOutcome(trial, testType) {
+  const result = el('div', 'kv-grid backend-outcome');
+  const passed = trial.fullLivenessChainCompleted === true
+    || (['A_POSE_CAPTURE', 'B1_FULL_LIVENESS'].includes(testType)
+      && GATE_KEYS.every((key) => trial.gates?.[key] === 'PASS'));
+  const outcome = ['PASS', 'REJECT', 'NOT_RUN'].includes(trial.backendGateOutcome) ? trial.backendGateOutcome
+    : passed ? 'PASS'
+      : Object.values(trial.gates ?? {}).includes('FAIL') ? 'REJECT' : 'NOT_RUN';
+  result.dataset.gateOutcome = outcome;
+  result.dataset.fullLiveness = passed && outcome === 'PASS' ? 'COMPLETED'
+    : SKIPPED_GATES[testType] ? 'NOT_APPLICABLE' : outcome === 'NOT_RUN' ? 'NOT_CONFIRMED' : 'NOT_COMPLETED';
+  result.append(...renderKeyValues([
+    ['后端推理门禁', outcome === 'NOT_RUN' ? 'NOT_RUN · 无确认结果' : outcome],
+    ['后端完整活体链', ({
+      COMPLETED: '已完成', NOT_APPLICABLE: '本专项不执行完整链路', NOT_CONFIRMED: '未确认', NOT_COMPLETED: '未完成',
+    })[result.dataset.fullLiveness]],
+  ]).children);
+  return result;
+}
+
+function renderComparison(trial, testType) {
+  const section = el('section', 'comparison-section');
+  const grid = el('div', 'kv-grid comparison-grid');
+  const warningOnly = usesPoseDiagnostics(trial.diagnosticRuleVersion, testType);
+  const padOnly = testType === 'B2_PASSIVE_PAD_ONLY';
+  section.append(el('h3', null, '工作台同帧对照'));
+  for (const [field, label] of COMPARISON_AXES) {
+    const isPose = field !== 'faceCount';
+    const warn = isPose && warningOnly;
+    const notApplicable = isPose && padOnly;
+    const { match = 0, mismatch = 0 } = trial.comparison?.[field] ?? {};
+    const expected = expectedFramesForTestType(testType);
+    const notCompared = trial.comparison?.[field]?.notCompared ?? expected;
+    const diagnosticStatus = trial.poseDiagnostic?.[`${field}Status`];
+    const status = notApplicable ? 'NOT_APPLICABLE'
+      : warn ? (diagnosticStatus === 'WARNING' || diagnosticStatus === 'MATCH' ? diagnosticStatus : 'NOT_COMPARED')
+        : mismatch > 0 ? 'BLOCK' : notCompared > 0 ? 'NOT_COMPARED' : 'MATCH';
+    const statusText = ({
+      NOT_APPLICABLE: '本专项不对照', NOT_COMPARED: '未完成对照',
+      WARNING: '不一致 · 仅告警', BLOCK: '不一致 · 阻断条件', MATCH: '一致',
+    })[status];
+    const box = el('div', 'kv-item');
+    box.dataset.axis = field;
+    box.dataset.status = status;
+    box.append(
+      el('span', 'kv-label', `${label}${notApplicable ? '' : warn ? '（仅告警）' : '（必需一致）'}`),
+      el('span', 'kv-value', statusText),
+    );
+    if (!notApplicable) box.append(el('span', 'kv-label', `一致 ${match}/${expected} · 不一致 ${mismatch} · 未对照 ${notCompared}`));
+    grid.append(box);
+  }
+  section.append(grid);
+  return section;
+}
+
 function renderIdentityOutcome(trial, latest) {
   const result = el('div', 'identity-outcome-grid');
   const outcome = trial.identityOutcome ?? 'UNKNOWN_RESULT';
   const comparison = trial.identityComparisonStatus === 'RAN' ? 'RAN' : 'NOT_RUN';
   const outcomeNode = el('strong', null, outcome);
   const comparisonNode = el('strong', null, comparison);
+  result.dataset.identityOutcome = outcome;
+  result.dataset.comparisonStatus = comparison;
   if (latest) {
     outcomeNode.id = 'identity-outcome';
     comparisonNode.id = 'identity-comparison-status';
@@ -242,8 +309,6 @@ function buildTrialDetailFragment(trial, latest = false) {
   const frag = document.createDocumentFragment();
   const testType = trial.testType ?? 'A_POSE_CAPTURE';
   const padOnly = testType === 'B2_PASSIVE_PAD_ONLY';
-  const frameTarget = expectedFramesForTestType(testType);
-  const matches = (key) => `${trial.comparison?.[key]?.match ?? 0}/${frameTarget}`;
   if (SCOPE_NOTES[testType]) frag.append(renderLivenessDetails(trial, latest));
   if (SCOPE_NOTES[testType] || trial.outcome === 'SAME_FRAME_DISAGREEMENT') {
     const failure = el('p', 'failure-note', formatDiagnosticFailure(trial));
@@ -252,7 +317,7 @@ function buildTrialDetailFragment(trial, latest = false) {
   }
   const identityTrial = IDENTITY_TEST_TYPES.includes(testType);
   if (identityTrial) frag.append(renderIdentityOutcome(trial, latest));
-  if (trial.versions && SCOPE_NOTES[testType]) frag.append(renderVersions(trial.versions));
+  frag.append(renderVersions(trial), renderBackendOutcome(trial, testType), renderComparison(trial, testType));
 
   const kvGrid = el('div', 'kv-grid');
   const stopText = trial.stopReason
@@ -264,8 +329,6 @@ function buildTrialDetailFragment(trial, latest = false) {
     ['动作方向', formatAction(trial.physicalAction)],
     ['实际采集 / 有效帧', `${trial.frameCount ?? '—'} / ${trial.validFrameCount ?? '—'}`],
     ['HTTP 状态 / 错误类别', `${trial.httpStatus ?? '—'} / ${trial.publicErrorCode ?? '无'}`],
-    ['同帧一致（脸数 / 阶段 / 方向）',
-      `${matches('faceCount')} · ${padOnly ? '阶段、方向未对照' : `${matches('stageClass')} · ${matches('directionSign')}`}`],
     ['停止原因与来源', stopText],
     ['本地采集耗时', formatMs(trial.captureDurationMs)],
     ['编码后复核耗时', formatMs(trial.reviewDurationMs)],
@@ -332,13 +395,38 @@ function renderStatsBreakdown(title, label, rows) {
       el('td', null, name),
       el('td', null, bucket?.totalTrials ?? 0),
       el('td', null, `${bucket?.passCount ?? 0} / ${bucket?.rejectCount ?? 0}`),
-      el('td', null, bucket?.mixedTestTypes || bucket?.mixedSampleCategories
+      el('td', null, bucket?.mixedTestTypes || bucket?.mixedSampleCategories || bucket?.mixedDiagnosticRuleVersions
         ? '分组查看' : formatRatio(bucket?.passCount ?? 0, bucket?.decidedTrials ?? 0)),
     );
     tbody.append(row);
   }
   table.append(thead, tbody);
   section.append(table);
+  return section;
+}
+
+function renderDiagnosticCounts(stats) {
+  const section = el('section', 'stats-breakdown');
+  section.id = 'stats-diagnostic-counts';
+  section.append(el('h3', null, '诊断类别（按试次计）'));
+  const grid = el('div', 'kv-grid');
+  for (const [key, label] of [
+    ['poseDiagnosticWarningCount', '姿态告警'],
+    ['stageClassDisagreementCount', '阶段类别告警'],
+    ['directionSignDisagreementCount', '方向符号告警'],
+    ['sameFrameDisagreementCount', '同帧阻断'],
+    ['gateFailedCount', '后端门禁失败'],
+    ['identityNoMatchCount', '身份不匹配 · NO_MATCH'],
+    ['protocolErrorCount', '协议异常'],
+    ['upstreamUnavailableCount', '上游不可用'],
+    ['unresolvedUnknownResultCount', '真实未确认结果'],
+  ]) {
+    const box = el('div', 'kv-item');
+    box.dataset.metric = key;
+    box.append(el('span', 'kv-label', label), el('span', 'kv-value', stats[key] ?? 0));
+    grid.append(box);
+  }
+  section.append(grid);
   return section;
 }
 
@@ -367,8 +455,13 @@ export function renderStatsCard(container, stats, includeBreakdown = false) {
   container.append(metrics);
 
   const ratios = el('div', 'ratio-list');
-  if (stats.mixedTestTypes || stats.mixedSampleCategories) {
-    const mixed = el('p', 'stats-disclaimer', '不同专项或样本类别不计算混合通过率；请按专项与样本类别查看。');
+  if (stats.mixedTestTypes || stats.mixedSampleCategories || stats.mixedDiagnosticRuleVersions) {
+    const groups = [
+      stats.mixedTestTypes ? '专项' : null,
+      stats.mixedSampleCategories ? '样本类别' : null,
+      stats.mixedDiagnosticRuleVersions ? '诊断规则版本' : null,
+    ].filter(Boolean).join('、');
+    const mixed = el('p', 'stats-disclaimer', `包含不同${groups}，不计算混合通过率；请分组查看。`);
     mixed.id = 'stats-mixed-scopes';
     container.append(mixed);
   } else if (!stats.identityStats?.enrollTotal && !stats.identityStats?.verifyTotal) {
@@ -421,9 +514,12 @@ export function renderStatsCard(container, stats, includeBreakdown = false) {
   container.append(table);
 
   if (includeBreakdown) {
+    container.append(renderDiagnosticCounts(stats));
     const testRows = TEST_TYPES.filter((type) => !IDENTITY_TEST_TYPES.includes(type)).flatMap((type) => {
       const bucket = stats.byTestType?.[type];
-      return [[TEST_LABELS[type], bucket], ...(bucket?.mixedSampleCategories
+      return [[TEST_LABELS[type], bucket], ...(bucket?.mixedDiagnosticRuleVersions
+        ? Object.entries(bucket.byDiagnosticRuleVersion ?? {}).map(([version, group]) => [version, group, true]) : []),
+      ...(bucket?.mixedSampleCategories
         ? SAMPLE_CATEGORIES.filter((cat) => bucket.bySampleCategory?.[cat]?.totalTrials)
           .map((cat) => [SAMPLE_LABELS[cat], bucket.bySampleCategory[cat], true]) : [])];
     });
@@ -433,7 +529,13 @@ export function renderStatsCard(container, stats, includeBreakdown = false) {
       SAMPLE_CATEGORIES.map((category) => [SAMPLE_LABELS[category], stats.bySampleCategory?.[category]]));
     bySample.id = 'stats-by-sample-category';
     container.append(byType, bySample);
-    if (stats.identityStats) container.append(renderIdentityStats(stats.identityStats));
+    const versionRows = Object.entries(stats.byDiagnosticRuleVersion ?? {});
+    if (versionRows.length) {
+      const byVersion = renderStatsBreakdown('按诊断规则版本统计', 'diagnosticRuleVersion', versionRows);
+      byVersion.id = 'stats-by-diagnostic-rule';
+      container.append(byVersion);
+    }
+    if (stats.identityStats) container.append(renderIdentityStats(stats.identityStats, stats.mixedDiagnosticRuleVersions));
   }
 
   container.append(el(
@@ -443,7 +545,7 @@ export function renderStatsCard(container, stats, includeBreakdown = false) {
   ));
 }
 
-function renderIdentityStats(stats) {
+function renderIdentityStats(stats, mixedVersions) {
   const section = el('section', 'stats-breakdown');
   section.id = 'stats-identity';
   section.append(el('h3', null, '模块 C · 临时登记与 1:1 核验统计'));
@@ -452,8 +554,9 @@ function renderIdentityStats(stats) {
     ['登记门禁拒绝 / 其他未成功', `${stats.enrollLivenessRejectedCount} / ${stats.enrollOtherFailCount}`],
     ['核验总数 / 已比较', `${stats.verifyTotal} / ${stats.verifyComparedCount}`],
     ['匹配 / 不匹配', `${stats.matchCount} / ${stats.noMatchCount}`],
-    ['匹配比例（仅已比较）', stats.verifyMatchRate == null && stats.verifyComparedCount > 0
-      ? '样本类别混合，不计算' : formatRatio(stats.matchCount, stats.verifyComparedCount)],
+    ['匹配比例（仅已比较）', mixedVersions ? '诊断规则版本混合，不计算'
+      : stats.verifyMatchRate == null && stats.verifyComparedCount > 0
+        ? '样本类别混合，不计算' : formatRatio(stats.matchCount, stats.verifyComparedCount)],
     ['未执行比较', stats.verifyNotRunCount],
     ['门禁拒绝 / 无模板 / 已过期 / 版本不一致',
       [stats.livenessRejectedCount, stats.noTemplateCount, stats.templateExpiredCount, stats.versionMismatchCount].join(' / ')],
@@ -505,6 +608,9 @@ export function renderHistoryTable(tbody, detailBox, trials, filter, selectedKey
     if (trial.identityOutcome) {
       tr.dataset.identityOutcome = trial.identityOutcome;
       badgeCell.append(el('span', 'identity-history-outcome', trial.identityOutcome));
+    }
+    if (trial.poseDiagnostic?.hasWarning) {
+      badgeCell.append(el('span', 'identity-history-outcome', '姿态告警'));
     }
 
     const category = trial.overallResult === 'PASS' ? '—' : (

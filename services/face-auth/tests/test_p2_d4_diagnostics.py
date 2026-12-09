@@ -11,7 +11,7 @@ import pytest
 from app.errors import FaceAnalyzeError
 from app.liveness_r02 import R02FacePipeline
 from app.vision_r01 import DetectedFace
-from tools.p2_d4_diagnostics.diag_server import create_app, main, validate_bind, _fixture_evaluator
+from tools.p2_d4_diagnostics.diag_server import DIAGNOSTIC_RULE_STRICT, create_app, main, validate_bind, _fixture_evaluator
 from tools.p2_d4_diagnostics.diagnostic_evaluator import DiagnosticEvaluator, GATE_NAMES
 
 
@@ -239,7 +239,9 @@ def test_missing_bad_and_duplicate_auth_return_401_before_body_parse(client, hea
     assert client.get(HEALTH, headers=headers).status_code == 401
     response = client.post(ANALYZE, headers=headers, content=TOKEN.encode())
     assert response.status_code == 401 and response.content == b""
-    assert client.get(HEALTH, headers=HEADERS).json() == {"status": "UP", "mode": "SYNTHETIC_FIXTURE"}
+    assert client.get(HEALTH, headers=HEADERS).json() == {
+        "status": "UP", "mode": "SYNTHETIC_FIXTURE", "diagnosticRuleVersion": DIAGNOSTIC_RULE_STRICT,
+    }
 
 
 @pytest.mark.parametrize("host", ["0.0.0.0", "localhost", "::1", "127.0.0.2", "192.0.2.10"])

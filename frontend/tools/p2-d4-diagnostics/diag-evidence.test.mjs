@@ -5,9 +5,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { test } from 'node:test';
-import { createCalibrationRun, summarizeCalibrationTrial } from './diag-evidence.mjs';
+import { createCalibrationRun, createExploratoryRun, summarizeCalibrationTrial, summarizeExploratoryTrial } from './diag-evidence.mjs';
 import { imageYawForSyntheticAction, toImageAxisObservation } from './diag-direction.mjs';
 import { startDiagnosticsBridge } from './diag-bridge-server.mjs';
+import {
+  CONSOLE_MODULES, DIAGNOSTIC_RULE_POSE, DIAGNOSTIC_RULE_STRICT, EXPECTED_VERSIONS, LEGACY_DIAGNOSTIC_RULE,
+  RESULT_SCOPE_BY_TEST_TYPE, computeWorkbenchStats, formatSanitizedExport,
+} from './diag-stats.mjs';
 
 const page = randomUUID();
 async function start(run, action) {
@@ -21,9 +25,168 @@ function passingReceipt() {
     gates: { quality: { status: 'PASS', totalFrameCount: 6, validFrameCount: 6 }, directionAndAction: { status: 'PASS' },
       continuity: { status: 'PASS' }, passivePad: { status: 'PASS' }, alignmentAndEmbedding: { status: 'PASS' } },
     sameFrameComparison: { frames: Array.from({ length: 6 }, (_, frameIndex) => ({ frameIndex,
-      faceCountMatches: true, stageClassMatches: true, directionSignMatches: true })) },
+      clientFaceCount: 1, serviceFaceCount: 1, faceCountMatches: true, stageClassMatches: true, directionSignMatches: true })) },
   };
 }
+
+const A = 'A_POSE_CAPTURE', B1 = 'B1_FULL_LIVENESS', B2 = 'B2_PASSIVE_PAD_ONLY', B3 = 'B3_ACTIVE_CONTINUITY';
+const C1 = 'C1_TEMPORARY_ENROLL', C2 = 'C2_IDENTITY_VERIFY';
+function scopedReceipt(testType, diagnosticRuleVersion = DIAGNOSTIC_RULE_POSE, identityOutcome = 'MATCH') {
+  const receipt = passingReceipt();
+  Object.assign(receipt.gates.directionAndAction, { reverseTurnDetected: false, actionTripletPassed: true });
+  Object.assign(receipt.gates.continuity, { embeddingContinuityPassed: true, geometryContinuityPassed: true });
+  Object.assign(receipt.gates.alignmentAndEmbedding, { embeddingGenerated: true, unitNormValid: true });
+  Object.assign(receipt.gates.passivePad, { allEligiblePassed: true, evaluatedCount: 6, passedCount: 6,
+    fusion: { status: 'PASS', evaluatedCount: 6, passedCount: 6 } });
+  const inapplicable = B2 === testType ? ['directionAndAction', 'continuity', 'alignmentAndEmbedding']
+    : B3 === testType ? ['passivePad', 'alignmentAndEmbedding'] : [];
+  for (const key of inapplicable) receipt.gates[key] = { status: 'NOT_RUN', notApplicable: true };
+  if (B2 === testType) {
+    receipt.gates.quality.totalFrameCount = receipt.gates.quality.validFrameCount = 3;
+    receipt.sameFrameComparison.frames.length = 3;
+  }
+  const isIdentity = [C1, C2].includes(testType);
+  return {
+    ...receipt, diagnosticRuleVersion, testType, resultScope: RESULT_SCOPE_BY_TEST_TYPE[testType],
+    fullAuthEligible: false, notProductionAuth: true, fullLivenessChainCompleted: isIdentity || testType === B1,
+    failureCategory: 'NONE', sampleMode: 'SYNTHETIC_FIXTURE', versions: EXPECTED_VERSIONS.SYNTHETIC_FIXTURE,
+    ...(isIdentity ? {
+      identityOutcome: testType === C1 ? 'ENROLL_SUCCESS' : identityOutcome,
+      identityComparisonStatus: testType === C1 ? 'NOT_RUN' : 'RAN', templateId: '1'.repeat(32),
+    } : {}),
+  };
+}
+
+function summarizeScope(testType, receipt, diagnosticRuleVersion = DIAGNOSTIC_RULE_POSE) {
+  return summarizeExploratoryTrial({ trialId: randomUUID(), number: 1, testType, action: testType === B2 ? 'NONE' : 'TURN_LEFT',
+    module: testType === A ? CONSOLE_MODULES.POSE_CAPTURE : [C1, C2].includes(testType) ? CONSOLE_MODULES.ENROLL_VERIFY : CONSOLE_MODULES.LIVENESS,
+    diagnosticRuleVersion, httpStatus: 200, receipt });
+}
+
+test('P2-F-R03: a genuine pose disagreement remains an independent warning in B1/B3/C1/C2', () => {
+  for (const [testType, identityOutcome] of [[B1], [B3], [C1], [C2, 'MATCH'], [C2, 'NO_MATCH']]) {
+    for (const field of ['stageClassMatches', 'directionSignMatches']) {
+      const receipt = scopedReceipt(testType, DIAGNOSTIC_RULE_POSE, identityOutcome);
+      receipt.sameFrameComparison.frames[2][field] = false;
+      const result = summarizeScope(testType, receipt);
+      assert.equal(result.overallResult, identityOutcome === 'NO_MATCH' ? 'REJECT' : 'PASS');
+      assert.equal(result.backendGateOutcome, 'PASS');
+      assert.equal(result.fullLivenessChainCompleted, testType !== B3);
+      assert.equal(result.failureCategory, 'NONE');
+      assert.equal(result.poseDiagnostic.hasWarning, true);
+      assert.equal(result.poseDiagnostic.stageClassStatus, field === 'stageClassMatches' ? 'WARNING' : 'MATCH');
+      assert.equal(result.poseDiagnostic.directionSignStatus, field === 'directionSignMatches' ? 'WARNING' : 'MATCH');
+      if (testType === C1) assert.equal(result.identityOutcome, 'ENROLL_SUCCESS');
+      if (testType === C2) {
+        assert.equal(result.identityComparisonStatus, 'RAN');
+        assert.equal(result.identityOutcome, identityOutcome);
+        if (identityOutcome === 'NO_MATCH') assert.equal(result.outcome, 'NO_MATCH');
+      }
+    }
+  }
+});
+
+test('P2-F-R03: A and strict mode still block pose disagreement; B2 still compares only face counts', () => {
+  for (const [type, version, expectedOutcome] of [[A, DIAGNOSTIC_RULE_POSE, 'SAME_FRAME_DISAGREEMENT'],
+    [B1, DIAGNOSTIC_RULE_STRICT, 'SAME_FRAME_DISAGREEMENT'], [B3, DIAGNOSTIC_RULE_STRICT, 'SAME_FRAME_DISAGREEMENT'],
+    [B2, DIAGNOSTIC_RULE_POSE, 'PASS']]) {
+    const receipt = scopedReceipt(type, version);
+    receipt.sameFrameComparison.frames[1].directionSignMatches = false;
+    const result = summarizeScope(type, receipt, version);
+    assert.equal(result.outcome, expectedOutcome);
+    assert.equal(result.backendGateOutcome, 'PASS');
+    assert.equal(result.poseDiagnostic.hasWarning, false);
+  }
+  const faceMismatch = scopedReceipt(B1);
+  Object.assign(faceMismatch.sameFrameComparison.frames[0], { clientFaceCount: 0, faceCountMatches: false });
+  assert.equal(summarizeScope(B1, faceMismatch).outcome, 'SAME_FRAME_DISAGREEMENT');
+  const strictIdentity = scopedReceipt(C2, DIAGNOSTIC_RULE_STRICT);
+  Object.assign(strictIdentity, { templateId: null, identityComparisonStatus: 'NOT_RUN', identityOutcome: 'UNKNOWN_RESULT',
+    failureCategory: 'SAME_FRAME_DISAGREEMENT' });
+  strictIdentity.sameFrameComparison.frames[1].directionSignMatches = false;
+  assert.equal(summarizeScope(C2, strictIdentity, DIAGNOSTIC_RULE_STRICT).outcome, 'SAME_FRAME_DISAGREEMENT');
+  assert.equal(summarizeScope(A, { ...passingReceipt(), sameFrameComparison: null }).outcome, 'SAME_FRAME_DISAGREEMENT');
+});
+
+test('P2-F-R03: incomplete or forged decisions are protocol errors, never pose warnings or comparisons', () => {
+  const mutations = [
+    (r) => { delete r.diagnosticRuleVersion; }, (r) => { r.diagnosticRuleVersion = DIAGNOSTIC_RULE_STRICT; },
+    (r) => { r.sameFrameComparison.frames.pop(); }, (r) => { r.sameFrameComparison.frames[1].frameIndex = 0; },
+    (r) => { r.sameFrameComparison.frames[0].stageClassMatches = null; },
+    (r) => { r.sameFrameComparison.frames[0].directionSignMatches = null; },
+    (r) => { r.sameFrameComparison.frames[0].faceCountMatches = 1; },
+    (r) => { r.gates.quality.totalFrameCount = 5; }, (r) => { r.identityOutcome = 'FABRICATED'; },
+    (r) => { r.sameFrameComparison.frames[0].serviceFaceCount = 2; },
+    (r) => { r.publicErrorCode = 'LIVENESS_FAILED'; },
+    (r) => { r.gates.quality.validFrameCount = 0; }, (r) => { r.gates.directionAndAction.reverseTurnDetected = true; },
+    (r) => { r.gates.continuity.geometryContinuityPassed = false; }, (r) => { r.gates.passivePad.fusion.passedCount = 0; },
+  ];
+  for (const change of mutations) {
+    const receipt = scopedReceipt(C2);
+    change(receipt);
+    const result = summarizeScope(C2, receipt);
+    assert.equal(result.overallResult, 'UNKNOWN_RESULT');
+    assert.equal(result.outcome, 'PROTOCOL_ERROR');
+    assert.equal(result.identityComparisonStatus, 'NOT_RUN');
+    assert.equal(result.poseDiagnostic.hasWarning, false);
+  }
+  for (const type of [B1, B3]) {
+    const receipt = scopedReceipt(type);
+    delete receipt.sameFrameComparison.frames[0].directionSignMatches;
+    assert.equal(summarizeScope(type, receipt).outcome, 'PROTOCOL_ERROR');
+    const fabricatedFaceCount = scopedReceipt(type);
+    fabricatedFaceCount.sameFrameComparison.frames[0].serviceFaceCount = 2;
+    assert.equal(summarizeScope(type, fabricatedFaceCount).outcome, 'PROTOCOL_ERROR');
+    const contradictory = scopedReceipt(type);
+    if (type === B1) contradictory.publicErrorCode = 'LIVENESS_FAILED';
+    else delete contradictory.gates.passivePad.notApplicable;
+    assert.equal(summarizeScope(type, contradictory).outcome, 'PROTOCOL_ERROR');
+  }
+});
+
+test('P2-F-R03: evidence is versioned; mixed rule rates are suppressed and legacy outcomes are not rejudged', async () => {
+  const ledger = [];
+  const run = createExploratoryRun(async row => ledger.push(row), { diagnosticRuleVersion: DIAGNOSTIC_RULE_POSE });
+  const trial = await run.startTrial(page, 'TURN_LEFT', CONSOLE_MODULES.ENROLL_VERIFY, C2);
+  await run.beginSubmit(page, trial, 'TURN_LEFT', C2);
+  const receipt = scopedReceipt(C2, DIAGNOSTIC_RULE_POSE, 'NO_MATCH');
+  receipt.sameFrameComparison.frames[0].stageClassMatches = false;
+  const result = await run.completeTrial(trial, 200, receipt);
+  await run.closeSession(page);
+  assert.equal(run.meta.diagnosticRuleVersion, DIAGNOSTIC_RULE_POSE);
+  assert.equal(result.identityOutcome, 'NO_MATCH');
+  assert.deepEqual(ledger.map((row) => [row.kind, row.diagnosticRuleVersion]),
+    ['CAPTURE_STARTED', 'TRIAL_STARTED', 'TRIAL', 'SESSION_CLOSED'].map((kind) => [kind, DIAGNOSTIC_RULE_POSE]));
+  const legacy = Object.freeze({ testType: C2, overallResult: 'REJECT', outcome: 'SAME_FRAME_DISAGREEMENT', submitted: true });
+  const match = summarizeScope(C2, scopedReceipt(C2, DIAGNOSTIC_RULE_STRICT), DIAGNOSTIC_RULE_STRICT);
+  const malformed = summarizeScope(C2, { ...receipt, diagnosticRuleVersion: null });
+  const unresolved = { ...malformed, outcome: 'UNKNOWN_RESULT' };
+  const trials = [legacy, result, match, malformed, unresolved];
+  const stats = computeWorkbenchStats(trials);
+  assert.equal(stats.decidedPassRate, null);
+  assert.equal(stats.overallSuccessRatio, null);
+  assert.equal(stats.identityStats.verifyMatchRate, null);
+  assert.equal(stats.mixedDiagnosticRuleVersions, true);
+  assert.equal(stats.poseDiagnosticWarningCount, 1);
+  assert.equal(stats.stageClassDisagreementCount, 1);
+  assert.equal(stats.directionSignDisagreementCount, 0);
+  assert.equal(stats.sameFrameDisagreementCount, 1);
+  assert.equal(stats.gateFailedCount, 0);
+  assert.equal(stats.protocolErrorCount, 1);
+  assert.equal(stats.identityNoMatchCount, 1);
+  assert.equal(stats.unresolvedUnknownResultCount, 1);
+  assert.equal(stats.byDiagnosticRuleVersion[DIAGNOSTIC_RULE_POSE].identityStats.verifyMatchRate, 0);
+  assert.equal(stats.byDiagnosticRuleVersion[DIAGNOSTIC_RULE_STRICT].identityStats.verifyMatchRate, 1);
+  assert.equal(stats.byDiagnosticRuleVersion[LEGACY_DIAGNOSTIC_RULE].sameFrameDisagreementCount, 1);
+  const exported = JSON.parse(formatSanitizedExport(run.meta, trials, 'json'));
+  assert.equal(exported.trials[0].diagnosticRuleVersion, LEGACY_DIAGNOSTIC_RULE);
+  assert.equal(exported.trials[0].outcome, legacy.outcome);
+  assert.equal('diagnosticRuleVersion' in legacy, false);
+  const csv = formatSanitizedExport(run.meta, trials, 'csv');
+  assert.match(csv, /diagnosticRuleVersion,backendGateOutcome,poseDiagnosticWarning/u);
+  assert.match(csv, /p2-f-r03-pose-diagnostic-v1,PASS,true,WARNING,MATCH,1,0/u);
+  assert.doesNotMatch(JSON.stringify(exported), /clientFaceCount|directionSignMatches|similarity|rawPose/u);
+});
 
 test('physical left is image right without changing original observations', () => {
   assert.equal(imageYawForSyntheticAction('TURN_LEFT'), 45);
@@ -122,8 +285,10 @@ async function withCameraBridge(check) {
   const upstream = createServer(async (req, res) => {
     for await (const _chunk of req) { /* synthetic fixture, never retain request bytes */ }
     requests.push(req.url);
-    const reply = passingReceipt();
-    reply.gates.directionAndAction.yawRatioMin = -0.317;
+    const reply = req.url === '/diag/v1/health' ? {
+      status: 'UP', mode: 'ISOLATED_MODELS', diagnosticRuleVersion: DIAGNOSTIC_RULE_STRICT,
+    } : passingReceipt();
+    if (reply.gates) reply.gates.directionAndAction.yawRatioMin = -0.317;
     res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(reply));
   });
   let bridge;

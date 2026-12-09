@@ -5,6 +5,7 @@ import { createServer, request } from 'node:http';
 import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import {
@@ -15,7 +16,8 @@ import {
   normalizeRunMode,
   summarizeExploratoryTrial,
 } from './diag-evidence.mjs';
-import { EXPECTED_VERSIONS, computeWorkbenchStats, formatSanitizedExport } from './diag-stats.mjs';
+import { DIAGNOSTIC_RULE_POSE, DIAGNOSTIC_RULE_STRICT, EXPECTED_VERSIONS, computeWorkbenchStats,
+  formatSanitizedExport } from './diag-stats.mjs';
 import { startDiagnosticsBridge } from './diag-bridge-server.mjs';
 import { formatDiagnosticFailure } from './diag-ui.mjs';
 
@@ -41,6 +43,8 @@ function makeReceipt({ pass = true, errorCode = null, directionMatch = true } = 
     sameFrameComparison: {
       frames: Array.from({ length: 6 }, (_, frameIndex) => ({
         frameIndex,
+        clientFaceCount: 1,
+        serviceFaceCount: 1,
         faceCountMatches: true,
         stageClassMatches: pass,
         directionSignMatches: directionMatch,
@@ -82,6 +86,7 @@ function makeBReceipt(testType, options) {
     notProductionAuth: true,
     failureCategory: receipt.overallStatus === 'PASS' ? 'NONE' : 'ACTION_NOT_COMPLETED',
     sampleMode: 'SYNTHETIC_FIXTURE',
+    diagnosticRuleVersion: DIAGNOSTIC_RULE_STRICT,
     versions: { ...EXPECTED_VERSIONS.SYNTHETIC_FIXTURE },
   };
 }
@@ -119,6 +124,7 @@ function makeCReceipt(type, outcome) {
     notProductionAuth: true,
     fullLivenessChainCompleted: gatesPassed,
     failureCategory: gatesPassed ? 'NONE' : livenessRejected ? 'REVERSE_TURN' : outcome,
+    diagnosticRuleVersion: DIAGNOSTIC_RULE_STRICT,
     versions: { ...EXPECTED_VERSIONS.SYNTHETIC_FIXTURE },
     sampleMode: 'SYNTHETIC_FIXTURE',
     identityOutcome: outcome,
@@ -192,20 +198,27 @@ function sendShutdown(pipeName) {
   return { pipe, receipt };
 }
 
-async function withExploratoryBridge({ responder, options = {}, healthStatus = () => 200 }, check) {
+async function withExploratoryBridge({ responder, options = {}, healthStatus = () => 200, healthHeaders = {},
+  healthRuleVersion = () => options.diagnosticRuleVersion ?? DIAGNOSTIC_RULE_STRICT,
+  observeRequest, observeConnection,
+}, check) {
   const root = await mkdtemp(join(tmpdir(), 'p2-d4-exploratory-test-'));
   const previous = process.env.LOCALAPPDATA;
   process.env.LOCALAPPDATA = root;
   const requests = [];
+  const token = randomBytes(32).toString('base64url');
   const upstream = createServer(async (req, res) => {
+    observeRequest?.(req);
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const buf = Buffer.concat(chunks);
     requests.push({ method: req.method, url: req.url, bytes: buf.length });
     if (req.url === '/diag/v1/health') {
-      res.writeHead(healthStatus(), { 'content-type': 'application/json' }).end(JSON.stringify({
+      assert.equal(req.headers['x-face-diag-token'], token);
+      res.writeHead(healthStatus(), { 'content-type': 'application/json', ...healthHeaders }).end(JSON.stringify({
         status: 'UP',
         mode: options.allowCamera ? 'ISOLATED_MODELS' : 'SYNTHETIC_FIXTURE',
+        diagnosticRuleVersion: await healthRuleVersion(),
       }));
       return;
     }
@@ -219,11 +232,11 @@ async function withExploratoryBridge({ responder, options = {}, healthStatus = (
     }
     res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(makeReceipt({ pass: true })));
   });
+  if (observeConnection) upstream.on('connection', observeConnection);
 
   let bridge;
   try {
     await new Promise((done, reject) => { upstream.once('error', reject); upstream.listen(0, '127.0.0.1', done); });
-    const token = randomBytes(32).toString('base64url');
     bridge = await startDiagnosticsBridge({
       port: 0,
       upstream: `http://127.0.0.1:${upstream.address().port}`,
@@ -239,10 +252,11 @@ async function withExploratoryBridge({ responder, options = {}, healthStatus = (
     });
     const submit = (page, trialId, action, {
       testType = null, livenessRoute = !!testType, frameCount = testType === B2 ? 3 : 6, summary = null,
-      captureMs = '1200', reviewMs = '140',
-    } = {}) => fetch(
-      `${bridge.origin}/bridge/diag/${livenessRoute ? 'liveness/' : ''}analyze`,
-      {
+      captureMs = '1200', reviewMs = '140', headers = {}, query = '', extra = {},
+    } = {}) => {
+      const body = makeUploadBody(action, frameCount, { testType, summary });
+      for (const [key, value] of Object.entries(extra)) body.append(key, value);
+      return fetch(`${bridge.origin}/bridge/diag/${livenessRoute ? 'liveness/' : ''}analyze${query}`, {
         method: 'POST',
         headers: {
           Origin: bridge.origin,
@@ -250,10 +264,11 @@ async function withExploratoryBridge({ responder, options = {}, healthStatus = (
           'X-D4-Trial-Id': trialId,
           'X-D4-Capture-Ms': captureMs,
           'X-D4-Review-Ms': reviewMs,
+          ...headers,
         },
-        body: makeUploadBody(action, frameCount, { testType, summary }),
-      },
-    );
+        body,
+      });
+    };
     const readLedger = async (evidenceId = bridge.evidenceId) => {
       assert(evidenceId.startsWith('exploratory/p2-d4-exploratory-'));
       const fullPath = join(root, 'yixun', 'p2-d4-evidence', evidenceId);
@@ -675,7 +690,9 @@ test('Module B binds test type, action, sample and frame counts, writes a start 
     assert.equal(workbench.stats.decidedPassRate, null);
     assert.equal(workbench.stats.bySampleCategory.SYNTHETIC_FIXTURE.overallSuccessRatio, null);
     assert.equal(workbench.stats.byTestType[B2].decidedPassRate, 1);
-    assert.equal(requests.length, 3);
+    assert.deepEqual(requests.map(({ url }) => url), Array.from({ length: 3 }, () => [
+      '/diag/v1/health', '/diag/v1/liveness/analyze',
+    ]).flat());
 
     const exportedJson = await (await fetch(`${bridge.origin}/bridge/workbench/export?format=json`)).text();
     const exportedCsv = await (await fetch(`${bridge.origin}/bridge/workbench/export?format=csv`)).text();
@@ -712,6 +729,11 @@ test('Module B scoped outcomes reject missing applicable gates or mismatched fra
   const missingScopeGate = makeBReceipt(B3);
   delete missingScopeGate.gates.passivePad.notApplicable;
   assert.equal(summarize(B3, missingScopeGate).outcome, 'GATE_FAILED');
+  for (const type of [B1, B3]) {
+    const malformed = makeBReceipt(type);
+    malformed.sameFrameComparison.frames[2].frameIndex = 1;
+    assert.equal(summarize(type, malformed).outcome, 'PROTOCOL_ERROR');
+  }
 
   const rejected = summarize(B3, makeBReceipt(B3, { pass: false }), 422);
   assert.equal(rejected.kind, 'TRIAL');
@@ -831,7 +853,9 @@ test('Module B R02 shares upstream occupancy and recovery with A after a B2 subm
       .map(({ kind, testType, overallResult }) => [kind, testType, overallResult]), [
       ['TRIAL_INTERRUPTED', B2, 'UNKNOWN_RESULT'], ['TRIAL', 'A_POSE_CAPTURE', 'PASS'],
     ]);
-    assert.deepEqual(requests.map((r) => r.url), ['/diag/v1/liveness/analyze', '/diag/v1/health', '/diag/v1/analyze']);
+    assert.deepEqual(requests.map((r) => r.url), [
+      '/diag/v1/health', '/diag/v1/liveness/analyze', '/diag/v1/health', '/diag/v1/analyze',
+    ]);
   });
 });
 
@@ -861,6 +885,366 @@ test('Module B rejects continuous scores and vectors at the browser boundary and
     assert(interrupted.every((row) => row.testType === B2 && row.failureCategory === 'INTERNAL_ERROR'
       && row.outcome === 'PROTOCOL_ERROR' && row.overallResult === 'UNKNOWN_RESULT'));
     assert.doesNotMatch(raw, /scores|probabilities|rawLogits|featureVector/u);
+  });
+});
+
+test('P2-F-R03: the Bridge rule is fixed at startup and browser headers, query and multipart fields cannot select it', async () => {
+  const token = randomBytes(32).toString('base64url');
+  for (const options of [
+    { diagnosticRuleVersion: DIAGNOSTIC_RULE_POSE },
+    { mode: 'exploratory', diagnosticRuleVersion: 'unknown-v1' },
+    { mode: 'exploratory', diagnosticRuleVersion: null },
+  ]) {
+    await assert.rejects(startDiagnosticsBridge({ port: 0, token, ...options }), /D4_INVALID_OPTIONS/u);
+  }
+  await withExploratoryBridge({
+    responder: async (req, res, body) => {
+      assert.equal(req.url, '/diag/v1/liveness/analyze');
+      assert.equal(req.headers['x-diagnostic-rule-version'], undefined);
+      const parts = await new Response(body, {
+        headers: { 'content-type': req.headers['content-type'] },
+      }).formData();
+      assert.equal(parts.get('diagnosticRuleVersion'), null);
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(makeBReceipt(B2)));
+    },
+  }, async ({ bridge, control, submit, requests }) => {
+    const query = `?diagnosticRuleVersion=${DIAGNOSTIC_RULE_POSE}`;
+    const headers = { 'X-Diagnostic-Rule-Version': DIAGNOSTIC_RULE_POSE };
+    const config = await (await fetch(`${bridge.origin}/bridge/config${query}`, { headers })).json();
+    assert.equal(config.diagnosticRuleVersion, DIAGNOSTIC_RULE_STRICT);
+    const page = randomUUID();
+    assert.equal((await control('page', page)).status, 200);
+    const { workbench: { activeTrial } } = await (await control('trial/start', page, bStartHeaders(B2, 'NONE'))).json();
+    const attempt = (extra) => submit(page, activeTrial.trialId, 'NONE', { testType: B2, headers, query, extra });
+    const rejected = await attempt({ diagnosticRuleVersion: DIAGNOSTIC_RULE_POSE });
+    assert.equal(rejected.status, 400);
+    assert.equal((await rejected.json()).publicErrorCode, 'INVALID_REQUEST');
+    assert.equal(requests.length, 0);
+    const accepted = await attempt();
+    assert.equal(accepted.status, 200);
+    assert.equal((await accepted.json()).diagnosticRuleVersion, DIAGNOSTIC_RULE_STRICT);
+    assert.deepEqual(requests.map(({ method, url }) => [method, url]), [
+      ['GET', '/diag/v1/health'], ['POST', '/diag/v1/liveness/analyze'],
+    ]);
+  });
+});
+
+test('P2-F-R03: missing or mismatched health rule blocks B and C images and cannot clear recovery', async () => {
+  let healthVersion;
+  await withExploratoryBridge({
+    options: { diagnosticRuleVersion: DIAGNOSTIC_RULE_POSE },
+    healthRuleVersion: () => healthVersion,
+    responder: async (_req, res) => {
+      res.writeHead(500, { 'content-type': 'application/json' }).end('{"unexpectedPost":true}');
+    },
+  }, async ({ bridge, config, control, submit, requests, readLedger }) => {
+    const page = randomUUID();
+    const health = () => fetch(`${bridge.origin}/bridge/diag/health`);
+    assert.equal((await config()).diagnosticRuleVersion, DIAGNOSTIC_RULE_POSE);
+    const resume = await (await fetch(`${bridge.origin}/bridge/config?view=browser-resume`)).json();
+    assert.equal(resume.browserResume, 'UNAVAILABLE');
+    assert.equal(resume.publicErrorCode, 'DIAGNOSTIC_RULE_VERSION_MISMATCH');
+    assert.equal((await control('page', page)).status, 200);
+    const types = [[B1, 'TURN_LEFT'], [B2, 'NONE'], [B3, 'TURN_RIGHT'], [C1, 'TURN_LEFT'], [C2, 'TURN_RIGHT']];
+    let expectedCount = 0;
+    for (const [type, action] of types) {
+      const identity = [C1, C2].includes(type);
+      for (const ruleVersion of [undefined, DIAGNOSTIC_RULE_STRICT]) {
+        healthVersion = ruleVersion;
+        const started = await control('trial/start', page, identity ? cStartHeaders(type, action) : bStartHeaders(type, action));
+        assert.equal(started.status, 200);
+        const { workbench: { activeTrial } } = await started.json();
+        const result = identity ? await identitySubmit(bridge, page, activeTrial, type === C1 ? { replace: 'false' } : {})
+          : await submit(page, activeTrial.trialId, action, { testType: type });
+        assert.equal(result.status, 502);
+        assert.deepEqual(await result.json(), { overallStatus: 'REJECT', publicErrorCode: 'UPSTREAM_PROTOCOL_ERROR' });
+        expectedCount++;
+        const failedHealth = await health();
+        assert.equal(failedHealth.status, 502);
+        const failed = await failedHealth.json();
+        assert.equal(failed.publicErrorCode, 'DIAGNOSTIC_RULE_VERSION_MISMATCH');
+        assert.equal(failed.status, undefined);
+        assert.equal(failed.recoveryRequired, true);
+        assert.equal(failed.remoteCompletionUnverified, false);
+        assert.equal((await config()).upstreamGate.lastFaultCode, 'UPSTREAM_PROTOCOL_ERROR');
+        healthVersion = DIAGNOSTIC_RULE_POSE;
+        const recovered = await health();
+        assert.equal(recovered.status, 200);
+        const { status, diagnosticRuleVersion, recoveryRequired } = await recovered.json();
+        assert.deepEqual({ status, diagnosticRuleVersion, recoveryRequired }, {
+          status: 'UP', diagnosticRuleVersion: DIAGNOSTIC_RULE_POSE, recoveryRequired: false,
+        });
+      }
+    }
+    assert.equal(requests.length, 1 + 3 * expectedCount);
+    assert(requests.every(({ method, url, bytes }) => method === 'GET' && url === '/diag/v1/health' && bytes === 0));
+    const { rows } = await readLedger();
+    const failures = rows.filter(({ kind }) => kind === 'TRIAL_INTERRUPTED');
+    assert.equal(failures.length, expectedCount);
+    assert(failures.every(({ outcome, stopReason }) => outcome === 'PROTOCOL_ERROR' && stopReason === 'UPSTREAM_PROTOCOL_ERROR'));
+  });
+});
+
+test('P2-F-R03: older matching health does not clear recovery after a newer rule mismatch', async () => {
+  let entered;
+  let release;
+  let count = 0;
+  const firstHealthEntered = new Promise((resolve) => { entered = resolve; });
+  const firstHealthMayFinish = new Promise((resolve) => { release = resolve; });
+  await withExploratoryBridge({
+    options: { diagnosticRuleVersion: DIAGNOSTIC_RULE_POSE },
+    healthRuleVersion: async () => {
+      switch (++count) {
+        case 1: entered(); await firstHealthMayFinish; return DIAGNOSTIC_RULE_POSE;
+        case 2: return DIAGNOSTIC_RULE_STRICT;
+        default: return DIAGNOSTIC_RULE_POSE;
+      }
+    },
+  }, async ({ bridge, config, control, submit, requests }) => {
+    const page = randomUUID();
+    assert.equal((await control('page', page)).status, 200);
+    const start = await control('trial/start', page, bStartHeaders(B2, 'NONE'));
+    assert.equal(start.status, 200);
+    const { workbench: { activeTrial } } = await start.json();
+    const health = () => fetch(`${bridge.origin}/bridge/diag/health`);
+    const stale = health();
+    try {
+      await firstHealthEntered;
+      const failed = await submit(page, activeTrial.trialId, 'NONE', { testType: B2 });
+      assert.equal(failed.status, 502);
+      assert.equal((await failed.json()).publicErrorCode, 'UPSTREAM_PROTOCOL_ERROR');
+      assert.equal((await config()).upstreamGate.recoveryRequired, true);
+    } finally { release(); }
+    const older = await stale;
+    assert.equal(older.status, 200);
+    assert.equal((await older.json()).recoveryRequired, true);
+    assert.equal((await config()).upstreamGate.lastFaultCode, 'UPSTREAM_PROTOCOL_ERROR');
+    assert.equal((await (await health()).json()).recoveryRequired, false);
+    assert(requests.every(({ method, bytes }) => method === 'GET' && bytes === 0));
+  });
+});
+
+test('P2-F-R03: C1 completes multipart serialization before health and dispatches on that keep-alive connection', async () => {
+  const steps = [];
+  const upstreamRequests = [];
+  let posted;
+  await withExploratoryBridge({
+    options: { diagnosticRuleVersion: DIAGNOSTIC_RULE_POSE, sessionTtlMs: 300_000 },
+    healthHeaders: { Connection: 'keep-alive' },
+    healthRuleVersion: async () => {
+      await delay(15);
+      return DIAGNOSTIC_RULE_POSE;
+    },
+    observeRequest: (req) => {
+      steps.push(`${req.method} ${req.url}`);
+      upstreamRequests.push(req);
+    },
+    responder: async (req, res, body) => {
+      if (req.url === `${IDENTITY_UPSTREAM}/clear`) {
+        res.writeHead(200, { 'content-type': 'application/json' }).end('{"status":"NO_TEMPLATE"}');
+        return;
+      }
+      posted = await new Response(body, { headers: { 'content-type': req.headers['content-type'] } }).formData();
+      const receipt = { ...makeCReceipt(C1, 'ENROLL_SUCCESS'), diagnosticRuleVersion: DIAGNOSTIC_RULE_POSE };
+      receipt.gates.alignmentAndEmbedding.embeddingGenerated = true;
+      Object.assign(receipt.gates.passivePad, { allEligiblePassed: true,
+        fusion: { status: 'PASS', evaluatedCount: 6, passedCount: 6 } });
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(receipt));
+    },
+  }, async ({ bridge, control, token }) => {
+    const page = randomUUID();
+    const attached = await control('page', page);
+    assert.equal(attached.status, 200);
+    const { workbench: { sessionId } } = await attached.json();
+    const started = await control('trial/start', page, cStartHeaders(C1));
+    assert.equal(started.status, 200);
+    const { workbench: { activeTrial } } = await started.json();
+    // Only delay the Bridge's own multipart Request; the browser submit has a different URL.
+    const NativeRequest = globalThis.Request;
+    globalThis.Request = class extends NativeRequest {
+      async arrayBuffer() {
+        if (this.url !== `${bridge.origin}/` || this.method !== 'POST' ||
+          !this.headers.get('content-type')?.startsWith('multipart/form-data;')) return super.arrayBuffer();
+        steps.push('serialization entered');
+        await delay(20);
+        const bytes = await super.arrayBuffer();
+        steps.push('serialization completed');
+        return bytes;
+      }
+    };
+    let result;
+    try { result = await identitySubmit(bridge, page, activeTrial, { replace: 'false' }); }
+    finally { globalThis.Request = NativeRequest; }
+
+    assert.deepEqual(steps, [
+      'serialization entered', 'serialization completed', 'GET /diag/v1/health', `POST ${IDENTITY_UPSTREAM}/enroll`,
+    ]);
+    const receipt = await result.json();
+    assert.equal(result.status, 200, receipt.publicErrorCode ?? 'enrollment must complete');
+    assert.equal(receipt.diagnosticRuleVersion, DIAGNOSTIC_RULE_POSE);
+    assert.equal(receipt.workbenchTrial.identityOutcome, 'ENROLL_SUCCESS');
+    assert.equal(upstreamRequests[1].socket, upstreamRequests[0].socket);
+    assert.equal(upstreamRequests[1].headers['x-face-diag-token'], token);
+    assert.equal(upstreamRequests[1].headers['x-d4-page'], undefined);
+    assert.equal(upstreamRequests[1].headers['x-d4-replace-existing'], undefined);
+    assert.deepEqual(posted.getAll('sessionId'), [sessionId]);
+    assert.deepEqual(posted.getAll('replaceExisting'), ['false']);
+    assert.deepEqual(posted.getAll('expectedAction'), [activeTrial.action]);
+    assert.equal(posted.get('diagnosticRuleVersion'), null);
+    const ttl = posted.getAll('sessionRemainingTtlSec');
+    assert.equal(ttl.length, 1);
+    assert.match(ttl[0], /^\d+$/u);
+    assert(Number(ttl[0]) > 0 && Number(ttl[0]) <= 279);
+    const frames = posted.getAll('frames');
+    assert.equal(frames.length, 6);
+    for (const frame of frames) assert.deepEqual(Buffer.from(await frame.arrayBuffer()), Buffer.from([255, 216, 255, 217]));
+  });
+});
+
+test('P2-F-R03: closing the C1 preflight connection prevents POST headers and frames on any connection', async () => {
+  const upstreamRequests = [];
+  const received = new Map();
+  await withExploratoryBridge({
+    options: { diagnosticRuleVersion: DIAGNOSTIC_RULE_POSE },
+    healthHeaders: { Connection: 'close' },
+    observeRequest: (req) => upstreamRequests.push(req),
+    observeConnection: (socket) => {
+      const chunks = [];
+      received.set(socket, chunks);
+      socket.on('data', (chunk) => chunks.push(chunk));
+    },
+    responder: async (_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+        ...makeCReceipt(C1, 'ENROLL_SUCCESS'), diagnosticRuleVersion: DIAGNOSTIC_RULE_POSE,
+      }));
+    },
+  }, async ({ bridge, config, control, requests }) => {
+    const page = randomUUID();
+    assert.equal((await control('page', page)).status, 200);
+    const started = await control('trial/start', page, cStartHeaders(C1));
+    assert.equal(started.status, 200);
+    const { workbench: { activeTrial } } = await started.json();
+    const result = await identitySubmit(bridge, page, activeTrial, { replace: 'false' });
+    assert.equal(result.status, 502);
+    assert.deepEqual(await result.json(), { overallStatus: 'REJECT', publicErrorCode: 'UPSTREAM_PROTOCOL_ERROR' });
+    const { upstreamGate, workbench } = await config();
+    assert.equal(upstreamGate.recoveryRequired, true);
+    assert.equal(upstreamGate.remoteCompletionUnverified, false);
+    assert.equal(workbench.trials.at(-1).outcome, 'PROTOCOL_ERROR');
+    assert.deepEqual(requests, [{ method: 'GET', url: '/diag/v1/health', bytes: 0 }]);
+  });
+  assert.deepEqual(upstreamRequests.map(({ method, url }) => [method, url]), [['GET', '/diag/v1/health']]);
+  for (const [socket, chunks] of received) {
+    const bytes = Buffer.concat(chunks);
+    if (socket === upstreamRequests[0].socket) {
+      const endOfHeaders = bytes.indexOf('\r\n\r\n');
+      assert(endOfHeaders >= 0);
+      assert.equal(bytes.length, endOfHeaders + 4, 'only the health request headers may reach its socket');
+    } else assert.equal(bytes.length, 0, 'no HTTP bytes may reach a replacement connection');
+  }
+});
+
+test('P2-F-R03: matching pose-rule health and receipt permit B2 while legacy A keeps strict comparison', async () => {
+  await withExploratoryBridge({
+    options: { diagnosticRuleVersion: DIAGNOSTIC_RULE_POSE },
+    responder: async (req, res) => {
+      const receipt = req.url === '/diag/v1/liveness/analyze'
+        ? { ...makeBReceipt(B2, { directionMatch: false }), diagnosticRuleVersion: DIAGNOSTIC_RULE_POSE }
+        : makeReceipt({ directionMatch: false });
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(receipt));
+    },
+  }, async ({ config, control, submit, requests }) => {
+    const page = randomUUID();
+    assert.equal((await config()).diagnosticRuleVersion, DIAGNOSTIC_RULE_POSE);
+    assert.equal((await control('page', page)).status, 200);
+    const { workbench: { activeTrial: b } } = await (await control('trial/start', page, bStartHeaders(B2, 'NONE'))).json();
+    const pad = await (await submit(page, b.trialId, 'NONE', { testType: B2 })).json();
+    assert.equal(pad.diagnosticRuleVersion, DIAGNOSTIC_RULE_POSE);
+    assert.equal(pad.workbenchTrial.outcome, 'PASS');
+    const { workbench: { activeTrial: a } } = await (await control('trial/start', page, { 'X-D4-Action': 'TURN_LEFT' })).json();
+    const legacy = await (await submit(page, a.trialId, 'TURN_LEFT')).json();
+    assert.equal(legacy.diagnosticRuleVersion, undefined);
+    assert.equal(legacy.workbenchTrial.outcome, 'SAME_FRAME_DISAGREEMENT');
+    assert.deepEqual(requests.map(({ url }) => url), ['/diag/v1/health', '/diag/v1/liveness/analyze', '/diag/v1/analyze']);
+  });
+});
+
+test('P2-F-R03: a mismatched or missing B/C analysis rule never exposes the structured upstream result', async () => {
+  const cases = [
+    [200, { ...makeBReceipt(B1), diagnosticRuleVersion: DIAGNOSTIC_RULE_POSE }],
+    [422, { ...makeBReceipt(B3, { pass: false }), diagnosticRuleVersion: undefined }],
+    [200, { ...makeCReceipt(C1, 'ENROLL_SUCCESS'), diagnosticRuleVersion: undefined }],
+    [503, { ...makeCReceipt(C2, 'SERVICE_UNAVAILABLE'), publicErrorCode: 'SERVICE_NOT_READY',
+      diagnosticRuleVersion: 'unsafe/body/version/v9' }],
+    [500, { ...makeCReceipt(C2, 'UNKNOWN_RESULT'), publicErrorCode: 'INTERNAL_ERROR',
+      failureCategory: 'UPSTREAM_PROTOCOL_ERROR' }],
+  ];
+  let index = 0;
+  await withExploratoryBridge({
+    responder: async (req, res) => {
+      if (req.url === `${IDENTITY_UPSTREAM}/clear`) {
+        res.writeHead(200, { 'content-type': 'application/json' }).end('{"status":"NO_TEMPLATE"}');
+        return;
+      }
+      const [status, receipt] = cases[index++];
+      res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(receipt));
+    },
+  }, async ({ bridge, config, control, submit, requests, readLedger }) => {
+    const page = randomUUID();
+    assert.equal((await control('page', page)).status, 200);
+    for (const [, receipt] of cases) {
+      const type = receipt.testType;
+      const identity = [C1, C2].includes(type);
+      const started = await control('trial/start', page, identity ? cStartHeaders(type) : bStartHeaders(type, 'TURN_LEFT'));
+      assert.equal(started.status, 200);
+      const { workbench: { activeTrial } } = await started.json();
+      const result = identity ? await identitySubmit(bridge, page, activeTrial, type === C1 ? { replace: 'false' } : {})
+        : await submit(page, activeTrial.trialId, 'TURN_LEFT', { testType: type });
+      assert.equal(result.status, 502);
+      assert.deepEqual(await result.json(), { overallStatus: 'REJECT', publicErrorCode: 'UPSTREAM_PROTOCOL_ERROR' });
+      const { workbench, upstreamGate } = await config();
+      assert.equal(upstreamGate.recoveryRequired, true);
+      assert.equal(upstreamGate.remoteCompletionUnverified, false);
+      assert.equal(workbench.trials.at(-1).outcome, 'PROTOCOL_ERROR');
+      assert.equal(workbench.trials.at(-1).stopReason, 'UPSTREAM_PROTOCOL_ERROR');
+      assert.equal((await fetch(`${bridge.origin}/bridge/diag/health`)).status, 200);
+    }
+    assert.equal(requests.filter(({ method, bytes }) => method === 'POST' && bytes > 0).length, cases.length);
+    const { raw } = await readLedger();
+    const exported = await (await fetch(`${bridge.origin}/bridge/workbench/export?format=json`)).text();
+    for (const data of [raw, exported]) assert.doesNotMatch(data, /unsafe\/body|ENROLL_SUCCESS|SERVICE_NOT_READY/u);
+  });
+});
+
+test('P2-F-R03: a page change during liveness health preflight never dispatches the old images', async () => {
+  let entered;
+  let release;
+  const enteredHealth = new Promise((resolve) => { entered = resolve; });
+  const healthMayFinish = new Promise((resolve) => { release = resolve; });
+  await withExploratoryBridge({ healthRuleVersion: async () => {
+    entered();
+    await healthMayFinish;
+    return DIAGNOSTIC_RULE_STRICT;
+  } }, async ({ config, control, submit, requests }) => {
+    const page = randomUUID();
+    const replacement = randomUUID();
+    assert.equal((await control('page', page)).status, 200);
+    const start = (owner) => control('trial/start', owner, bStartHeaders(B2, 'NONE'));
+    const { workbench: { activeTrial } } = await (await start(page)).json();
+    const pending = submit(page, activeTrial.trialId, 'NONE', { testType: B2 });
+    try {
+      await enteredHealth;
+      assert.equal((await control('page', replacement)).status, 200);
+      const { upstreamGate } = await config();
+      assert.equal(upstreamGate.inFlight, 1);
+      const blocked = await start(replacement);
+      assert.equal(blocked.status, 409);
+      assert.equal((await blocked.json()).publicErrorCode, 'D4_UPSTREAM_BUSY');
+    } finally { release(); }
+    const response = await pending;
+    assert.equal(response.status, 502);
+    assert.deepEqual(requests, [{ method: 'GET', url: '/diag/v1/health', bytes: 0 }]);
+    assert.equal((await config()).upstreamGate.remoteCompletionUnverified, false);
   });
 });
 

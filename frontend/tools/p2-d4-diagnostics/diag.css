@@ -104,7 +104,7 @@ body {
 .meta-strip {
   margin: 0;
   display: grid;
-  grid-template-columns: repeat(4, minmax(150px, 1fr)) minmax(280px, 1.8fr);
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
   gap: 8px 14px;
   padding-top: 6px;
   border-top: 1px solid #e2e8f0;
@@ -359,6 +359,12 @@ body {
 .sample-notice { background: var(--warn-bg); color: #78350f; }
 .diagnostic-scope { background: var(--info-bg); color: #1e3a8a; }
 .failure-note { padding: 0; color: var(--text-muted); }
+.rule-status[data-status="MISMATCH"],
+.comparison-grid [data-status="BLOCK"] { background: var(--reject-bg); color: var(--reject); }
+.comparison-grid [data-status="WARNING"] { background: var(--warn-bg); color: #78350f; }
+.comparison-section h3 { margin: 0 0 4px; font-size: 13px; }
+.comparison-grid { grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); }
+.comparison-grid .kv-label { color: inherit; }
 
 .identity-template-header {
   display: flex;
@@ -554,7 +560,7 @@ body {
   margin: 0;
 }
 .pad-model-grid dd { margin: 0; }
-.history-detail > :is(.diagnostic-scope, .sample-notice, .failure-note, .pad-model-summary) { margin-bottom: 8px; }
+.history-detail > :is(.diagnostic-scope, .sample-notice, .failure-note, .pad-model-summary, .result-versions, .comparison-section, .kv-grid, .gates-grid, .identity-outcome-grid) { margin-bottom: 8px; }
 
 .timing-note {
   margin: 0;

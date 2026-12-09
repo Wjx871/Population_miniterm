@@ -58,6 +58,10 @@ try {
 & .\start-face-workbench.bat -NoPause
 ```
 
+**P2-F-R03 阶段一只做本机合成验证。** 一键启动器仍固定旧诊断源码，旧服务端不报告诊断规则版本，不能与本阶段的 Bridge 混用。等阶段二审定诊断源码提交、更新启动器并完成回归后，再按当轮授权运行。
+
+离线复核新版时，在上述两个合成启动命令上都追加 `--diagnostic-rule-version p2-f-r03-pose-diagnostic-v1`；Python 端也可由受信任启动环境设置 `FACE_DIAG_RULE_VERSION`，若与 CLI 同时设置必须完全一致。未指定时双方默认 `p2-d4-strict-same-frame-v1`，也是 `PREREGISTERED` 唯一允许的规则。浏览器、请求头、查询参数、表单均不能选择规则。Bridge 严格对比 `/diag/v1/health` 与 B/C 分析回执中的规则版本，缺失或不同会报告版本冲突或协议异常，不会自动回退。此字段另列于服务端模型和 `r02-policy-v1`，不表示正式认证策略改变。
+
 ### 2.2 模式二：`PREREGISTERED` 正式预注册验收模式（默认兼容 v3-capture-lock）
 
 特点：
@@ -81,7 +85,7 @@ try {
 ## 3. 日常自由调试操作流程
 
 1. 确认隔离诊断服务与 SSH 隧道（或离线合成夹具）已就绪，启动本地 Bridge 并打开 `http://127.0.0.1:8766/`。
-2. 核对顶部状态栏：运行模式徽章（`EXPLORATORY`）、客户端模型与服务端协议基线、脱敏文件名；可点击「检查诊断上游」确认连接为 `UP`。
+2. 核对顶部状态栏：运行模式徽章（`EXPLORATORY`）、客户端模型、服务端协议基线、独立诊断规则版本和脱敏文件名；可点击「检查诊断上游」确认连接为 `UP`。规则冲突时先复核两端启动配置。
 3. 在模块 A 选择动作方向（「向左转头（自身左肩）」或「向右转头（自身右肩）」，画面为非镜像预览）。
 4. 在「会话与范围控制」核对状态、剩余试次和到期时间。真实相机模式先确认没有旁人、勾选并确认本人测试范围，再手动开摄像头预览，最后手动开始试次。预览不会自动采集或提交；关闭、取消、切后台或锁定时释放摄像头。预览期间页面短间隔检查会话归属；若在另一窗口停服或连接断开，也会释放摄像头。本地范围确认只记录操作员选择，不能代替书面准入。
 5. 按三阶段提示完成正脸 → 转头 → 回正采集（6 帧自动达标后自动释放帧源进入待确认态）。
@@ -95,9 +99,9 @@ try {
 
 | 专项 | 工作台采集 | 上游隔离诊断 | 可以说明什么 |
 | --- | --- | --- | --- |
-| B1 完整活体诊断 | 左或右，正脸 / 转头 / 回正，各 2 帧；共 6 帧 | `TURN_LEFT\|TURN_RIGHT`，3–8 帧；画质 → 动作 → 内部临时特征与连续性 → 被动 PAD → 最终对齐与特征门禁 | 五项门禁全部通过且 6/6 同帧对照一致，才记录为完整活体诊断通过。 |
+| B1 完整活体诊断 | 左或右，正脸 / 转头 / 回正，各 2 帧；共 6 帧 | `TURN_LEFT\|TURN_RIGHT`，3–8 帧；画质 → 动作 → 内部临时特征与连续性 → 被动 PAD → 最终对齐与特征门禁 | 五项门禁与 6/6 脸数对照必须通过。阶段与方向分歧在严格规则下阻断，在新版规则下分别显示为诊断警告。 |
 | B2 独立被动 PAD | 动作为 `NONE`，正脸稳定采集 3 帧，每帧至少间隔 500 ms，无需转头 | `NONE`，1–3 帧；一帧输入需有一帧有效，两至三帧需至少两帧有效；对所有有效帧运行 PAD | 画质与 PAD 通过且 3/3 同帧人脸数一致。主动动作、连续性与特征提取均未执行，不能当作完整活体或认证通过。 |
-| B3 主动与连续性 | 左或右，三阶段共 6 帧 | `TURN_LEFT\|TURN_RIGHT`，3–8 帧；仅运行画质、动作与使用内部临时特征的连续性判定 | 三项门禁通过且 6/6 同帧对照一致。被动 PAD 与最终特征验收均未执行，不能当作完整活体或认证通过。 |
+| B3 主动与连续性 | 左或右，三阶段共 6 帧 | `TURN_LEFT\|TURN_RIGHT`，3–8 帧；仅运行画质、动作与使用内部临时特征的连续性判定 | 三项门禁与 6/6 脸数对照必须通过；按规则版本处理阶段与方向分歧。被动 PAD 与最终特征验收均未执行，不能当作完整活体或认证通过。 |
 
 工作台经 `POST /bridge/diag/liveness/analyze` 转发到隔离服务 `POST /diag/v1/liveness/analyze`。Bridge 将专项和动作绑定到当前试次，校验相应的 3 或 6 张 JPEG 与同长的客户端摘要；原模块 A 和预注册继续使用既有六帧路径。两条诊断路径共享上游在途保护。发现旁人入镜会锁定会话；断连与异常按原规则记录，不把未确认结果记为拒绝。
 
@@ -108,8 +112,8 @@ try {
 ### 3.2 模块 C：临时登记、核验与清除
 
 1. 切到模块 C，查看临时模板状态。选择 C1 临时登记，使用合成身份 A 或 B 完成六帧采集及同帧复核，再手动确认提交。已有有效模板时，必须显式勾选替换；登记失败保留旧模板。
-2. 选择 C2 1:1 身份核验，独立采集新的一组。R02 五项门禁与六帧同帧对照均通过后，才写入模板或进行比较。`MATCH` / `NO_MATCH` 表示比较已执行；`LIVENESS_REJECTED`、无模板、已过期、版本不一致和同帧不一致都标记 `NOT_RUN`。只将 `MATCH + NO_MATCH` 计入比较分母，不将未比较的试次记成异人。
-3. 空闲时可单独刷新或清除模板。清除写入独立的 `TEMPLATE_CLEARED` 脱敏事件，不增加核验分母。不同专项与不同样本类别不显示混合通过率。
+2. 选择 C2 1:1 身份核验，独立采集新的一组。R02 五项门禁通过、六帧前后端均为单脸，且同帧字段完整合法后，才可能登记或比较。严格规则还要求阶段与方向全一致；新版允许记录合法的阶段、方向分歧后作出实际身份裁决。`MATCH` / `NO_MATCH` 表示已比较，只有二者计入匹配率分母。活体拒绝、无模板、已过期、版本不一致和阻断型同帧分歧均为 `NOT_RUN`。
+3. 空闲时可单独刷新或清除模板。清除写入独立的 `TEMPLATE_CLEARED` 脱敏事件，不增加核验分母。不同专项、样本类别或诊断规则不显示混合通过率。
 
 Bridge 仅在自由模式代理四条隔离路径：`GET /bridge/diag/identity/template/status`、`POST /bridge/diag/identity/template/{enroll,verify,clear}`，对应上游 `/diag/v1/identity/template/*`。浏览器提供六帧 JPEG、左右动作、同帧摘要及登记替换选择；Bridge 保留原令牌，注入会话 ID 与有界剩余时长。上游可接受 3–8 帧，并用同一个推理槽运行一遍完整 R02；B2/B3 的局部通过不可用于登记或核验。只有合成模式使用像素通道差生成 A/B 两个正交向量，没有控制识别结果的 HTTP 字段。
 
@@ -118,6 +122,12 @@ Bridge 仅在自由模式代理四条隔离路径：`GET /bridge/diag/identity/t
 匹配复用 `FaceLoginTxService` / `FaceAuthProperties` 的语义。128 维单位向量以小端 IEEE-754 float32 存储，传入 float64 与存储转换后的范数均须在 `[0.999, 1.001]`。比较将 float32 逐项提升为 float64，按 Java 顺序计算余弦，不截断，有限结果大于等于候选阈值 `0.40` 才匹配。结果只输出离散结论、比较是否执行、实际版本及不透明模板 ID；不记录向量、相似度或距离。
 
 `modelBundleVersion` 是资产清单和请求侧运行版本；私有推理响应与 Java 模板绑定使用 `modelVersion`。本隔离服务把可验证的运行 bundle 映射为响应版本，分别记录二者。合成为 `fixture-bundle-1`，真实隔离模式预期为 `r02-bundle-v1`；另精确绑定 `r02-bgr112-sface-minifas80-v1` 和 `r02-policy-v1`。Java 核验 `modelVersion / preprocessVersion / policyVersion`，隔离工作台同时核验显式 bundle 字段；不能把 Java 配置候选占位当成已加载模型。[跨语言合成向量夹具](fixtures/identity-matcher-equivalence-vectors.json) 同时测试阈值相等、阈值两侧、原始与 float32 范数边界、非有限值和版本失配。
+
+### 3.3 P2-F-R03：分别阅读门禁、姿态诊断与身份结果
+
+工作台的最新结果和历史详情分别展示后端门禁、脸数一致性、阶段一致性、方向一致性、身份比较是否执行及真实身份结论。例如新版 B1 五项全过、脸数 6/6、阶段 5/6，是 **PASS + 姿态诊断警告**；同样条件下 C2 若实际比较为 `NO_MATCH`，仍显示 **后端完整活体 PASS、身份比较 `RAN`、总体 `REJECT`**。这两项姿态比较只说明两个姿态分类器在同一张 JPEG 上的类别是否一致，不能代替后端的动作、连续性或 PAD 裁决。缺帧、乱序、可比较路径上的空值或非布尔值以及非法身份回执报协议错误；脸数分歧仍阻断。模块 A 仍是三轴校准，B2 仍只对照三帧脸数。
+
+探索性 JSONL、历史和脱敏 JSON/CSV 记录 `diagnosticRuleVersion` 与适用的离散警告。统计分别列出姿态警告、阻断型同帧不一致、模型门禁拒绝、身份不匹配、协议错误、上游不可用和其余未确认结果。旧证据文件原样保留；缺少规则版本的旧行展示为 `LEGACY_UNVERSIONED`，沿用既有历史字段兼容投影。混合版本只按规则分桶报告可比比率；不按新版规则重新判定历史试次。
 
 ---
 
@@ -166,6 +176,18 @@ Chrome `158.0.8127.108` 两个入口均为 `SYNTHETIC_FIXTURE`：页面与 Worke
 | 部分上传及残留恢复 | 仓库根：分别用上述两版 PowerShell 执行 `-NoLogo -NoProfile -File scripts/windows/tests/face-workbench-remote-stage.tests.ps1` | 各 7 个场景通过。Git Bash 实际执行生成的远端 shell，对临时目录做真实文件检查与 SHA-256 核对；主机身份、Docker、监听与模型挂载使用夹具，不验证远端锁竞争。 |
 | 页面恢复与同组回归 | `frontend/`：`node --test tools/p2-d4-diagnostics/diag-evidence.test.mjs tools/p2-d4-diagnostics/workbench.test.mjs` | 49 项通过，0 失败、0 跳过。覆盖检查后出现活跃试次、请求在途及恢复状态未确认时拒绝接管。 |
 | 浏览器合成回归 | `frontend/`：`node tools/p2-d4-diagnostics/verify_d4_diagnostics.mjs` 与 `node tools/p2-d4-diagnostics/verify_workbench.mjs` | Chrome 158.0.8127.108，严格模式 3 个场景和自由模式 A/B/C、会话与安全锁均通过。无真实相机、页面外联或新截图。 |
+
+### 4.3 P2-F-R03 阶段一离线复核
+
+Python 从 `services/face-auth/` 执行；Node 和构建从 `frontend/` 执行。E0 核对改动范围，正式代码、启动器和历史证据未改；E1 使用程序生成的图像与特征，未连接 Azure 或使用真实摄像头。阶段一待独立审查，后续由阶段二冻结源码提交与回归启动器。正式检查点仍为 `12/28 PASS`，`G0`–`G3` 为 `BLOCKED`。
+
+| 专项 | 命令 | 实测 |
+| --- | --- | --- |
+| Python 隔离诊断、R02 与正式 HTTP 合同回归 | `D:/CodexTemp/yixun-r01-a5a62e3/venv/Scripts/python.exe -B -m pytest -q -p no:cacheprovider tests/test_p2_f_r03_pose_diagnostics.py tests/test_p2_f_identity_console.py tests/test_p2_e_liveness_console.py tests/test_p2_d4_diagnostics.py tests/test_pad_r02.py tests/test_liveness_r02.py tests/test_http_contract.py` | 303 通过、0 失败、0 跳过，退出 0。使用实际内存模板库及匹配器确认 `ENROLL_SUCCESS` / `MATCH` / `NO_MATCH` 和无效回执不触及模板；保留一条 Starlette 测试依赖弃用提醒。 |
+| Node 证据、Bridge 与 B2 采集回归 | `node --test tools/p2-d4-diagnostics/diag-evidence.test.mjs tools/p2-d4-diagnostics/workbench.test.mjs tools/p2-d4-diagnostics/pad-capture-machine.test.mjs` | 63 通过、0 失败、0 跳过，退出 0。覆盖畸形回执、混版统计、版本冲突、迟到健康响应及预检连接关闭后的零上传。 |
+| 严格模式 Chrome | `node tools/p2-d4-diagnostics/verify_d4_diagnostics.mjs` | Chrome 158.0.8127.108，3 个场景及采集开始中断专项通过，退出 0。78 个同源请求；0 外联、0 相机调用、0 浏览器令牌暴露、0 页面异常。 |
+| 自由模式 Chrome | `node tools/p2-d4-diagnostics/verify_workbench.mjs` | 19 个基线试次与 7 个 R03 试次通过，另验证版本冲突提示、会话生命周期和安全锁。A 仍因姿态分歧阻断；B1/B3 有警告仍通过；B2 只对照脸数；C1 成功登记、C2 实际返回 `MATCH` 与 `NO_MATCH`。0 外联、0 真实相机调用、0 浏览器令牌暴露、0 页面异常，无新截图。 |
+| 生产构建与隔离核对 | `npm.cmd run build -- --outDir D:/CodexTemp/p2-f-r03-dist-6f342dbdd0c8441c9e5a991311d2224a` | Vite 转换 2,501 个模块，退出 0。扫描 169 个文件，未发现工作台/MediaPipe 引用、`.wasm` 或 `.task`；临时目录已移入回收站。 |
 
 ## 5. 模块 D 后续接入最小扩展点
 

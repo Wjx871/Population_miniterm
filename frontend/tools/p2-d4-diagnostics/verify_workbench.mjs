@@ -20,13 +20,15 @@ import { fileURLToPath } from 'node:url';
 import { chromium, expect } from '@playwright/test';
 import { rejectProxy } from '../p2-d2-guide-assets/run_p2_d2_verification.mjs';
 import { startDiagnosticsBridge, validateLoopbackUpstream } from './diag-bridge-server.mjs';
+import { DIAGNOSTIC_RULE_POSE, DIAGNOSTIC_RULE_STRICT } from './diag-stats.mjs';
 
 const PYTHON_CWD = fileURLToPath(new URL('../../../services/face-auth/', import.meta.url));
 const WINDOWS_VENV = 'D:/CodexTemp/yixun-r01-a5a62e3/venv/Scripts/python.exe';
 
-async function startFixture(token) {
+async function startFixture(token, diagnosticRuleVersion = DIAGNOSTIC_RULE_STRICT) {
   const python = process.env.FACE_DIAG_PYTHON ?? (existsSync(WINDOWS_VENV) ? WINDOWS_VENV : 'python');
-  const child = spawn(python, ['-B', '-m', 'tools.p2_d4_diagnostics.diag_server', '--synthetic-fixture', '--port', '0'], {
+  const child = spawn(python, ['-B', '-m', 'tools.p2_d4_diagnostics.diag_server', '--synthetic-fixture', '--port', '0',
+    '--diagnostic-rule-version', diagnosticRuleVersion], {
     cwd: PYTHON_CWD,
     env: { ...process.env, FACE_DIAG_TOKEN: token, PYTHONUNBUFFERED: '1' },
     windowsHide: true,
@@ -58,6 +60,75 @@ async function startFixture(token) {
     validateLoopbackUpstream(url);
     return { url, close };
   } catch (error) { await close(); throw error; }
+}
+
+// Vary only the synthetic client observation on the test-side upstream hop.
+// The original browser JPEGs, gates, Python comparison and template store all run unchanged.
+async function startPoseUpstream(fixture, token) {
+  const uploads = [];
+  const failures = [];
+  let axes = [];
+  const POST_ROUTES = new Set([
+    '/diag/v1/analyze', '/diag/v1/liveness/analyze',
+    '/diag/v1/identity/template/enroll', '/diag/v1/identity/template/verify',
+  ]);
+  const ROUTES = new Set([
+    ...POST_ROUTES, '/diag/v1/health', '/diag/v1/identity/template/status', '/diag/v1/identity/template/clear',
+  ]);
+  const server = createServer(async (req, res) => {
+    const requestUrl = new URL(req.url, fixture.url);
+    const path = requestUrl.pathname;
+    const allowedQuery = !requestUrl.search || (path === '/diag/v1/identity/template/status'
+      && /^\?sessionId=[a-f\d-]{36}$/u.test(requestUrl.search));
+    if (req.headers['x-face-diag-token'] !== token || requestUrl.origin !== fixture.url || !ROUTES.has(path) || !allowedQuery) {
+      res.writeHead(401, { 'Content-Type': 'application/json' }).end('{}');
+      return;
+    }
+    try {
+      const headers = { 'X-Face-Diag-Token': token };
+      let body;
+      if (req.method === 'POST') {
+        const chunks = [];
+        for await (const chunk of req) chunks.push(chunk);
+        body = Buffer.concat(chunks);
+        headers['Content-Type'] = req.headers['content-type'];
+        if (POST_ROUTES.has(path)) {
+          const form = await new Response(body, { headers }).formData();
+          const rows = JSON.parse(form.get('clientSummary'));
+          const changed = [...axes];
+          if (changed.length) {
+            const middle = rows[2];
+            assert.equal(rows.length, 6);
+            assert.equal(middle.stageClass, 'TARGET_TURN');
+            assert(middle.rawPose.yaw > 0);
+            if (changed.includes('stageClass')) middle.stageClass = 'INTERMEDIATE';
+            if (changed.includes('directionSign')) middle.rawPose.yaw = -middle.rawPose.yaw;
+            form.set('clientSummary', JSON.stringify(rows));
+            body = form;
+            delete headers['Content-Type'];
+          }
+          uploads.push({ route: path, axes: changed, frameCount: rows.length });
+        }
+      }
+      const upstream = await fetch(requestUrl, { method: req.method, headers, body, redirect: 'error' });
+      res.writeHead(upstream.status, { 'Content-Type': 'application/json' }).end(Buffer.from(await upstream.arrayBuffer()));
+    } catch (error) {
+      failures.push(error);
+      res.writeHead(500, { 'Content-Type': 'application/json' }).end('{}');
+    }
+  });
+  await new Promise((done, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', done);
+  });
+  return {
+    url: `http://127.0.0.1:${server.address().port}`, uploads, failures,
+    vary(...selectedAxes) { axes = selectedAxes; },
+    close() {
+      server.closeAllConnections();
+      return new Promise((done) => server.close(done));
+    },
+  };
 }
 
 async function waitState(page, expected) {
@@ -98,6 +169,10 @@ async function verify(screenshotDir) {
 
   const token = randomBytes(32).toString('base64url');
   const fixture = await startFixture(token);
+  let poseFixture;
+  let poseUpstream;
+  let poseBridge;
+  let mismatchBridge;
   let bridge;
   let r03Bridge;
   let r01ReviewBridge;
@@ -112,6 +187,14 @@ async function verify(screenshotDir) {
 
   try {
     bridge = await startDiagnosticsBridge({ port: 0, upstream: fixture.url, token, mode: 'exploratory', allowCamera: false });
+    poseFixture = await startFixture(token, DIAGNOSTIC_RULE_POSE);
+    poseUpstream = await startPoseUpstream(poseFixture, token);
+    poseBridge = await startDiagnosticsBridge({
+      port: 0, upstream: poseUpstream.url, token, mode: 'exploratory', diagnosticRuleVersion: DIAGNOSTIC_RULE_POSE,
+    });
+    mismatchBridge = await startDiagnosticsBridge({
+      port: 0, upstream: fixture.url, token, mode: 'exploratory', diagnosticRuleVersion: DIAGNOSTIC_RULE_POSE,
+    });
     r03Bridge = await startDiagnosticsBridge({ port: 0, upstream: fixture.url, token, mode: 'exploratory', allowCamera: false });
     r01ReviewBridge = await startDiagnosticsBridge({ port: 0, upstream: fixture.url, token, mode: 'exploratory', allowCamera: false });
     r01CaptureBridge = await startDiagnosticsBridge({ port: 0, upstream: fixture.url, token, mode: 'exploratory', allowCamera: false });
@@ -125,7 +208,7 @@ async function verify(screenshotDir) {
       if (req.headers['x-face-diag-token'] !== token) {
         res.writeHead(401).end('{}');
       } else if (req.method === 'GET' && req.url === '/diag/v1/health') {
-        res.end('{"status":"UP","mode":"ISOLATED_MODELS"}');
+        res.end(JSON.stringify({ status: 'UP', mode: 'ISOLATED_MODELS', diagnosticRuleVersion: DIAGNOSTIC_RULE_STRICT }));
       } else if (req.method === 'POST' && req.url === '/diag/v1/identity/template/clear') {
         req.resume();
         res.end('{"status":"NO_TEMPLATE"}');
@@ -146,7 +229,8 @@ async function verify(screenshotDir) {
       allowCamera: true,
     });
     proxy = await rejectProxy();
-    const allowedHosts = [bridge, r03Bridge, r01ReviewBridge, r01CaptureBridge, padSafetyBridge, identitySafetyBridge, cameraScopeBridge]
+    const allowedHosts = [bridge, poseBridge, mismatchBridge, r03Bridge, r01ReviewBridge, r01CaptureBridge,
+      padSafetyBridge, identitySafetyBridge, cameraScopeBridge]
       .map((b) => new URL(b.origin).host);
     browser = await chromium.launch({
       channel: 'chrome',
@@ -422,6 +506,117 @@ async function verify(screenshotDir) {
     assert.equal(identity.verifyMatchRate, 0.5);
     assert.equal(identity.templateClearCount, 1);
 
+    const r03PoseCases = [];
+    {
+      const [poseContext, p] = await openContext(poseBridge.origin);
+      await p.goto(poseBridge.origin);
+      await expect(p.locator('#meta-diagnostic-rule')).toHaveText(DIAGNOSTIC_RULE_POSE);
+      await expect(p.locator('#diagnostic-rule-status')).toHaveAttribute('data-status', 'CONFIGURED');
+      const health = p.waitForResponse((r) => new URL(r.url()).pathname === '/bridge/diag/health');
+      await p.locator('#check-health').click();
+      assert.equal((await (await health).json()).diagnosticRuleVersion, DIAGNOSTIC_RULE_POSE);
+
+      async function poseTrial({ testType, stage, direction, overall, identityOutcome, sample }) {
+        const module = testType === 'A_POSE_CAPTURE' ? testType : identityOutcome ? 'C_ENROLL_VERIFY' : 'B_LIVENESS';
+        await p.locator(`.nav-tab[data-module="${module}"]`).click();
+        if (identityOutcome) {
+          await p.locator('#identity-test-type').selectOption(testType);
+          await p.locator('#scenario').selectOption(sample);
+        }
+        const padOnly = testType === b2;
+        poseUpstream.vary(...[...(stage ? ['stageClass'] : []), ...(direction ? ['directionSign'] : [])]);
+        await runSyntheticTrial(p, padOnly ? 'NONE' : 'TURN_LEFT', overall, {
+          testType: module === 'B_LIVENESS' ? testType : undefined, frameCount: padOnly ? 3 : 6,
+        });
+        const receipt = JSON.parse(await p.locator('#result').textContent());
+        const trial = receipt.workbenchTrial;
+        const strict = testType === 'A_POSE_CAPTURE';
+        const warning = !strict && (stage || direction);
+        const fullLiveness = ![b2, b3].includes(testType);
+        assert.equal(trial.diagnosticRuleVersion, DIAGNOSTIC_RULE_POSE);
+        assert.equal(trial.backendGateOutcome, 'PASS');
+        assert.equal(trial.overallResult, overall);
+        assert.equal(trial.comparison.faceCount.match, padOnly ? 3 : 6);
+        if (!padOnly) {
+          assert.equal(receipt.sameFrameComparison.frames[2].stageClassMatches, !stage);
+          assert.equal(receipt.sameFrameComparison.frames[2].directionSignMatches, !direction);
+        }
+        assert.equal(trial.poseDiagnostic.hasWarning, Boolean(warning));
+        if (strict) assert.equal(trial.outcome, 'SAME_FRAME_DISAGREEMENT');
+        if (identityOutcome) {
+          const compared = ['MATCH', 'NO_MATCH'].includes(identityOutcome) ? 'RAN' : 'NOT_RUN';
+          assert.equal(receipt.identityOutcome, identityOutcome);
+          assert.equal(trial.identityOutcome, identityOutcome);
+          assert.equal(trial.identityComparisonStatus, compared);
+          await expect(p.locator('#identity-outcome')).toHaveText(identityOutcome);
+          await expect(p.locator('#identity-comparison-status')).toHaveText(compared);
+        }
+        const card = p.locator('#result-card');
+        await expect(card.locator('.result-versions')).toContainText(trial.diagnosticRuleVersion);
+        await expect(card.locator('.backend-outcome')).toHaveAttribute('data-gate-outcome', 'PASS');
+        await expect(card.locator('.backend-outcome')).toHaveAttribute('data-full-liveness',
+          fullLiveness ? 'COMPLETED' : 'NOT_APPLICABLE');
+        await expect(card.locator('[data-axis="faceCount"]')).toHaveAttribute('data-status', 'MATCH');
+        for (const [field, differs] of [['stageClass', stage], ['directionSign', direction]]) {
+          await expect(card.locator(`[data-axis="${field}"]`)).toHaveAttribute('data-status',
+            padOnly ? 'NOT_APPLICABLE' : differs ? strict ? 'BLOCK' : 'WARNING' : 'MATCH');
+        }
+        r03PoseCases.push({ testType, overall, poseWarning: Boolean(warning),
+          ...(identityOutcome ? { identityOutcome, comparisonStatus: trial.identityComparisonStatus } : {}) });
+        return trial;
+      }
+
+      await poseTrial({ testType: 'A_POSE_CAPTURE', stage: true, direction: true, overall: 'REJECT' });
+      await poseTrial({ testType: b1, stage: true, direction: true, overall: 'PASS' });
+      await poseTrial({ testType: b2, overall: 'PASS' });
+      await poseTrial({ testType: b3, direction: true, overall: 'PASS' });
+      const registered = await poseTrial({ testType: c1, stage: true, overall: 'PASS',
+        identityOutcome: 'ENROLL_SUCCESS', sample: 'identity-a' });
+      assert.match(registered.templateId, /^[a-f0-9]{32}$/u);
+      const matched = await poseTrial({ testType: c2, stage: true, direction: true, overall: 'PASS',
+        identityOutcome: 'MATCH', sample: 'identity-a' });
+      assert.equal(matched.templateId, registered.templateId);
+      await poseTrial({ testType: c2, stage: true, direction: true, overall: 'REJECT',
+        identityOutcome: 'NO_MATCH', sample: 'identity-b' });
+      assert.equal(poseUpstream.uploads.length, r03PoseCases.length);
+      assert.deepEqual(poseUpstream.failures, []);
+
+      await expect(p.locator('#history-tbody tr.history-row')).toHaveCount(r03PoseCases.length);
+      await p.locator(`#history-tbody tr[data-trial-key="${registered.trialId}"]`).click();
+      const detail = p.locator('#history-detail');
+      await expect(detail.locator('.result-versions')).toContainText(DIAGNOSTIC_RULE_POSE);
+      await expect(detail.locator('.backend-outcome')).toHaveAttribute('data-full-liveness', 'COMPLETED');
+      await expect(detail.locator('[data-axis="stageClass"]')).toHaveAttribute('data-status', 'WARNING');
+      await expect(detail.locator('[data-axis="directionSign"]')).toHaveAttribute('data-status', 'MATCH');
+      await expect(detail.locator('.identity-outcome-grid')).toHaveAttribute('data-identity-outcome', 'ENROLL_SUCCESS');
+      await expect(detail.locator('.identity-outcome-grid')).toHaveAttribute('data-comparison-status', 'NOT_RUN');
+      await expect(p.locator('#identity-outcome')).toHaveText('NO_MATCH');
+      await expect(p.locator('#identity-comparison-status')).toHaveText('RAN');
+      await expect(p.locator('#stats-mixed-scopes')).toContainText('专项');
+      await expect(p.locator('#stats-by-diagnostic-rule')).toContainText(DIAGNOSTIC_RULE_POSE);
+      for (const [key, count] of Object.entries({
+        poseDiagnosticWarningCount: 5, stageClassDisagreementCount: 4, directionSignDisagreementCount: 4,
+        sameFrameDisagreementCount: 1, gateFailedCount: 0, identityNoMatchCount: 1,
+        protocolErrorCount: 0, upstreamUnavailableCount: 0, unresolvedUnknownResultCount: 0,
+      })) {
+        await expect(p.locator(`#stats-diagnostic-counts [data-metric="${key}"] .kv-value`)).toHaveText(String(count));
+      }
+      await checkOnPageAudit(p);
+      await poseContext.close();
+    }
+    {
+      const [mismatchContext, p] = await openContext(mismatchBridge.origin);
+      await p.goto(mismatchBridge.origin);
+      await expect(p.locator('#meta-diagnostic-rule')).toHaveText(DIAGNOSTIC_RULE_POSE);
+      const health = p.waitForResponse((r) => new URL(r.url()).pathname === '/bridge/diag/health');
+      await p.locator('#check-health').click();
+      assert.equal((await health).status(), 502);
+      await expect(p.locator('#diagnostic-rule-status')).toHaveAttribute('data-status', 'MISMATCH');
+      await expect(p.locator('#diagnostic-rule-status')).toContainText('DIAGNOSTIC_RULE_VERSION_MISMATCH');
+      await checkOnPageAudit(p);
+      await mismatchContext.close();
+    }
+
     // 6. Verify explicit session close disables starting new trials
     const closeReceipt = waitWorkbenchReceipt(page, 'session/close');
     await page.locator('#close-session').click();
@@ -695,6 +890,7 @@ async function verify(screenshotDir) {
       overallSuccessRatio: '2 / 4 (50.0%)',
       moduleB: { trialsRecorded: bCases.length, cases: bCases, pooledRateSuppressed: true, padOnlyMultiFaceLockedWithoutUpload: true },
       moduleC: { trialsRecorded: cCases.length, cases: cCases, identityStats: identity, multiFaceLockedWithoutUpload: true },
+      r03PoseDiagnostics: { cases: r03PoseCases, configurationMismatchVisible: true },
       modulesChecked: ['A_POSE_CAPTURE', 'B_LIVENESS', 'C_ENROLL_VERIFY', 'D_FULL_AUTH_FLOW'],
       reloadVerified: true,
       sessionCloseVerified: true,
@@ -718,11 +914,12 @@ async function verify(screenshotDir) {
     else process.env.LOCALAPPDATA = previousLocalAppData;
     try { await browser?.close(); } finally {
       try { await proxy?.close(); } finally {
-        try { await Promise.allSettled([bridge?.close(), r03Bridge?.close(), r01ReviewBridge?.close(), r01CaptureBridge?.close(),
-          padSafetyBridge?.close(), identitySafetyBridge?.close(), cameraScopeBridge?.close()]); } finally {
+        try { await Promise.allSettled([bridge?.close(), poseBridge?.close(), mismatchBridge?.close(), r03Bridge?.close(),
+          r01ReviewBridge?.close(), r01CaptureBridge?.close(), padSafetyBridge?.close(), identitySafetyBridge?.close(),
+          cameraScopeBridge?.close()]); } finally {
           mockHealthServer?.closeAllConnections();
           if (mockHealthServer?.listening) await new Promise((r) => mockHealthServer.close(r));
-          await fixture.close();
+          await Promise.allSettled([fixture.close(), poseUpstream?.close(), poseFixture?.close()]);
           await rm(tempEvidenceRoot, { recursive: true, force: true }).catch(() => {});
         }
       }

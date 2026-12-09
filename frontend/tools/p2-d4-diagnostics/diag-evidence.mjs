@@ -7,6 +7,8 @@ import {
   ACTIONS,
   ALLOWED_ERROR_CODES,
   CONSOLE_MODULES,
+  DIAGNOSTIC_RULE_STRICT,
+  DIAGNOSTIC_RULE_VERSIONS,
   FAILURE_CATEGORIES,
   GATE_KEYS,
   COMPARED_OUTCOMES,
@@ -23,6 +25,8 @@ import {
   projectSanitizedTrial,
   opaqueTemplateId,
   sampleModeForCategory,
+  summarizePoseDiagnostic,
+  usesPoseDiagnostics,
   validLivenessVersions,
 } from './diag-stats.mjs';
 
@@ -180,7 +184,30 @@ function livenessGatesPass(receipt, testType, httpStatus) {
       : receipt.gates?.[key]?.status === 'PASS' && receipt.gates[key].notApplicable !== true);
 }
 
-function validIdentityDecision(receipt, type, httpStatus, gatesPassed) {
+const alignedComparisonRows = (frames, expectedFrames) => Array.isArray(frames)
+  && frames.length === expectedFrames && frames.every((row, index) => row?.frameIndex === index);
+const completeComparisonFlags = (row) => typeof row.faceCountMatches === 'boolean'
+  && typeof row.stageClassMatches === 'boolean' && typeof row.directionSignMatches === 'boolean';
+const consistentFaceCounts = (row) => [0, 1, 2].includes(row.clientFaceCount) && [0, 1, 2].includes(row.serviceFaceCount)
+  && row.faceCountMatches === (row.clientFaceCount === row.serviceFaceCount);
+const sameSingleFace = (row) => row.faceCountMatches === true && row.clientFaceCount === 1 && row.serviceFaceCount === 1;
+
+function consistentPoseRuleGates(gates, testType, expectedFrames) {
+  const validCount = gates.quality.validFrameCount;
+  // Cross-check the frozen evaluator's discrete claims; this is not a second model decision.
+  return Number.isInteger(validCount) && validCount >= 3 && validCount <= expectedFrames
+    && gates.directionAndAction.reverseTurnDetected === false && gates.directionAndAction.actionTripletPassed === true
+    && gates.continuity.embeddingContinuityPassed === true && gates.continuity.geometryContinuityPassed === true
+    && (testType === 'B3_ACTIVE_CONTINUITY' || (
+      gates.alignmentAndEmbedding.embeddingGenerated === true && gates.alignmentAndEmbedding.unitNormValid === true
+      && gates.passivePad.allEligiblePassed === true && gates.passivePad.evaluatedCount === validCount
+      && gates.passivePad.passedCount === validCount && gates.passivePad.fusion?.status === 'PASS'
+      && gates.passivePad.fusion.evaluatedCount === validCount && gates.passivePad.fusion.passedCount === validCount
+    ));
+}
+
+function validIdentityDecision(receipt, type, httpStatus, gatesPassed, diagnosticRuleVersion) {
+  if (receipt?.diagnosticRuleVersion !== diagnosticRuleVersion) return false;
   const outcome = receipt?.identityOutcome;
   const compared = COMPARED_OUTCOMES.includes(outcome);
   const enroll = type === 'C1_TEMPORARY_ENROLL';
@@ -189,10 +216,11 @@ function validIdentityDecision(receipt, type, httpStatus, gatesPassed) {
     || receipt.identityComparisonStatus !== (compared ? 'RAN' : 'NOT_RUN')) return false;
   if (compared || outcome === 'ENROLL_SUCCESS') {
     const frames = receipt.sameFrameComparison?.frames;
-    return gatesPassed && receipt.failureCategory === 'NONE' && opaqueTemplateId(receipt.templateId) !== null
-      && Array.isArray(frames) && frames.length === expectedFramesForTestType(type)
-      && frames.every((row, index) => row?.frameIndex === index && row.faceCountMatches === true
-        && row.stageClassMatches === true && row.directionSignMatches === true);
+    return gatesPassed && receipt.publicErrorCode === null && receipt.failureCategory === 'NONE' && opaqueTemplateId(receipt.templateId) !== null
+      && alignedComparisonRows(frames, expectedFramesForTestType(type))
+      && frames.every((row) => sameSingleFace(row) && completeComparisonFlags(row)
+        && (usesPoseDiagnostics(diagnosticRuleVersion, type)
+          || (row.stageClassMatches === true && row.directionSignMatches === true)));
   }
   if (receipt.templateId !== null) return false;
   if (outcome === 'LIVENESS_REJECTED') {
@@ -203,7 +231,7 @@ function validIdentityDecision(receipt, type, httpStatus, gatesPassed) {
     && (gatesPassed || GATE_KEYS.every((key) => receipt.gates?.[key]?.status === 'NOT_RUN'));
 }
 
-function summarizeLivenessGates(base, testType, httpStatus, receipt) {
+function summarizeLivenessGates(base, testType, httpStatus, receipt, diagnosticRuleVersion) {
   const padOnly = testType === 'B2_PASSIVE_PAD_ONLY';
   const expectedFrames = expectedFramesForTestType(testType);
   const gatePass = livenessGatesPass(receipt, testType, httpStatus);
@@ -218,14 +246,15 @@ function summarizeLivenessGates(base, testType, httpStatus, receipt) {
       }
     }
   }
-  return {
-    ...base,
-    comparison,
-    outcome: !gatePass ? 'GATE_FAILED' : (
-      base.frameCount !== expectedFrames || (padOnly ? [comparison.faceCount] : Object.values(comparison))
-        .some((axis) => axis.match !== expectedFrames) ? 'SAME_FRAME_DISAGREEMENT' : 'PASS'
-    ),
-  };
+  const poseAxes = [comparison.stageClass, comparison.directionSign];
+  const face = comparison.faceCount;
+  const poseMode = usesPoseDiagnostics(diagnosticRuleVersion, testType);
+  const faceCountsAgree = base.frameCount === expectedFrames && face.match === expectedFrames
+    && face.mismatch === 0 && face.notCompared === 0
+    && (!poseMode || receipt?.sameFrameComparison?.frames?.every(sameSingleFace) === true);
+  const poseAgrees = padOnly || poseAxes.every((axis) => poseMode ? axis.notCompared === 0 : axis.match === expectedFrames);
+  return { ...base, comparison, outcome: !gatePass ? 'GATE_FAILED'
+    : faceCountsAgree && poseAgrees ? 'PASS' : 'SAME_FRAME_DISAGREEMENT' };
 }
 
 /**
@@ -242,10 +271,12 @@ function summarizeLivenessGates(base, testType, httpStatus, receipt) {
 export function summarizeExploratoryTrial({
   trialId, number, module = CONSOLE_MODULES.POSE_CAPTURE, action, httpStatus, receipt,
   testType = 'A_POSE_CAPTURE', sampleCategory = 'SYNTHETIC_FIXTURE',
+  diagnosticRuleVersion = DIAGNOSTIC_RULE_STRICT,
   captureDurationMs = null, reviewDurationMs = null, transportDurationMs = null, protocolError = false,
 }) {
   const scoped = testType !== 'A_POSE_CAPTURE';
   const identity = IDENTITY_TEST_TYPES.includes(testType);
+  const poseDiagnosticMode = usesPoseDiagnostics(diagnosticRuleVersion, testType);
   const gatesPassed = livenessGatesPass(receipt, testType, httpStatus);
   const hasStructuredReceipt = !!receipt && ['PASS', 'REJECT'].includes(receipt.overallStatus)
     && !!receipt.gates && typeof receipt.gates === 'object';
@@ -254,6 +285,19 @@ export function summarizeExploratoryTrial({
     httpStatus === null || httpStatus === undefined || httpStatus === 0 || httpStatus >= 500
     || UPSTREAM_FAULT_ERROR_CODES.has(publicCode)
   );
+  const expectedFrames = expectedFramesForTestType(testType);
+  const rows = receipt?.sameFrameComparison?.frames;
+  const versionError = scoped && receipt != null && receipt.diagnosticRuleVersion !== diagnosticRuleVersion;
+  const malformedComparison = scoped && testType !== 'B2_PASSIVE_PAD_ONLY' && gatesPassed
+    && (receipt.gates.quality.totalFrameCount !== expectedFrames
+      || !alignedComparisonRows(rows, expectedFrames) || !rows.every(completeComparisonFlags)
+      || ((poseDiagnosticMode || identity) && !rows.every(consistentFaceCounts)));
+  const malformedPoseRuleGates = poseDiagnosticMode && gatesPassed
+    && !consistentPoseRuleGates(receipt.gates, testType, expectedFrames);
+  const inconsistentLivenessPass = poseDiagnosticMode && !identity && httpStatus === 200
+    && (!gatesPassed || receipt.publicErrorCode !== null || receipt.failureCategory !== 'NONE');
+  const spuriousIdentityDisagreement = identity && poseDiagnosticMode && gatesPassed && !malformedComparison
+    && receipt.failureCategory === 'SAME_FRAME_DISAGREEMENT' && rows.every(sameSingleFace);
   const hasValidScope = !scoped || (receipt?.testType === testType
     && receipt.resultScope === RESULT_SCOPE_BY_TEST_TYPE[testType]
     && receipt.fullAuthEligible === false && receipt.notProductionAuth === true
@@ -262,8 +306,10 @@ export function summarizeExploratoryTrial({
     && receipt.sampleMode === sampleModeForCategory(sampleCategory)
     && validLivenessVersions(receipt.versions, receipt.sampleMode)
     && FAILURE_CATEGORIES.includes(receipt.failureCategory)
-    && (!identity || validIdentityDecision(receipt, testType, httpStatus, gatesPassed)));
-  const isProtocolError = protocolError || !hasStructuredReceipt || (
+    && (!identity || validIdentityDecision(receipt, testType, httpStatus, gatesPassed, diagnosticRuleVersion)));
+  const isProtocolError = protocolError || !hasStructuredReceipt || versionError || malformedComparison
+    || malformedPoseRuleGates || inconsistentLivenessPass
+    || spuriousIdentityDisagreement || (identity && receipt?.failureCategory === 'UPSTREAM_PROTOCOL_ERROR') || (
     !isUpstreamUnavailable && (
       [400, 401, 403, 413, 429].includes(httpStatus)
       || PROTOCOL_ERROR_CODES.has(publicCode)
@@ -278,8 +324,11 @@ export function summarizeExploratoryTrial({
     observation,
     transportDurationMs,
   );
-  if (scoped) base = summarizeLivenessGates(base, testType, httpStatus, observation);
+  if (scoped) base = summarizeLivenessGates(base, testType, httpStatus, observation, diagnosticRuleVersion);
   const observedIdentityOutcome = identity ? observation?.identityOutcome : null;
+  const poseDiagnostic = summarizePoseDiagnostic(diagnosticRuleVersion, testType,
+    observation && base.outcome === 'PASS' && observation.failureCategory !== 'SAME_FRAME_DISAGREEMENT'
+      ? base.comparison : null);
   const identitySameFrameDisagreement = observedIdentityOutcome
     && (base.outcome === 'SAME_FRAME_DISAGREEMENT' || observation.failureCategory === 'SAME_FRAME_DISAGREEMENT');
   if (observedIdentityOutcome && !['MATCH', 'ENROLL_SUCCESS'].includes(observedIdentityOutcome)) {
@@ -338,6 +387,9 @@ export function summarizeExploratoryTrial({
     stopSource = 'UPSTREAM';
   }
   const decidedIdentity = overallResult === 'PASS' || outcome === 'NO_MATCH';
+  const backendGateOutcome = observation && gatesPassed ? 'PASS'
+    : observation?.overallStatus === 'REJECT' && (httpStatus === 422 || Object.values(base.gates).includes('FAIL'))
+      ? 'REJECT' : 'NOT_RUN';
   return {
     ...base,
     kind,
@@ -348,6 +400,9 @@ export function summarizeExploratoryTrial({
     module,
     testType,
     sampleCategory,
+    diagnosticRuleVersion,
+    poseDiagnostic,
+    backendGateOutcome,
     resultScope: RESULT_SCOPE_BY_TEST_TYPE[testType],
     fullLivenessChainCompleted: identity ? observation?.fullLivenessChainCompleted === true
       : (testType === 'A_POSE_CAPTURE' || testType === 'B1_FULL_LIVENESS') && overallResult === 'PASS',
@@ -480,9 +535,11 @@ export function createExploratoryRun(append, {
   maxTrials = 200,
   nowMs = () => Date.now(),
   allowCamera = false,
+  diagnosticRuleVersion = DIAGNOSTIC_RULE_STRICT,
   sessionMeta = {},
   onSecurityLock = () => {},
 } = {}) {
+  if (!DIAGNOSTIC_RULE_VERSIONS.includes(diagnosticRuleVersion)) throw sessionError('D4_INVALID_OPTIONS');
   const openedAtUtc = new Date(openedAtMs).toISOString();
   let expiresAtMs = openedAtMs + sessionTtlMs;
   const operatorScope = { subjectScope: 'SELF_ONLY', confirmed: !allowCamera, confirmedAtUtc: null };
@@ -501,6 +558,7 @@ export function createExploratoryRun(append, {
     policyVersion: 'r02-policy-v1',
     preprocessVersion: 'r02-bgr112-sface-minifas80-v1',
     ...sessionMeta,
+    diagnosticRuleVersion,
   };
 
   let owner = null;
@@ -571,6 +629,7 @@ export function createExploratoryRun(append, {
       schemaVersion: EVIDENCE_SCHEMA_VERSION,
       spec: EXPLORATORY_SPEC,
       mode: RUN_MODES.EXPLORATORY,
+      diagnosticRuleVersion,
       sessionId,
       status: sessionStatus,
       lockReason,
@@ -604,7 +663,7 @@ export function createExploratoryRun(append, {
 
   async function writeOrLock(record) {
     try {
-      await append(record);
+      await append({ ...record, diagnosticRuleVersion });
       if (record.kind === 'SESSION_CLOSED') terminalRecorded = true;
     } catch {
       sessionStatus = 'LOCKED';
@@ -645,6 +704,9 @@ export function createExploratoryRun(append, {
       number: trial.number,
       module: trial.module,
       ...trialScope(trial),
+      diagnosticRuleVersion,
+      poseDiagnostic: summarizePoseDiagnostic(diagnosticRuleVersion, trial.testType),
+      backendGateOutcome: 'NOT_RUN',
       fullLivenessChainCompleted: false,
       failureCategory,
       ...(IDENTITY_TEST_TYPES.includes(trial.testType) ? {
@@ -746,7 +808,7 @@ export function createExploratoryRun(append, {
       return { sessionId, remainingTtlSec: Math.floor((expiresAtMs - nowMs()) / 1000) };
     },
     async recordTemplateCleared(reason) {
-      const event = { kind: 'TEMPLATE_CLEARED', timeUtc: date(), reason };
+      const event = { kind: 'TEMPLATE_CLEARED', timeUtc: date(), reason, diagnosticRuleVersion };
       await writeOrLock({ ...event, schemaVersion: EVIDENCE_SCHEMA_VERSION, sessionId });
       templateEvents.push(event);
     },
@@ -882,6 +944,7 @@ export function createExploratoryRun(append, {
         module: reservation.module,
         testType: reservation.testType,
         sampleCategory: reservation.sampleCategory,
+        diagnosticRuleVersion,
         action: reservation.action,
         httpStatus,
         receipt,
@@ -1121,11 +1184,13 @@ export async function createLocalCalibrationEvidence() {
 /** A distinct local file under %LOCALAPPDATA%\yixun\p2-d4-evidence\exploratory\ for EXPLORATORY sessions. */
 export async function createLocalExploratoryEvidence({
   allowCamera = false,
+  diagnosticRuleVersion = DIAGNOSTIC_RULE_STRICT,
   sessionTtlMs = 4 * 60 * 60 * 1000,
   maxTrials = 200,
   evidenceDir,
   onSecurityLock,
 } = {}) {
+  if (!DIAGNOSTIC_RULE_VERSIONS.includes(diagnosticRuleVersion)) throw sessionError('D4_INVALID_OPTIONS');
   const { evidenceId, append, close } = await openEvidenceLog({ subdir: 'exploratory', prefix: 'p2-d4-exploratory', evidenceDir });
   const sessionId = randomUUID();
   const openedAtMs = Date.now();
@@ -1134,6 +1199,7 @@ export async function createLocalExploratoryEvidence({
     schemaVersion: EVIDENCE_SCHEMA_VERSION,
     spec: EXPLORATORY_SPEC,
     mode: RUN_MODES.EXPLORATORY,
+    diagnosticRuleVersion,
     module: CONSOLE_MODULES.POSE_CAPTURE,
     sessionId,
     openedAtUtc: new Date(openedAtMs).toISOString(),
@@ -1162,7 +1228,8 @@ export async function createLocalExploratoryEvidence({
   } catch (error) { await close(); throw error; }
   return {
     evidenceId,
-    run: createExploratoryRun(append, { sessionId, openedAtMs, sessionTtlMs, maxTrials, allowCamera, sessionMeta, onSecurityLock }),
+    run: createExploratoryRun(append, { sessionId, openedAtMs, sessionTtlMs, maxTrials, allowCamera,
+      diagnosticRuleVersion, sessionMeta, onSecurityLock }),
     close,
   };
 }
