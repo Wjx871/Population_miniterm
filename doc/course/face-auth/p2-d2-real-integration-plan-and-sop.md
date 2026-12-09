@@ -1,6 +1,6 @@
 # P2-D2 隔离 MySQL 与正式推理集成计划
 
-D2-A 只做离线验证。2026-12-09 完成 D2-B 无真人样本的隔离串联验收（E2，见 §5）与 D2-C 获准本人单人业务闭环（E2/个人实机工程验证，见 §6）；仅作个人工程集成证据，不替代正式多主体独立评测。下列实机命令须经当轮授权后执行。正式 CP 保持 `12/28 PASS`，G0–G3 保持 `BLOCKED`。公共契约以 [Face API](../../api/face-auth-api.md) 和 [后端交付草案](p2-d-backend-handoff.md) 为准。
+D2-A 只做离线验证。2026-12-09 完成 D2-B 无真人样本的隔离串联验收（E2，见 §5）与 D2-C 获准本人单人业务闭环（E2/个人实机工程验证，见 §6）；仅作个人工程集成证据，不替代正式多主体独立评测。下列实机命令须经当轮授权后执行。正式 CP 保持 `12/28 PASS`，G0–G3 保持 `BLOCKED`。公共契约以 [人脸认证 API v1.0](../../api/face-auth-api.md) 和 [认证与 RBAC](../../api/auth-rbac-api.md) 为准；前端接入见 [后端联调交付指南 v1.0](p2-d-backend-handoff.md)。
 
 ## 1. D2-A 离线验收
 
@@ -17,7 +17,7 @@ D2-A 只做离线验证。2026-12-09 完成 D2-B 无真人样本的隔离串联�
 - [x] **独立数据库**：单独的 MySQL 8.4.x 数据目录、进程、回环端口、实例 UUID。规范化实际 `@@datadir` 后与批准目录比对；不用系统默认目录、P1 历史目录、3306、33060、3301、3304、13308 或其他已占用端口。D2-B 实用 `13328`。数据库、Java 业务端口与推理隧道端口不得重叠。
 - [x] **结构与水位**：仅在 D2 新库部署批准的基线和 [V4_020](../../database/migrations/V4_020_jwt_revocation.sql)、[V4_022](../../database/migrations/V4_022_face_auth_core.sql)。按迁移文件在同一连接设置 `@r00_expected_schema` 和适用的 `@r00_verified_existing`，禁止硬编码 `USE population_miniterm`。按冻结测试激活流程使 `GLOBAL_JWT_CUTOFF` 水位转为 `READY`。Harness 只读验证，不激活、不切换到本机撤销模式。
 - [x] **九张 InnoDB 表**：`sys_user`、`sys_role`、`operation_log`、`jwt_revocation_checkpoint`、`jwt_revocation`、`face_template`、`face_consent_record`、`face_challenge`、`face_rate_limit`。按冻结迁移与 Java Mapper 的实际表名核验。验证 `face_template` 的唯一索引 `uk_face_template_active_user` 与 `face_challenge` 的 CHECK `ck_face_challenge_bindings`。
-- [x] **账号与连接池**：应用账号为专用账号，仅有全局 `USAGE` 和目标 schema 的 `SELECT, INSERT, UPDATE, DELETE`。默认 `partial_revokes=OFF` 时按 MySQL schema grant 模式转义下划线。维护账号与业务账号分离；会话 `REPEATABLE-READ`、UTC，实例非只读。使用 `DURABLE_DB_REQUIRED`，D2-B 实用 Hikari 池 10；其他环境按[池容量公式](p2-d-backend-handoff.md#隔离联调与配置核对)复核容量。
+- [x] **账号与连接池**：应用账号为专用账号，仅有全局 `USAGE` 和目标 schema 的 `SELECT, INSERT, UPDATE, DELETE`。默认 `partial_revokes=OFF` 时按 MySQL schema grant 模式转义下划线。维护账号与业务账号分离；会话 `REPEATABLE-READ`、UTC，实例非只读。使用 `DURABLE_DB_REQUIRED`，D2-B 实用 Hikari 池 10；其他环境按[池容量公式](p2-d-backend-handoff.md#6-隔离联调与配置核对)复核容量。
 - [x] **样本和客户端**：D2-B 只用内存程序合成帧及专用合成账号，无浏览器和摄像头参与；`node frontend/tools/p2-d2-guide-assets/fetch_and_verify_assets.mjs --verify-only` 退出 0，锁版 [MediaPipe 0.10.35 / float16/1](p2-d2-client-guide-assets-admission.md) 通过 13 个 npm 成员、4 个模型成员和 9 个部署资产的校验。真机使用准入留待 D2-C。
 - [x] **私网与远端身份**：复用 [Tailscale 和 SSH SOP](p2-d4-diagnostics-sop.md)。目标 `100.105.79.96`；Ed25519 指纹 `SHA256:Ap0EyLD8gSqbjC6f/bBFvLrOSzG4L1+VMMnK5YvR978`，`StrictHostKeyChecking=yes`。无公网回退、未修改 NSG、未启停 VM。未使用 D4 诊断容器。
 - [x] **运行资产**：固定镜像、四 ONNX 和 `manifest.json` 按 [P2-C 固定清单](p2-c-runtime-verification-evidence.md) 复核，实际仅远端 `127.0.0.1:8870` → 本机 `127.0.0.1:18870`。正式容器仅按批准的 [P2-C 部署说明](../../../services/face-auth/deploy/p2-c/README.md) 受控启停，不由工作台自动启动。
