@@ -84,9 +84,10 @@ public final class IsolatedBusinessHarnessMain {
             String encodedKey = console == null ? readInput(input, 43, PROOF_VALUE)
                     : readConsole(console.readPassword("Temporary Harness proof key: "), PROOF_VALUE);
             try (var instance = new HarnessInstance(Base64.getUrlDecoder().decode(encodedKey));
-                    var fixture = new InferenceFixture(false)) {
+                    var r07 = R07aBusinessHarnessControl.fromEnvironment();
+                    var fixture = new InferenceFixture(r07 != null, r07 != null)) {
                 encodedKey = null;
-                var settings = fixture.settings();
+                var settings = r07 == null ? fixture.settings() : r07.settings(fixture.settings());
                 var env = new StandardServletEnvironment();
                 // A caller's environment must not select a datasource, Spring profile or connector.
                 env.getPropertySources().remove(StandardEnvironment.SYSTEM_ENVIRONMENT_PROPERTY_SOURCE_NAME);
@@ -104,15 +105,21 @@ public final class IsolatedBusinessHarnessMain {
                 Runtime.getRuntime().addShutdownHook(hook);
                 try (var context = (ServletWebServerApplicationContext) app.run()) {
                     verifyRuntime(context);
-                    seedPasswords(context.getBean(JdbcTemplate.class), context.getBean(PasswordEncoder.class), password);
+                    JdbcTemplate database = context.getBean(JdbcTemplate.class);
+                    seedPasswords(database, context.getBean(PasswordEncoder.class), password);
+                    if (r07 != null) r07.verifyServletConfig(context);
                     password = null;
                     instance.ready(context.getWebServer().getPort());
                     System.out.printf(
                             "{\"status\":\"READY\",\"port\":%d,\"profile\":\"%s\",\"inferencePort\":%d,\"instanceId\":\"%s\",\"pid\":%d}%n",
                             instance.port, PROFILE, fixture.port(), instance.instanceId, instance.pid);
                     System.out.flush();
-                    while (input.read() != -1) {
-                        // The parent holds the pipe open. EOF, not browser traffic, ends this run.
+                    if (r07 != null) {
+                        r07.serve(input, fixture, database);
+                    } else {
+                        while (input.read() != -1) {
+                            // The parent holds the pipe open. EOF, not browser traffic, ends this run.
+                        }
                     }
                 } finally {
                     try {
@@ -391,6 +398,7 @@ public final class IsolatedBusinessHarnessMain {
 
     /** Stores a discrete contract observation only in the integration-test process, never images or credentials. */
     record Observation(String purpose, String expectedAction, int frameCount, SyntheticIdentity identity) {}
+    record OrderedObservation(Observation request, List<String> frameDigests) {}
 
     static final class InferenceFixture implements AutoCloseable {
         private static final int MAX_REQUEST = 3_145_728;
@@ -407,13 +415,20 @@ public final class IsolatedBusinessHarnessMain {
         private final HttpServer server;
         private final int port;
         private final boolean record;
+        private final boolean recordFrameDigests;
         private final AtomicBoolean closed = new AtomicBoolean();
         private final AtomicReference<Fault> fault = new AtomicReference<>();
         private final ConcurrentLinkedQueue<Observation> observations = new ConcurrentLinkedQueue<>();
+        private final ConcurrentLinkedQueue<OrderedObservation> orderedObservations = new ConcurrentLinkedQueue<>();
         private final AtomicInteger invalidRequests = new AtomicInteger();
 
         InferenceFixture(boolean record) throws IOException {
+            this(record, false);
+        }
+
+        InferenceFixture(boolean record, boolean recordFrameDigests) throws IOException {
             this.record = record;
+            this.recordFrameDigests = recordFrameDigests;
             server = HttpServer.create(new InetSocketAddress(InetAddress.getByName(LOOPBACK), 0), 8);
             port = server.getAddress().getPort();
             try {
@@ -476,6 +491,10 @@ public final class IsolatedBusinessHarnessMain {
             if (!record || !fault.compareAndSet(null, failure)) throw new IllegalStateException();
         }
 
+        boolean clearStillPendingFault(Fault failure) {
+            return recordFrameDigests && fault.compareAndSet(failure, null);
+        }
+
         List<Observation> drainObservations() {
             var results = List.copyOf(observations);
             observations.clear();
@@ -484,6 +503,10 @@ public final class IsolatedBusinessHarnessMain {
 
         int invalidRequests() {
             return invalidRequests.get();
+        }
+
+        OrderedObservation takeOrderedObservation() {
+            return orderedObservations.poll();
         }
 
         private void serve(HttpExchange request) throws IOException {
@@ -542,6 +565,9 @@ public final class IsolatedBusinessHarnessMain {
                     return;
                 }
                 if (record) observations.add(upload.observation());
+                if (recordFrameDigests) {
+                    orderedObservations.add(new OrderedObservation(upload.observation(), upload.frameDigests()));
+                }
                 Fault reply = fault.getAndSet(null);
                 if (reply == Fault.LIVENESS_FAILED || reply == Fault.SERVICE_NOT_READY) {
                     respond(request, reply == Fault.LIVENESS_FAILED ? 422 : 503, Map.of("status", "REJECT",
@@ -565,12 +591,13 @@ public final class IsolatedBusinessHarnessMain {
             }
         }
 
-        private static ParsedUpload parse(byte[] body, String boundary) throws IOException {
+        private ParsedUpload parse(byte[] body, String boundary) throws IOException {
             byte[] delimiter = ascii("--" + boundary);
             byte[] separator = ascii("\r\n--" + boundary);
             byte[] newline = ascii("\r\n");
             byte[] endHeaders = ascii("\r\n\r\n");
             Map<String, String> fields = new HashMap<>();
+            List<String> frameDigests = recordFrameDigests ? new ArrayList<>(8) : List.of();
             int frames = 0;
             long chroma = 0;
             int cursor = 0;
@@ -599,6 +626,9 @@ public final class IsolatedBusinessHarnessMain {
                 } else {
                     require(head.equals(FRAME_HEADER) && ++frames <= 8 && length >= 3 && length <= MAX_JPEG);
                     chroma += jpegChroma(body, cursor, length);
+                    if (recordFrameDigests) {
+                        frameDigests.add(HexFormat.of().formatHex(R07aBusinessHarnessControl.sha256(body, cursor, length)));
+                    }
                 }
                 cursor = partEnd + newline.length;
             }
@@ -610,7 +640,8 @@ public final class IsolatedBusinessHarnessMain {
             require(MODEL.equals(fields.get("modelBundleVersion")) && PREPROCESS.equals(fields.get("preprocessVersion"))
                     && POLICY.equals(fields.get("policyVersion")));
             return new ParsedUpload(fields.get("requestId"),
-                    new Observation(purpose, action, frames, chroma > 12L * frames ? SyntheticIdentity.B : SyntheticIdentity.A));
+                    new Observation(purpose, action, frames, chroma > 12L * frames ? SyntheticIdentity.B : SyntheticIdentity.A),
+                    List.copyOf(frameDigests));
         }
 
         private static long jpegChroma(byte[] body, int start, int length) throws IOException {
@@ -639,7 +670,7 @@ public final class IsolatedBusinessHarnessMain {
             }
         }
 
-        private record ParsedUpload(String requestId, Observation observation) {}
+        private record ParsedUpload(String requestId, Observation observation, List<String> frameDigests) {}
 
         private static void require(boolean valid) {
             if (!valid) throw new IllegalArgumentException("invalid synthetic inference request");
