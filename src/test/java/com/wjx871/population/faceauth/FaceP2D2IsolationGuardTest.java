@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sun.net.httpserver.HttpServer;
@@ -14,20 +15,30 @@ import com.wjx871.population.faceauth.FaceP1MySql84TestDb.D2Settings;
 import com.wjx871.population.faceauth.FaceP1MySql84TestDb.Fingerprint;
 import com.wjx871.population.faceauth.FaceP1MySql84TestDb.IndexPart;
 import com.wjx871.population.faceauth.FaceP1MySql84TestDb.TableShape;
+import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.PrintStream;
+import java.io.StringReader;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.NullAndEmptySource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -200,6 +211,77 @@ class FaceP2D2IsolationGuardTest {
                 IsolatedMySqlBusinessHarnessMain.configDigest(config(20327)));
         assertFalse(IsolatedMySqlBusinessHarnessMain.configDigest(config)
                 .equals(IsolatedMySqlBusinessHarnessMain.configDigest(config(20328))));
+    }
+
+    @Test
+    void r07aSpillSettingsPreserveDocumentedD2DigestAndIsolation(@TempDir Path run) throws Exception {
+        // Public D2 evidence coordinates; this test only parses and hashes them offline.
+        var bootstrap = bootstrap(18870).put("dbUrl", url(13328, "face_d2_app"))
+                .put("expectedSchema", "face_d2_app")
+                .put("expectedServerUuid", "da6700e2-f388-11f1-8000-080058000005")
+                .put("expectedDatadir", "D:\\tmp\\yixun-d2-mysql84\\data\\");
+        var config = read(bootstrap + "\n");
+        var base = IsolatedMySqlBusinessHarnessMain.settings(config);
+        assertFalse(base.containsKey("spring.servlet.multipart.location"));
+        assertThrows(IllegalArgumentException.class,
+                () -> R07aBusinessHarnessControl.fromRunDirectory(run.toString(), run.getParent()));
+        try (var control = R07aBusinessHarnessControl.fromRunDirectory(run.toString(), run)) {
+            var settings = control.settings(base);
+            assertEquals(run.toRealPath().resolve("servlet-spill").toString(),
+                    settings.get("spring.servlet.multipart.location"));
+            assertEquals("0B", settings.get("spring.servlet.multipart.file-size-threshold"));
+            assertTrue(settings.entrySet().containsAll(base.entrySet()));
+            assertEquals("a4a593fe85c13c717db149fd5b4a46c0a4c6cd363dcb535f3378619f072b3c02",
+                    IsolatedMySqlBusinessHarnessMain.configDigest(config));
+        }
+    }
+
+    @Test
+    void r07aMysqlStdinOnlyReturnsCumulativeSpillCounts(@TempDir Path run) throws Exception {
+        try (var control = R07aBusinessHarnessControl.fromRunDirectory(run.toString(), run)) {
+            var zero = JSON.createObjectNode().put("status", "R07A_CONTROL").put("ok", true).put("creates", 0);
+            var unknown = JSON.createObjectNode().put("status", "R07A_CONTROL").put("ok", false)
+                    .put("code", "UNKNOWN_CONTROL");
+            var rejected = unknown.deepCopy().put("code", "CONTROL_REJECTED");
+            assertEquals(List.of(zero, unknown, unknown, unknown, unknown, unknown, rejected, rejected, rejected, zero),
+                    sendReadOnly(control, """
+                            {"op":"spills"}
+                            {"op":"failNext","fault":"SERVICE_NOT_READY"}
+                            {"op":"clearExpectedFault","fault":"SERVICE_NOT_READY"}
+                            {"op":"expireLogin","id":"fixture-id"}
+                            {"op":"observe"}
+                            {"op":"quiet"}
+                            {"op":"spills","id":"fixture-id"}
+                            {"op":"expireLogin","op":"spills"}
+                            {"op":"spills"} {}
+                            {"op":"spills"}
+                            """));
+
+            var spill = Path.of((String) control.settings(Map.of()).get("spring.servlet.multipart.location"));
+            Files.createFile(spill.resolve("ordinary-artifact.part"));
+            var one = zero.deepCopy().put("creates", 1);
+            var reply = sendReadOnly(control, "{\"op\":\"spills\"}\n");
+            long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+            while (reply.equals(List.of(zero)) && System.nanoTime() < deadline) {
+                Thread.sleep(10);
+                reply = sendReadOnly(control, "{\"op\":\"spills\"}\n");
+            }
+            assertEquals(List.of(one), reply);
+            assertEquals(List.of(one), sendReadOnly(control, "{\"op\":\"spills\"}\n"));
+        }
+    }
+
+    private static List<JsonNode> sendReadOnly(R07aBusinessHarnessControl control, String commands) throws IOException {
+        var bytes = new ByteArrayOutputStream();
+        try (var input = new BufferedReader(new StringReader(commands));
+                var output = new PrintStream(bytes, false, StandardCharsets.UTF_8)) {
+            control.serveReadOnly(input, output);
+        }
+        var replies = new ArrayList<JsonNode>();
+        for (String line : bytes.toString(StandardCharsets.UTF_8).lines().toList()) {
+            replies.add(JSON.readTree(line));
+        }
+        return replies;
     }
 
     @Test

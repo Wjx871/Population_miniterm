@@ -93,3 +93,68 @@ Windows 便携 Nginx 不具备 Linux 容器原生只读根、tmpfs、cgroup 隔�
 | CP-34 | 合成回环中私有推理拒绝/503、非 JSON 502/504、公开 401、密码/状态/撤销隔离、一次派发和限频。 | 需将正式模型、目标代理及既有 D2 故障证据按原条件组合复核；继续 BLOCKED。 |
 | CP-43 | Windows Nginx 磁盘目录正反对照和 Servlet 观察，辅以合成日志扫描。 | 缺浏览器、目标容器/Python、宿主 Swap/日志/备份等全链路证据；不更改当前状态。 |
 | CP-44 | 前置加固及合成故障/恢复测试素材，包含密码回退和写请求不重试。 | 缺团队两人正式页面演练、目标环境断网/停服务/开关/未知结果恢复证据；不更改当前状态。 |
+
+## 7. R07-A2：HTTPS 代理与真实隔离服务串联
+
+运行基线：`personal/walker/face-auth/r07-a-https-ingress` @ `1b3c5e7dff549f7e7b1463f6e318a2f094d51e85`，外加本节列出的测试工具工作区改动。证据范围为 E2：只使用程序生成的 320×240 无脸 JPEG。未开浏览器或摄像头，未使用真人样本、未伪造模板、未改部署、生产开关、模型、版本或阈值。这里的 E2 只说明真实服务串联与合同边界，不评价真人识别或活体能力。
+
+`Node 严格 HTTPS → Windows Nginx 1.30.8（原单实例模板）→ 正常 Profile 的 Java test-classpath Harness → 127.0.0.1:18870 / Tailscale SSH → Azure 回环 8870 的正式 Python`。Java 另连独立 MySQL 8.4.8 `127.0.0.1:13328/face_d2_app`。入口只听本机回环，不启诊断容器；普通 `/api/` 的 `10 MiB` 和人脸 `3,145,728 B` 上限分离。本地临时根 CA 2 天、叶证书 1 天，SAN 同时包含 `localhost` 与 `127.0.0.1`；不导入系统信任库。
+
+复现命令（需本轮实机授权与既有 D2 准入，仓库根）：`node scripts/ops/verify-r07a2-real-https-ingress.mjs --run-real`。先读固定恢复标记，再执行仓外签证书和独立回环桩对照；真实系统仅启动已核准的独立数据库和既有正式容器。口令从当前用户 DPAPI 解密入进程内存；正式推理令牌仅经严格 SSH 传到进程内存；测试专用 HMAC 与启动配置走 JVM stdin，MySQL 口令走子进程环境。正常 Java 启动时复核 test classpath、真实监听 PID、`D2-HARNESS-V1` 签名、Hikari 10、`DURABLE_DB_REQUIRED` 和 `/api/health`。通过 HTTPS 不开放 `/_d1/instance` 与 `/_d2/timing-summary`。保持 Java 连接/读取 `1500/5000 ms`、人脸 Nginx 上游两次读间隔 `10 s`。
+
+**写入恢复纪律。** Nginx 不具备模块 D Bridge 的同连接 HMAC 预检。本轮独占运行，在发送业务请求前重新核对监听 PID 和直接回环的实例证明；该检查不等同于对代理上游同一连接的认证。八种有状态 POST 先为操作生成独立 UUID，再向固定 `%LOCALAPPDATA%\yixun\d2-business-recovery\face_d2_app.json` 原子写入 `UNKNOWN`，最后经 HTTPS 派发。文件严格沿用 D2 九字段脱敏结构，操作 UUID 只留内存。明确 Java 响应可完成标记；代理 HTML `413` 必须由同一 trace 的 access log 证实未派发。其它未确认结果保持锁，禁止再写；只允许同一实例签名 `FINISHED` 后核对本人状态及数据库事实再解除。`FINISHED` 只表示处理结束，不证明业务成功。已消费挑战的重提只用于完成核对后的显式 409 负例，不是恢复重试。
+
+**独立数据库只读预检。** 复核实例 UUID `da6700e2-f388-11f1-8000-080058000005`、独立数据目录、`REPEATABLE-READ/+00:00`、`max_connections=151`、关闭 general/slow/binlog；应用账号恰有全局 `USAGE` 和目标 schema 的 SELECT/INSERT/UPDATE/DELETE。九张 InnoDB 表、唯一键 `uk_face_template_active_user`、强制 CHECK `ck_face_challenge_bindings`、`GLOBAL_JWT_CUTOFF=READY`（`1796790659000`）通过；D2-C 存量一条 `REVOKED` 模板，`row_version=2`、`revoked_at=2026-12-09 05:46:43.847 UTC`，密文、nonce 和 tag 均为空。只读查到 1 个有材料权限的启用角色、0 条合格草稿，真实 MySQL 大材料上传为 `NOT_RUN`；A1 的真实 Spring/H2 4 MiB `201` 保留为回归证据。系统 MySQL 和 P1 未连接。
+
+**离线回归。** `mvn.cmd -o '-Djdk.httpclient.disableRetryConnect=true' '-Dpopulation.datasource.replica.enabled=false' '-Dpopulation.redis.enabled=false' '-Dtest=FaceP2D2IsolationGuardTest,FaceP1MySql84TestDbTest,FaceMultipartServletTest,FaceP2D1BusinessFlowIntegrationTest' test`：退出 0，37/93/5/7 共 **142 通过、0 失败、0 错误、0 跳过**。`node scripts/ops/verify-r07a-https-ingress.mjs`：退出 0，**28 通过、0 失败、0 跳过**。`node scripts/ops/r07a/real-recovery.mjs --self-test`：退出 0；独立子进程验证遗留 `UNKNOWN` 阻断，以及修改 `LOCALAPPDATA` 不能改变生产标记路径；未写真实标记。两类 Harness/Control 的新增观察只存在于 test classpath。
+
+### 7.1 实机业务与边界矩阵
+
+| 验收点 | 实测结论 |
+| --- | --- |
+| TLS 与代理隔离 | TLS 1.2/1.3 均为 `200`；错误 SAN、未知 CA、过期证书分别在握手拒绝。`/_d1/instance`、`/_d2/timing-summary`、`/internal/`、`/diag/` 经 HTTPS 均 `404`，未派发到 Java。 |
+| FAPI-01/02 与账号权限 | 密码登录 `200`；普通账号 `REVOKED`、`templateVersion=null`、可登记、不可更新/撤销；最高管理员 `roleRestricted=true`，两种复验均 `403 FACE_FORBIDDEN`。普通账号错误密码 `422 REAUTH_FAILED`，原 JWT 查询 `200`；正确复验发放带随机方向、有效期和冻结 `capturePolicy` 的挑战。 |
+| FAPI-03、06、07 | 登记及人脸登录各 3 次，分别使用 3/6/8 帧与 Content-Length、Chunked、慢速分片。六次正式推理均 `422 NO_FACE`，数据库均 `CONSUMED`，没有生成模板或人脸 JWT；公开接口拒绝不破坏原密码会话。重提已消费挑战为 `409 CHALLENGE_INVALID`，未增加推理计数。 |
+| FAPI-04/05 | 无有效模板时 UPDATE 复验 `409 TEMPLATE_CONFLICT`；旧挑战提交更新 `409 CHALLENGE_INVALID`。撤销错密 `422 REAUTH_FAILED`，正确密幂等 `200 REVOKED`，不触发推理；历史撤销时间、行版本及空载荷均未变化。 |
+| 请求和路由边界 | 单帧 `204,801 B` 返回 Java JSON `413 PAYLOAD_TOO_LARGE`；总长 `3,145,729 B` 返回 Nginx HTML `413`，access log 证明 Java 派发 0；重复 `challengeId`、`clientSummary` 分别 Java JSON `400 INVALID_REQUEST`，推理计数不增。非 POST `405` 且 `Allow` 正确；大小写、尾斜杠、子路径、矩阵参数为 `404`，均未转发。 |
+| JWT、RBAC 和持久撤销 | `/api/auth/me`、已授权 persons `200`；越权 approvals `403`、匿名 persons `401`。四次正常/故障期间登出均 `200`，每次只读核对 `jwt_revocation` 增量为 1；旧 JWT 对 me、本人状态、persons 均 `401`。 |
+| 实际故障和恢复 | 只终止本轮 SSH 隧道，保持 Azure 容器连续运行；FAPI-03 返回 Java JSON `503 FACE_SERVICE_UNAVAILABLE`，Nginx 一次派发、私有 HTTP 计数 +1；挑战 `CONSUMED`。持久标记 `UNKNOWN` → 直接回环查签名 `FINISHED` → 本人仍 `REVOKED` 且数据库旧模板无变化 → `RECONCILED`。显式旧挑战负例 `409`；期间密码、本人状态、幂等撤销及登出均 `200`，旧 JWT `401`。 |
+| 隔离代理错误对照 | 使用同一单实例模板，独立回环桩分别完整接收一次后断连／不响应，得到非 JSON `502/504`。保持原 `10 s` 人脸读间隔；此对照不连接 MySQL、Java 或 Azure。 |
+
+`NOT_RUN`：成功登记、人脸登录的账号/模板后置 `401` 与成功人脸 JWT、有效模板更新和有效模板撤销。原因：仅有上述已撤销历史模板，本轮无真人或可通过视觉的样本，不造模板。材料上传缺启用账号的合格草稿，亦 `NOT_RUN`；不把既有 A1/D2-C 结果计作本轮重跑。
+
+首次实机运行保留为失败记录：业务侧 87 次 HTTPS 观察均与同 trace 的 Nginx access log 对齐，故障锁已完成恢复且回到 `RECONCILED`；重建 SSH 后的只读探针阶段报 `DIRECT_TIMEOUT`，整轮退出 **1**。该轮已恢复 Azure `exited`、释放所有本机监听及独立数据库，远端 diff/`/tmp`/敏感值命中为 `0/0/0`。回执 `D:\tmp\yixun-r07-nginx\run-a2-2026-12-09T15-07-36-623Z-5UK0Ia\a2-summary.json`，54,803 B，SHA-256 `7aaf5a62a1890ab75e88f9567b3d52d32fd38c014e33a7a4a59d5aa5f2f1653a`。收口只在同一受核验隧道的四条只读 GET 对传输异常做有界复查；不重试业务写入，也不放宽错误 HTTP 状态或三项正式超时。复跑是独立运行，均签发新挑战。
+
+### 7.2 最终复跑、三层耗时和资源净核
+
+最终 `--run-real` 退出 **0**，断言失败 **0**；**87** 项 HTTPS 业务/边界观察和 access log 逐一关联。`200×29`、`400×2`、`401×19`、`403×3`、`404×12`、`405×4`、`409×7`、`413×2`、`422×8`、`503×1` 都是矩阵内实际结果。TLS 和回环桩两项另外计。主隧道 PID `5740`、恢复隧道 PID `31052` 前后均实测：无令牌健康 `401`（空体）、诊断健康 `404`、认证健康 `200 UP`、认证就绪 `200 READY`；最终轮两组均无需重读探针。故障期间没有重新启动容器，也没有自动重放业务 POST。
+
+下表为毫秒，单元格顺序 `N / P50 / P95 / max`，分位数采用 nearest-rank。客户端为实际 HTTPS 往返；Nginx 指 access log 的 `requestTime` / `upstreamTime`。边缘提前拒绝未到 Java，不计为 0 ms 上游耗时。全路由分组见脱敏回执。
+
+| 合同分组 | HTTPS 客户端 | Nginx 请求 | Nginx 上游 |
+| --- | ---: | ---: | ---: |
+| 完整转发的合成无脸拒绝（6 次） | 6 / 889 / 1408 / 1408 | 6 / 866 / 1390 / 1390 | 6 / 866 / 1390 / 1390 |
+| 其中 FAPI-03 登记 | 3 / 890 / 1105 / 1105 | 3 / 866 / 1086 / 1086 | 3 / 866 / 1085 / 1085 |
+| 其中 FAPI-07 人脸登录 | 3 / 889 / 1408 / 1408 | 3 / 871 / 1390 / 1390 | 3 / 869 / 1390 / 1390 |
+| 提前拒绝（含合同、鉴权、方向无关的路由/方法和重放） | 51 / 24 / 264 / 572 | 51 / 5 / 241 / 549 | 34 / 11 / 528 / 549 |
+| 断隧道的 Java JSON 503 | 1 / 58 / 58 / 58 | 1 / 39 / 39 / 39 | 1 / 39 / 39 / 39 |
+| 其余普通成功（密码、状态、挑战、撤销、RBAC 等） | 29 / 57 / 295 / 545 | 29 / 37 / 275 / 522 | 29 / 37 / 275 / 522 |
+
+Java → Python 私有 HTTP（独立回环 `/_d2/timing-summary`，已验证 `D2-TIMING-RESPONSE-V1` HMAC、实例 ID、配置摘要）：6 次合成无脸判定 `6 / 672 / 827 / 827 ms`（3 ENROLL、3 LOGIN）；计入一次断隧道的连接失败后 `7 / 672 / 827 / 827 ms`（4 ENROLL、3 LOGIN），丢弃 **0**，读取超时 **0**，其中 **1** 次服务不可用。隔离桩的 Nginx 502 为 **9 ms**、触发原生读取超时的 504 为 **10,013 ms**，不混入真实服务统计。历史 [D2-C](p2-d2-real-integration-plan-and-sop.md#6-d2-c-本人业务闭环) 的 5 次个人真人工程调用为 P50 **1237 ms**、P95/max **2415 ms**、0 超时；输入与门禁工作量不同，不能用这轮无脸样本估算真人容量或收紧 `5000 ms`。Java `1500/5000 ms` 与人脸 Nginx `10 s` 保持不变。
+
+**净核与回执。** 本轮 Nginx client/proxy 临时目录事件 `0/0`，Java Servlet `0B` 专用目录创建事件 `0`；远端 `docker diff=0`、容器 `/tmp=0`，86 行累计容器日志在远端扫描 `0` 命中。正式镜像、权限及安全限额、五份 SHA-256 与 `0644 root:root` 均前后一致；容器恢复 `exited`，远端 `8870` 释放，未关闭 Azure VM。已知口令、JWT、挑战、令牌和合成帧标记扫描，本机真实链路的两个 Nginx 日志及脱敏回执均 `0` 命中。
+
+Nginx 按归属 `-s quit`；Java PID `43188` stdin EOF 退出 `0`；本轮两个隧道 PID 已退出。本机独立 MySQL PID `41124` 停机前 D2 活跃会话 `0`、InnoDB 事务 `0`，`mysqladmin shutdown` 退出 `0`。`8080/8766/8879/10093/13308/13328/18870` 和本轮 `12097/12098/8769/8773/8782` 全部无监听；既有系统 MySQL 监听未变。保留 D2 数据目录、DPAPI 凭据与固定恢复文件（`RECONCILED`，无未决旁文件）。临时 classpath、证书和私钥已移入回收站，未把回收解释为介质擦除。
+
+最终外部回执 `D:\tmp\yixun-r07-nginx\run-a2-2026-12-09T15-16-49-272Z-Yj5aA9\a2-summary.json`，**57,573 B**，SHA-256 **`a841312903f87651647564418a3ee178d8c9c8da709cf1d8ccf446612a7b21fa`**。未提交回执原件、日志、证书或凭据。A1 原文前 18,490 字节按 SHA-256 `353ee18ab781291ee3a15d05b965d4591b55716df19daebeaa84e903db9be549` 逐位核对未改。
+
+### 7.3 CP 证据复审建议
+
+| 检查点 | R07-A2 新证据 | 仍缺与建议 |
+| --- | --- | --- |
+| CP-40 | Windows 严格 HTTPS → 真 Java/MySQL → 正式 Python，含三种上传传输、`3 MiB` 边界、拒绝合同、私有隔离、一次派发和同模板非 JSON 502/504；A1 另有 4 MiB 旧材料 `201`。 | 保持 `IN_PROGRESS`。未验证目标 Linux Nginx 容器、目标网络/信任链和正式前端 HTTPS；真实 MySQL 环境无材料草稿，A2 真实材料上传未跑。 |
+| CP-34 | 正式模型拒绝与受控断隧道 `503`；失败不复活挑战、不改旧模板、不发人脸 JWT。密码、状态、幂等撤销、持久登出仍可用；未知结果通过真实 HMAC 与只读事实恢复。 | 保持 `BLOCKED`，建议结合 P1、D2 和目标代理做原条件裁定；本轮未覆盖目标代理停机/取消或有效模板故障撤销，`G3` 不放行。 |
+| CP-43 | Windows Nginx `0/0`、Java Servlet `0B` 的创建事件 `0`、Azure diff/`/tmp` `0/0`，并完成日志观测。 | 不是目标 Linux 容器或浏览器全链路不落盘通过；仍缺 Linux 只读根、限定 tmpfs 与 Swap、宿主营运日志/转储、文件清理、binlog、备份/保留与密钥退役核查。 |
+| CP-44 | 修复前后都保留可核验回执；受控断 SSH、原请求不重放、状态核对与恢复、密码回退已验证。 | 缺目标设备/部署全套故障场景、正式页面回退和两人联合演练；不放行 `G4`。 |
+
+正式台账仍为 **13/28 PASS**；`G2 PASS`，`G0/G1/G3 BLOCKED`，`G4/G5 NOT_STARTED`。不以本轮 Windows 单实例、程序合成输入或只读日志扫描替代 R07/R08 的目标部署和操作者准入。

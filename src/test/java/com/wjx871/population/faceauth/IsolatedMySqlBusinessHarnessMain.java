@@ -24,8 +24,10 @@ import com.zaxxer.hikari.HikariDataSource;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import java.io.BufferedInputStream;
+import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.net.InetAddress;
 import java.net.ProxySelector;
 import java.net.URI;
@@ -105,10 +107,13 @@ public final class IsolatedMySqlBusinessHarnessMain {
             stage = "BUSINESS_STARTUP";
             var timings = new InferenceTimings();
             String digest = configDigest(config);
-            try (var instance = new HarnessInstance(Base64.getUrlDecoder().decode(config.proofKey()), digest, timings)) {
-                var app = application(config, instance, timings);
+            try (var instance = new HarnessInstance(Base64.getUrlDecoder().decode(config.proofKey()), digest, timings);
+                    var r07 = R07aBusinessHarnessControl.fromEnvironment()) {
+                var base = settings(config);
+                var app = application(r07 == null ? base : r07.settings(base), instance, timings);
                 try (var context = (ServletWebServerApplicationContext) app.run()) {
                     int actualPort = verifyRuntime(context, config, timings);
+                    if (r07 != null) r07.verifyServletConfig(context);
                     instance.ready(actualPort);
                     var fields = new LinkedHashMap<String, Object>();
                     fields.put("status", "READY");
@@ -127,8 +132,13 @@ public final class IsolatedMySqlBusinessHarnessMain {
                     System.out.println(JSON.writeValueAsString(fields));
                     System.out.flush();
                     stage = "STDIN";
-                    while (input.read() != -1) {
-                        // The operator holds the pipe open. EOF closes Spring/Tomcat/Hikari.
+                    if (r07 != null) {
+                        r07.serveReadOnly(new BufferedReader(new InputStreamReader(input, StandardCharsets.UTF_8)),
+                                System.out);
+                    } else {
+                        while (input.read() != -1) {
+                            // The operator holds the pipe open. EOF closes Spring/Tomcat/Hikari.
+                        }
                     }
                 }
             }
@@ -347,8 +357,8 @@ public final class IsolatedMySqlBusinessHarnessMain {
                 Map.entry("face.auth.inference.read-timeout-ms", Integer.toString(READ_TIMEOUT_MS)));
     }
 
-    private static SpringApplication application(Config config, HarnessInstance instance, InferenceTimings timings) {
-        var pinned = settings(config);
+    private static SpringApplication application(Map<String, Object> pinned, HarnessInstance instance,
+            InferenceTimings timings) {
         var environment = new StandardServletEnvironment();
         environment.getPropertySources().remove(StandardEnvironment.SYSTEM_ENVIRONMENT_PROPERTY_SOURCE_NAME);
         environment.getPropertySources().remove(StandardEnvironment.SYSTEM_PROPERTIES_PROPERTY_SOURCE_NAME);

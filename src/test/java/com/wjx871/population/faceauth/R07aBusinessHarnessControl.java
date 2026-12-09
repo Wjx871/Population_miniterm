@@ -3,11 +3,15 @@ package com.wjx871.population.faceauth;
 import static java.nio.file.StandardWatchEventKinds.ENTRY_CREATE;
 import static java.nio.file.StandardWatchEventKinds.OVERFLOW;
 
+import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.ObjectReader;
 import jakarta.servlet.MultipartConfigElement;
 import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -19,13 +23,19 @@ import java.time.ZoneOffset;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.function.Function;
 import java.util.stream.StreamSupport;
 import org.springframework.boot.web.servlet.context.ServletWebServerApplicationContext;
 import org.springframework.jdbc.core.JdbcTemplate;
 
-/** Optional stdin controls for the R07-A1 test subprocess. No HTTP endpoint or production beans. */
+/** Optional stdin controls for the R07-A test subprocesses. No HTTP endpoint or production beans. */
 final class R07aBusinessHarnessControl implements AutoCloseable {
     private static final ObjectMapper JSON = new ObjectMapper();
+    private static final ObjectReader READ_ONLY_COMMANDS = JSON.reader()
+            .with(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
+            .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
+    private static final Map<String, ?> REJECTED_CONTROL = Map.of("ok", false, "code", "CONTROL_REJECTED");
+    private static final Map<String, ?> UNKNOWN_CONTROL = Map.of("ok", false, "code", "UNKNOWN_CONTROL");
     private final Path runDirectory;
     private final Path multipartDirectory;
     private final WatchService watcher;
@@ -33,12 +43,19 @@ final class R07aBusinessHarnessControl implements AutoCloseable {
 
     static R07aBusinessHarnessControl fromEnvironment() throws IOException {
         String requested = System.getenv("R07A_HARNESS_RUN_DIR");
-        if (requested == null) return null;
+        return requested == null ? null : fromRunDirectory(requested, Path.of(""));
+    }
+
+    static R07aBusinessHarnessControl fromRunDirectory(String requested, Path workingDirectory) throws IOException {
         Path directory = Path.of(requested);
-        if (!directory.isAbsolute() || !directory.toRealPath().equals(Path.of("").toRealPath())) {
-            throw new IllegalArgumentException("R07-A1 harness requires its disposable working directory");
+        if (!directory.isAbsolute()) {
+            throw new IllegalArgumentException("R07-A harness requires its disposable working directory");
         }
-        return new R07aBusinessHarnessControl(directory.toRealPath());
+        Path realDirectory = directory.toRealPath();
+        if (!realDirectory.equals(workingDirectory.toRealPath())) {
+            throw new IllegalArgumentException("R07-A harness requires its disposable working directory");
+        }
+        return new R07aBusinessHarnessControl(realDirectory);
     }
 
     private R07aBusinessHarnessControl(Path runDirectory) throws IOException {
@@ -76,18 +93,31 @@ final class R07aBusinessHarnessControl implements AutoCloseable {
 
     void serve(BufferedReader input, IsolatedBusinessHarnessMain.InferenceFixture inference, JdbcTemplate database)
             throws IOException {
+        serve(input, System.out, JSON.reader(), command -> execute(command, inference, database));
+    }
+
+    void serveReadOnly(BufferedReader input, PrintStream output) throws IOException {
+        serve(input, output, READ_ONLY_COMMANDS, command -> {
+            if (!command.isObject() || !command.path("op").isTextual()) return REJECTED_CONTROL;
+            if (!"spills".equals(command.path("op").textValue())) return UNKNOWN_CONTROL;
+            return command.size() == 1 ? spills() : REJECTED_CONTROL;
+        });
+    }
+
+    private static void serve(BufferedReader input, PrintStream output, ObjectReader reader,
+            Function<JsonNode, Map<String, ?>> execute) throws IOException {
         for (String line; (line = readCommand(input)) != null; ) {
             Map<String, ?> result;
             try {
-                result = execute(JSON.readTree(line), inference, database);
+                result = execute.apply(reader.readTree(line));
             } catch (Exception invalid) {
                 // Inputs, fixture identifiers and digests must never be echoed in command responses.
-                result = Map.of("ok", false, "code", "CONTROL_REJECTED");
+                result = REJECTED_CONTROL;
             }
             var envelope = new HashMap<String, Object>(result);
             envelope.put("status", "R07A_CONTROL");
-            System.out.println(JSON.writeValueAsString(envelope));
-            System.out.flush();
+            output.println(JSON.writeValueAsString(envelope));
+            output.flush();
         }
     }
 
@@ -113,9 +143,13 @@ final class R07aBusinessHarnessControl implements AutoCloseable {
             case "clearExpectedFault" -> Map.of("ok", inference.clearStillPendingFault(
                     IsolatedBusinessHarnessMain.Fault.valueOf(command.path("fault").asText())));
             case "expireLogin" -> Map.of("ok", expireLogin(command.path("id").asText(), database));
-            case "spills" -> Map.of("ok", true, "creates", readSpills());
-            default -> Map.of("ok", false, "code", "UNKNOWN_CONTROL");
+            case "spills" -> spills();
+            default -> UNKNOWN_CONTROL;
         };
+    }
+
+    private Map<String, ?> spills() {
+        return Map.of("ok", true, "creates", readSpills());
     }
 
     private static boolean matches(JsonNode command, IsolatedBusinessHarnessMain.OrderedObservation observed) {
