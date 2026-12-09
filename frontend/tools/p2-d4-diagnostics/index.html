@@ -356,6 +356,7 @@
             <span id="business-profile" class="badge badge-neutral">不可用</span>
           </div>
           <p id="business-availability" class="rule-note"></p>
+          <p id="business-recovery" class="business-recovery" role="status" hidden></p>
           <div class="business-controls">
             <label>隔离账号 <input id="business-username" type="text" maxlength="50" autocomplete="off" spellcheck="false" disabled></label>
             <label>当前密码 <input id="business-password" type="password" maxlength="256" autocomplete="off" disabled></label>
@@ -369,6 +370,8 @@
           <p class="rule-note">复验时使用账号当前密码，输入仅发送到受控的隔离 Java 后端。每次使用后清空；人工复验请重新输入。请先查询本人状态与同意版本。</p>
           <div class="business-actions">
             <button type="button" id="business-health" class="btn btn-secondary" disabled>检查业务健康</button>
+            <button type="button" id="business-state-refresh" class="btn btn-secondary" disabled>刷新 Bridge 状态</button>
+            <button type="button" id="business-recover" class="btn btn-secondary" aria-describedby="business-recovery" hidden disabled>检查上游完成并恢复</button>
             <button type="button" id="business-run-all" class="btn btn-primary" disabled>运行合成业务闭环（D-01～D-14）</button>
             <button type="button" id="business-export" class="btn btn-secondary" disabled>导出脱敏步骤</button>
             <button type="button" id="business-reset" class="btn btn-secondary" disabled>重置页面业务状态</button>

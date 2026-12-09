@@ -14,10 +14,12 @@ const STEPS = Object.freeze([
   '获取公开登录挑战', '提交人脸登录', '读取当前会话用户', '有权、越权及匿名 RBAC 检查',
   '密码复验与撤销', '撤销后拒绝人脸登录', '密码回退与登出', '旧令牌拒绝且本人接口关闭',
 ].map((label, index) => [`D-${String(index + 1).padStart(2, '0')}`, label]));
+const READ_STEPS = new Set(['D-02', 'D-05', 'D-09', 'D-10']);
+const OBSERVATION_ACTIONS = new Set(['STATE', 'HEALTH', 'EXPORT', ...READ_STEPS]);
 const HINTS = Object.freeze({
   LOAD_CAMERA: '正在准备帧源', FACE_FORWARD: '请正视镜头', RETURN_FORWARD: '请缓慢回正',
   HOLD: '请保持当前姿态', NO_FACE: '请进入取景区域', READY: '等待手动确认人脸登录',
-  CONFIRM: '前置采集已完成，请检查正脸预览并确认', SUBMIT: '正在提交；结果不明时请先查状态，勿重发',
+  CONFIRM: '前置采集已完成，请检查正脸预览并确认', SUBMIT: '正在提交；停止等待不能撤回已发送的请求',
   LOW_QUALITY: '请调整光照、位置与清晰度', TOO_CLOSE: '请稍微远离摄像头', TOO_FAR: '请靠近摄像头',
   OFF_CENTER: '请移到取景区中央', TRACK_BROKEN: '单脸追踪中断，请重新正视',
   ANALYSIS_GAP: '帧分析断档，请重新正视', FACE_LOST: '持续失脸，请重新正视',
@@ -66,6 +68,9 @@ export function createBusinessConsole({ pageId, onChange, onBystander }) {
   let challenge = null;
   let capture = null;
   let view = null;
+  let stateRead = 'UNREAD';
+  let stateRequest = null;
+  let localUncertainty = null;
   let previewUrl = null;
   let localLock = false;
   let currentStatus = 'IDLE';
@@ -91,8 +96,11 @@ export function createBusinessConsole({ pageId, onChange, onBystander }) {
     rows.set(id, { row, button, status, detail, decision: 'PENDING', receipts: [] });
   }
   const available = () => context.enabled && context.visible && !context.locked && !localLock;
+  const recovery = () => view?.recovery?.status === 'UNKNOWN' ? view.recovery : localUncertainty;
+  const observationOnly = () => !!recovery();
+  const canWrite = () => available() && stateRead === 'READY' && view?.busy === false && !observationOnly();
   const synthetic = () => !context.allowCamera;
-  const canCapture = () => available() && (synthetic() || context.cameraConfirmed) && !document.hidden;
+  const canCapture = () => canWrite() && (synthetic() || context.cameraConfirmed) && !document.hidden;
 
   function announce(status, note) {
     currentStatus = status;
@@ -107,14 +115,44 @@ export function createBusinessConsole({ pageId, onChange, onBystander }) {
       ? '仅限受控的隔离测试后端。此结果不计入正式检查点。'
       : context.reason === 'PREREGISTERED_MODE_LOCKED'
         ? 'PREREGISTERED_MODE_LOCKED · 严格模式不开放业务测试。'
-        : 'BUSINESS_UPSTREAM_NOT_CONFIGURED · 启动 Bridge 时须同时配置回环业务上游与隔离 Profile。';
-    const disabled = !available() || !!operation;
-    for (const control of ['business-health', 'business-reset', 'business-export', 'business-username',
-      'business-password', 'business-identity', 'business-consent']) $(control).disabled = disabled;
+        : 'BUSINESS_UPSTREAM_NOT_CONFIGURED · 模块 D 需要受信任启动的本机 ISOLATED_H2 测试实例。';
+    const disabled = !available() || !!operation || !!stateRequest;
+    const writeDisabled = disabled || !canWrite();
+    for (const control of ['business-health', 'business-export']) $(control).disabled = disabled;
+    $('business-state-refresh').disabled = disabled || !!stateRequest;
+    $('business-recover').hidden = !observationOnly();
+    $('business-recover').disabled = disabled || !!stateRequest || !observationOnly();
+    for (const control of ['business-reset', 'business-password', 'business-identity', 'business-consent']) {
+      $(control).disabled = writeDisabled;
+    }
+    $('business-username').disabled = disabled || observationOnly();
     $('business-identity-wrap').hidden = !synthetic();
     $('business-run-all').hidden = !synthetic();
-    $('business-run-all').disabled = disabled || !synthetic();
-    for (const row of rows.values()) row.button.disabled = disabled;
+    $('business-run-all').disabled = writeDisabled || !synthetic();
+    for (const [id, row] of rows) {
+      const read = READ_STEPS.has(id);
+      row.button.disabled = read ? disabled : writeDisabled;
+      row.button.textContent = read && observationOnly() ? '观察' : '执行';
+    }
+    const unresolved = recovery();
+    const lastRecovery = Array.isArray(view?.recoveryHistory) ? view.recoveryHistory.at(-1) : null;
+    const recoveryBanner = $('business-recovery');
+    recoveryBanner.hidden = !context.enabled || (!unresolved && lastRecovery?.status !== 'UPSTREAM_FINISHED'
+      && stateRead === 'READY' && !view?.busy);
+    recoveryBanner.dataset.state = unresolved ? 'UNKNOWN' : lastRecovery?.status === 'UPSTREAM_FINISHED' ? 'OBSERVATION' : 'PENDING';
+    const stepLabel = (entry) => rows.has(entry?.step) ? `${entry.step} · ` : '';
+    const recoveryNote = unresolved
+      ? `${stepLabel(unresolved)}BUSINESS_RESULT_UNKNOWN · 请求结果未知。当前只允许查看与检查恢复；查询结果仅供观察，请勿重放请求。`
+      : context.locked ? '当前会话未开放业务写入。'
+        : stateRead !== 'READY' ? stateRead === 'UNAVAILABLE'
+          ? '无法读取 Bridge 状态。写入已停用，请重新刷新状态。'
+          : '等待读取 Bridge 状态。'
+          : view?.busy ? 'Bridge 仍在处理业务请求。请稍后刷新状态。'
+            : lastRecovery?.status === 'UPSTREAM_FINISHED'
+              ? `${stepLabel(lastRecovery)}UPSTREAM_FINISHED · 上游请求已结束，原业务结果仍未知。`
+                + (view?.auth?.activeJwtStored ? '可核对本人状态。' : '请用密码重新登录后核对本人状态。')
+              : '';
+    if (recoveryBanner.textContent !== recoveryNote) recoveryBanner.textContent = recoveryNote;
     const status = capture?.state.status ?? 'IDLE';
     $('business-capture').hidden = !capture;
     $('business-camera-start').hidden = synthetic() || status !== 'IDLE';
@@ -125,6 +163,7 @@ export function createBusinessConsole({ pageId, onChange, onBystander }) {
     $('business-recapture').hidden = status !== 'CONFIRM';
     $('business-recapture').disabled = !canCapture() || status !== 'CONFIRM';
     $('business-cancel').disabled = !capture;
+    $('business-cancel').textContent = capture?.op.write ? '停止等待提交结果' : '取消本次业务采集';
     const pending = capture?.pending;
     const requested = pending ?? challenge;
     $('business-challenge').textContent = requested ? `${requested.purpose} · ${formatAction(requested.action)} · `
@@ -134,23 +173,32 @@ export function createBusinessConsole({ pageId, onChange, onBystander }) {
         + ((status === 'IDLE' ? (!context.cameraConfirmed ? '请先确认本人测试范围' : '请手动开始采集')
           : HINTS[capture.state.hint] ?? (['TURN_LEFT', 'TURN_RIGHT'].includes(capture.state.hint)
             ? formatAction(capture.state.hint) : capture.state.hint))) : '';
-    $('business-status').dataset.status = currentStatus;
-    $('business-status').textContent = currentNote;
+    const showUnknown = unresolved && ['IDLE', 'PASS'].includes(currentStatus);
+    $('business-status').dataset.status = showUnknown ? 'UNKNOWN' : currentStatus;
+    $('business-status').textContent = showUnknown ? '有业务请求结果未确认。' : currentNote;
     const auth = view?.auth;
     const user = auth?.user;
     $('business-auth-view').textContent = auth?.activeJwtStored === true
       ? `${cleanAtom(user?.username) ?? '—'} · ${cleanAtom(user?.roleCode) ?? '—'} · ${cleanAtom(user?.roleLevel) ?? '—'} · `
-        + `${cleanAtom(user?.dataScope) ?? '—'} · JWT 已由 Bridge 托管`
+        + `${cleanAtom(user?.dataScope) ?? '—'} · JWT 已由 Bridge 托管${unresolved ? ' · 登录态待核对' : ''}`
       : auth?.revokedJwtStored === true ? '已登出 · 旧 JWT 等待一次撤销验证' : '未登录';
     const face = view?.faceStatus;
     $('business-face-view').textContent = face && ['NOT_ENROLLED', 'ACTIVE', 'REVOKED'].includes(face.status)
       ? `${face.status} · 模板 ${cleanAtom(face.templateVersion) ?? '—'} · 同意版本 ${cleanAtom(face.consent?.version) ?? '—'} · `
         + `可登记 ${face.canEnroll === true ? '是' : '否'} / 可更新 ${face.canUpdate === true ? '是' : '否'} / 可撤销 ${face.canRevoke === true ? '是' : '否'}`
       : '未查询本人状态';
-    for (const item of rows.values()) {
-      item.row.dataset.state = item.decision;
-      item.status.textContent = ({ PENDING: '未执行', BUSY: '进行中', PASS: 'PASS', FAIL: 'FAIL' })[item.decision];
-      item.detail.textContent = item.receipts.length ? item.receipts.map(r =>
+    for (const [id, item] of rows) {
+      const recorded = Array.isArray(view?.steps) ? view.steps.filter(r => r?.step === id).map(r => ({
+        status: Number.isInteger(r.httpStatus) ? r.httpStatus : null, code: Number.isInteger(r.code) ? r.code : null,
+        errorCode: safeCode(r.errorCode),
+      })) : [];
+      const decision = unresolved?.step === id && item.decision !== 'BUSY' ? 'UNKNOWN'
+        : item.decision === 'PENDING' && recorded.length ? 'RECORDED' : item.decision;
+      const receipts = item.decision === 'PENDING' ? recorded : item.receipts;
+      item.row.dataset.state = decision;
+      item.status.textContent = ({ PENDING: '未执行', BUSY: '进行中', PASS: 'PASS', FAIL: 'FAIL', CANCELLED: '已取消',
+        UNKNOWN: '结果未知', OBSERVATION: '仅观察', RECORDED: '已有回执' })[decision];
+      item.detail.textContent = receipts.length ? receipts.map(r =>
         `${r.status ?? '无 HTTP'}/${r.code ?? '—'}${r.errorCode ? `/${r.errorCode}` : ''}`).join(' · ') : '—';
     }
   }
@@ -185,11 +233,13 @@ export function createBusinessConsole({ pageId, onChange, onBystander }) {
     paint();
   }
 
-  async function api(op, route, { method = 'GET', body, mode, step } = {}) {
-    const requireOperation = () => {
-      if (operation !== op || op.controller.signal.aborted || !available()) throw new Error('BUSINESS_OPERATION_CANCELLED');
-    };
-    requireOperation();
+  function markUncertain(write) {
+    localUncertainty = { status: 'UNKNOWN', step: write?.step ?? null };
+    challenge = null;
+    $('business-password').value = '';
+  }
+
+  async function bridgeFetch(route, { method = 'GET', body, mode, step } = {}, signal) {
     const headers = { 'X-D4-Page': pageId };
     if (step) headers['X-Business-Step'] = step;
     if (mode) headers['X-Business-Auth-Mode'] = mode;
@@ -199,20 +249,51 @@ export function createBusinessConsole({ pageId, onChange, onBystander }) {
     }
     const beganAt = NOW();
     const http = await fetch(`/bridge/business/${route}`, {
-      method, body, headers, credentials: 'omit', redirect: 'error', cache: 'no-store', signal: op.controller.signal,
+      method, body, headers, credentials: 'omit', redirect: 'error', cache: 'no-store', signal,
     });
-    const value = await http.json().catch(() => null);
-    requireOperation();
+    const value = await http.json();
     const receivedAt = NOW();
     const receipt = { status: http.status, code: Number.isInteger(value?.code) ? value.code : null,
       errorCode: safeCode(value?.errorCode ?? value?.publicErrorCode ?? value?.data?.errorCode) };
-    if (step) rows.get(step).receipts.push(receipt);
     return { ...receipt, value, data: value?.data ?? null, receivedAt, rtt: receivedAt - beganAt };
+  }
+
+  async function api(op, route, options = {}) {
+    const requireOperation = () => {
+      if (operation !== op || op.controller.signal.aborted || !available()) throw new Error('BUSINESS_OPERATION_CANCELLED');
+    };
+    requireOperation();
+    const { method, step } = options;
+    const write = method === 'POST' && step ? { step } : null;
+    if (write && !canWrite()) throw new Error(observationOnly() ? 'BUSINESS_RESULT_UNKNOWN' : 'BUSINESS_STATE_UNAVAILABLE');
+    if (write) op.write = write;
+    let reply;
+    try {
+      reply = await bridgeFetch(route, options, op.controller.signal);
+      if (write && reply.code === null && reply.errorCode === null) throw new Error('BUSINESS_RESPONSE_UNAVAILABLE');
+    } catch (error) {
+      if (write) {
+        markUncertain(write);
+        throw new Error('BUSINESS_RESULT_UNKNOWN');
+      }
+      requireOperation();
+      throw error;
+    } finally {
+      if (write) op.write = null;
+    }
+    if (step) rows.get(step).receipts.push({ status: reply.status, code: reply.code, errorCode: reply.errorCode });
+    if (reply.errorCode === 'BUSINESS_RESULT_UNKNOWN') {
+      markUncertain(write);
+      throw new Error(reply.errorCode);
+    }
+    if (write) op.writeReplied = true;
+    requireOperation();
+    return reply;
   }
 
   function requireResult(response, status = 200, errorCode = undefined) {
     if (response.status !== status || (errorCode !== undefined && response.errorCode !== errorCode)
-      || (status === 200 && response.code !== 200)) throw new Error('BUSINESS_UNEXPECTED_RESPONSE');
+      || (status === 200 && response.code !== 200)) throw new Error(response.errorCode ?? 'BUSINESS_UNEXPECTED_RESPONSE');
     return response.data;
   }
 
@@ -230,10 +311,50 @@ export function createBusinessConsole({ pageId, onChange, onBystander }) {
     paint();
   }
 
-  async function refreshState(op) {
-    const response = await api(op, 'state');
-    if (response.status === 200 && response.value?.profile === context.profile) view = response.value;
+  function adoptState(response, explicitRecovery = false) {
+    const value = response.value;
+    if (response.status !== 200 || value?.profile !== context.profile || typeof value?.busy !== 'boolean'
+      || (value.recovery !== null && value.recovery?.status !== 'UNKNOWN')) {
+      throw new Error('BUSINESS_STATE_UNAVAILABLE');
+    }
+    view = value;
+    stateRead = 'READY';
+    if (value.recovery || (explicitRecovery && !value.busy)) localUncertainty = null;
+    if (observationOnly()) {
+      challenge = null;
+      $('business-password').value = '';
+    }
     paint();
+  }
+
+  async function refreshState(op) {
+    try {
+      adoptState(await api(op, 'state'));
+    } catch (error) {
+      stateRead = 'UNAVAILABLE';
+      throw error;
+    }
+  }
+
+  async function inspectState() {
+    if (!available() || document.hidden || stateRequest) return;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    stateRequest = controller;
+    stateRead = 'LOADING';
+    paint();
+    try {
+      const reply = await bridgeFetch('state', {}, controller.signal);
+      if (stateRequest === controller) adoptState(reply);
+    } catch {
+      if (stateRequest === controller) stateRead = 'UNAVAILABLE';
+    } finally {
+      clearTimeout(timer);
+      if (stateRequest === controller) {
+        stateRequest = null;
+        paint();
+      }
+    }
   }
 
   async function generate(job, resource) {
@@ -314,8 +435,8 @@ export function createBusinessConsole({ pageId, onChange, onBystander }) {
         // Receiving the projected upstream code means Bridge has already recorded the lock.
         void onBystander(true);
       }
-    } catch {
-      finishCapture(job, null, new Error('BUSINESS_SUBMISSION_UNCONFIRMED'));
+    } catch (error) {
+      finishCapture(job, null, new Error(safeCode(error?.message) ?? 'BUSINESS_CAPTURE_UNAVAILABLE'));
     }
   }
 
@@ -325,8 +446,14 @@ export function createBusinessConsole({ pageId, onChange, onBystander }) {
     job.state = next.state;
     if (['CANCELLED', 'ERROR', 'TIMEOUT'].includes(job.state.status)) {
       challenge = null;
-      if (job.state.submitted) job.op.controller.abort();
-      return finishCapture(job, null, new Error(job.state.status === 'TIMEOUT' ? 'BUSINESS_CHALLENGE_EXPIRED' : 'BUSINESS_CAPTURE_CANCELLED'));
+      const write = job.op.write;
+      if (write) {
+        markUncertain(write);
+        job.op.controller.abort();
+      }
+      const error = write ? 'BUSINESS_RESULT_UNKNOWN' : job.state.status === 'TIMEOUT' ? 'BUSINESS_CHALLENGE_EXPIRED'
+        : job.state.status === 'ERROR' ? 'BUSINESS_CAPTURE_UNAVAILABLE' : 'BUSINESS_CAPTURE_CANCELLED';
+      return finishCapture(job, null, new Error(error));
     }
     paint();
     for (const effect of next.effects) {
@@ -469,10 +596,23 @@ export function createBusinessConsole({ pageId, onChange, onBystander }) {
     return health;
   }
 
+  async function observeStep(op, step) {
+    if (step === 'D-10') {
+      await api(op, 'rbac/persons', { step });
+      await api(op, 'rbac/approvals-pending', { step });
+      await api(op, 'rbac/persons', { step, mode: 'NONE' });
+    } else {
+      await api(op, step === 'D-09' ? 'auth/me' : 'face/status', { step });
+    }
+    await refreshState(op);
+  }
+
   async function operate(action) {
-    if (!available() || operation || (action === 'ALL' && !synthetic())) return;
+    if (!available() || operation || stateRequest || (action === 'ALL' && !synthetic())
+      || (action === 'RECOVER' ? !observationOnly() : !OBSERVATION_ACTIONS.has(action) && !canWrite())) return;
     const op = { controller: new AbortController(), username: $('business-username').value.trim(),
-      consent: $('business-consent').checked, identity: action === 'ALL' ? 'identity-a' : $('business-identity').value };
+      consent: $('business-consent').checked, identity: action === 'ALL' ? 'identity-a' : $('business-identity').value,
+      write: null, writeReplied: false };
     let password = ['ALL', 'D-01', 'D-03', 'D-06', 'D-11', 'D-13'].includes(action) ? $('business-password').value : '';
     if (password || action === 'RESET') $('business-password').value = '';
     operation = op;
@@ -480,9 +620,13 @@ export function createBusinessConsole({ pageId, onChange, onBystander }) {
     announce('BUSY', '正在执行隔离业务请求…');
     onChange();
     try {
-      if (action === 'HEALTH') {
+      if (action === 'STATE') {
+        await refreshState(op);
+        announce(observationOnly() || view.busy ? 'OBSERVATION' : 'PASS', 'Bridge 状态已刷新。');
+      } else if (action === 'HEALTH') {
         const health = await checkHealth(op);
-        announce('PASS', `业务健康 HTTP 200 · 数据库 ${safeCode(health.database) ?? '已报告'} · 撤销存储 ${safeCode(health.revocationStoreStatus) ?? '已报告'}`);
+        announce(observationOnly() ? 'OBSERVATION' : 'PASS',
+          `业务健康 HTTP 200 · 数据库 ${safeCode(health.database) ?? '已报告'} · 撤销存储 ${safeCode(health.revocationStoreStatus) ?? '已报告'}`);
       } else if (action === 'EXPORT') {
         const reply = await api(op, 'export');
         if (reply.status !== 200) throw new Error('BUSINESS_EXPORT_UNAVAILABLE');
@@ -492,16 +636,33 @@ export function createBusinessConsole({ pageId, onChange, onBystander }) {
         link.download = 'yixun-face-business-summary.json';
         link.click();
         setTimeout(() => URL.revokeObjectURL(url), 0);
-        announce('PASS', '已导出 Bridge 的白名单脱敏步骤。');
+        announce(observationOnly() ? 'OBSERVATION' : 'PASS', '已导出 Bridge 的白名单脱敏步骤。');
+      } else if (action === 'RECOVER') {
+        challenge = null;
+        const prior = view?.recoveryHistory?.at(-1);
+        const reply = await api(op, 'session/recover', { method: 'POST' });
+        if (reply.status !== 200) throw new Error(reply.errorCode ?? 'BUSINESS_RECOVERY_UNAVAILABLE');
+        adoptState(reply, true);
+        const terminal = view?.recoveryHistory?.at(-1);
+        const ended = terminal?.status === 'UPSTREAM_FINISHED' && (terminal.at !== prior?.at || terminal.step !== prior?.step);
+        announce(observationOnly() ? 'UNKNOWN' : 'OBSERVATION', ended
+          ? '已确认上游请求结束。原结果仍未知；请用密码重新登录并核对本人状态。'
+          : '恢复检查已返回。请核对当前登录和本人状态，勿重放未确认的请求。');
       } else if (action === 'RESET') {
         challenge = null;
         const reply = await api(op, 'session/reset', { method: 'POST' });
-        if (reply.status !== 200) throw new Error('BUSINESS_RESET_UNAVAILABLE');
+        if (reply.status !== 200) throw new Error(reply.errorCode ?? 'BUSINESS_RESET_UNAVAILABLE');
         for (const item of rows.values()) { item.decision = 'PENDING'; item.receipts = []; }
-        view = null;
         $('business-consent').checked = false;
-        await refreshState(op);
+        adoptState(reply);
         announce('PASS', '已清空当前页面的 Bridge 登录托管和步骤；未改动 Java 测试数据库。');
+      } else if (observationOnly() && READ_STEPS.has(action)) {
+        current = rows.get(action);
+        current.decision = 'BUSY'; current.receipts = [];
+        announce('BUSY', `${action} 正在观察`);
+        await observeStep(op, action);
+        current.decision = 'OBSERVATION';
+        announce('OBSERVATION', `${action} 仅为当前状态观察，不能确认先前请求的结果。`);
       } else {
         if (!op.username) throw new Error('BUSINESS_USERNAME_REQUIRED');
         if (action === 'ALL' && !op.consent) throw new Error('BUSINESS_CONSENT_REQUIRED');
@@ -516,9 +677,20 @@ export function createBusinessConsole({ pageId, onChange, onBystander }) {
         announce('PASS', action === 'ALL' ? '合成闭环 D-01～D-14 均按预期执行。' : `${action} 已按预期执行。`);
       }
     } catch (error) {
-      if (current) current.decision = 'FAIL';
-      const code = safeCode(error?.message) ?? 'BUSINESS_RESULT_UNCONFIRMED';
-      announce('FAIL', `${action} · ${code}。提交失败或结果不明时先查本人状态；不要重放请求。`);
+      const code = safeCode(error?.message) ?? 'BUSINESS_REQUEST_UNAVAILABLE';
+      const cancelled = code === 'BUSINESS_CAPTURE_CANCELLED' || code === 'BUSINESS_OPERATION_CANCELLED';
+      const uncertain = code === 'BUSINESS_RESULT_UNKNOWN'
+        || (action === 'RECOVER' && ['BUSINESS_RESULT_STILL_UNCONFIRMED', 'BUSINESS_REQUEST_IN_FLIGHT'].includes(code));
+      if (current) current.decision = uncertain ? 'UNKNOWN' : cancelled ? 'CANCELLED' : 'FAIL';
+      if (uncertain) {
+        announce('UNKNOWN', `${action} · ${code}。原结果未确认，请勿重放请求。`);
+        stateRead = 'UNREAD';
+      } else if (cancelled) {
+        announce('CANCELLED', op.writeReplied ? '已停止本次操作。已返回的业务请求请查看步骤回执。'
+          : '已取消，本次没有已发送且待确认的业务写入。');
+      } else {
+        announce('FAIL', `${action} · ${code}。`);
+      }
     } finally {
       password = '';
       if (operation === op) operation = null;
@@ -528,17 +700,20 @@ export function createBusinessConsole({ pageId, onChange, onBystander }) {
   }
 
   function cancel() {
+    const write = operation?.write;
+    if (write) markUncertain(write);
+    operation?.controller.abort();
+    stateRequest?.abort();
+    stateRequest = null;
+    stateRead = 'UNREAD';
     challenge = null;
     $('business-password').value = '';
-    if (capture) {
-      if (capture.state.status === 'SUBMIT') capture.op.controller.abort();
-      finishCapture(capture, null, new Error('BUSINESS_CAPTURE_CANCELLED'));
-    }
-    operation?.controller.abort();
+    if (capture) finishCapture(capture, null, new Error(write ? 'BUSINESS_RESULT_UNKNOWN' : 'BUSINESS_CAPTURE_CANCELLED'));
   }
 
   for (const [id, action] of [['business-health', 'HEALTH'], ['business-reset', 'RESET'],
-    ['business-export', 'EXPORT'], ['business-run-all', 'ALL']]) {
+    ['business-export', 'EXPORT'], ['business-run-all', 'ALL'],
+    ['business-state-refresh', 'STATE'], ['business-recover', 'RECOVER']]) {
     $(id).onclick = event => { if (event.isTrusted) void operate(action); };
   }
   $('business-camera-start').onclick = event => { if (event.isTrusted && context.allowCamera) startCapture(capture); };
@@ -560,11 +735,12 @@ export function createBusinessConsole({ pageId, onChange, onBystander }) {
       const scopeChanged = context.allowCamera !== next.allowCamera || (context.cameraConfirmed && !next.cameraConfirmed);
       context = next;
       if (left || scopeChanged || (next.locked && (operation || challenge))) cancel();
+      if (stateRead === 'UNREAD' && !operation) void inspectState();
       paint();
     },
     resetView() {
       cancel();
-      view = null;
+      if (view) view = { ...view, auth: null, faceStatus: null, steps: [] };
       for (const item of rows.values()) { item.decision = 'PENDING'; item.receipts = []; }
       $('business-consent').checked = false;
       announce('IDLE', '当前页面尚未执行隔离业务步骤。');

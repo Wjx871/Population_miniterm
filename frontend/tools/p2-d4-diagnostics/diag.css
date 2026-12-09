@@ -43,6 +43,11 @@
 .business-table :is(th, td) { padding: 6px; border-bottom: 1px solid var(--border); }
 .business-table [data-state="PASS"] td:nth-child(3), #business-status[data-status="PASS"] { color: var(--pass); }
 .business-table [data-state="FAIL"] td:nth-child(3), #business-status[data-status="FAIL"] { color: var(--reject); }
+.business-table [data-state="UNKNOWN"] td:nth-child(3), #business-status[data-status="UNKNOWN"] { color: var(--unknown); }
+.business-table :is([data-state="OBSERVATION"], [data-state="RECORDED"]) td:nth-child(3),
+#business-status[data-status="OBSERVATION"] { color: var(--text-muted); }
+.business-recovery { margin: 0; padding: 8px 12px; border-radius: 5px; background: var(--neutral-bg); }
+.business-recovery[data-state="UNKNOWN"] { color: var(--unknown); background: var(--unknown-bg); }
 
 body {
   margin: 0;

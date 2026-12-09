@@ -59,7 +59,7 @@ async function classpath(temp) {
 }
 
 /** Start Java directly so there is no orphan Maven/Java process on stdin shutdown. */
-async function startJava(temp, classPath, password) {
+async function startJava(temp, classPath, password, identitySecret) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
     !/^(?:JAVA_TOOL_OPTIONS|JDK_JAVA_OPTIONS|_JAVA_OPTIONS|SPRING_|SERVER_|LOGGING_|DB_|REPLICA_|REDIS_|FACE_|JWT_)/iu.test(key)));
   const javaHome = process.env.JAVA_HOME && join(process.env.JAVA_HOME, 'bin', windows ? 'java.exe' : 'java');
@@ -89,7 +89,7 @@ async function startJava(temp, classPath, password) {
     });
     void done.then(() => reject(new Error(startupError)));
   });
-  child.stdin.write(`${password}\n`);
+  child.stdin.write(`${password}\n${identitySecret}\n`);
   async function close() {
     child.stdin.end();
     try {
@@ -103,9 +103,13 @@ async function startJava(temp, classPath, password) {
   try {
     const info = await waitFor(ready, 60_000, 'D1_JAVA_START_TIMEOUT');
     assert.equal(info.profile, 'ISOLATED_H2', 'D1_UNEXPECTED_PROFILE');
+    assert.equal(Number.isSafeInteger(info.pid) && info.pid > 0 && info.pid === child.pid, true, 'D1_UNEXPECTED_PID');
+    assert.equal(typeof info.instanceId === 'string' && /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/u.test(info.instanceId),
+      true, 'D1_INVALID_INSTANCE_ID');
     for (const port of [info.port, info.inferencePort]) assert(Number.isInteger(port) && port > 0 && port <= 65535);
     assert.notEqual(info.port, info.inferencePort);
-    return { origin: `http://127.0.0.1:${info.port}`, ports: [info.port, info.inferencePort], close };
+    return { origin: `http://127.0.0.1:${info.port}`, ports: [info.port, info.inferencePort],
+      identity: { secret: identitySecret, instanceId: info.instanceId, pid: info.pid }, close };
   } catch (error) { await close().catch(() => {}); throw error; }
 }
 
@@ -204,8 +208,9 @@ async function verify(report) {
   const previous = process.env.LOCALAPPDATA;
   const password = randomBytes(28).toString('base64url');
   const diagToken = randomBytes(32).toString('base64url');
-  const passwords = [password, diagToken];
-  const secret = (value) => passwords.some((item) => value.includes(item)) || jwt.test(value);
+  const identitySecret = randomBytes(32).toString('base64url');
+  const secretValues = [password, diagToken, identitySecret];
+  const secret = (value) => secretValues.some((item) => value.includes(item)) || jwt.test(value);
   process.env.LOCALAPPDATA = temp;
   let java;
   let diagnostic;
@@ -222,11 +227,12 @@ async function verify(report) {
     report.phase = 'offline-classpath';
     const cp = await classpath(temp);
     report.phase = 'java';
-    java = await startJava(temp, cp, password);
+    java = await startJava(temp, cp, password, identitySecret);
+    secretValues.push(java.identity.instanceId);
     diagnostic = await startDiagnosticHealth(diagToken, jwt);
     report.phase = 'bridge';
     bridge = await startDiagnosticsBridge({ port: 0, mode: 'exploratory', token: diagToken,
-      upstream: diagnostic.origin, businessUpstream: java.origin, businessProfile: 'ISOLATED_H2' });
+      upstream: diagnostic.origin, businessUpstream: java.origin, businessProfile: 'ISOLATED_H2', businessIdentity: java.identity });
     denyProxy = await rejectProxy();
     report.phase = 'chrome';
     browser = await chromium.launch({ channel: 'chrome', headless: true, args: [
@@ -248,7 +254,9 @@ async function verify(report) {
     context.on('request', (req) => {
       const url = new URL(req.url());
       if (url.origin !== bridge.origin && !['blob:', 'data:'].includes(url.protocol)) errors.push('D1_EXTERNAL');
-      if (req.headers().authorization || req.headers()['x-face-diag-token'] || secret(req.url())) errors.push('D1_BROWSER_CREDENTIAL');
+      if (req.headers().authorization || req.headers()['x-face-diag-token']
+        || Object.keys(req.headers()).some((name) => name.startsWith('x-d1-')) || url.pathname.includes('/_d1/')
+        || secret(req.url())) errors.push('D1_BROWSER_CREDENTIAL');
       if (url.origin !== bridge.origin || !url.pathname.startsWith(`${prefix}/`)) return;
       const path = url.pathname.slice(prefix.length);
       requests.push({ path, mode: req.headers()['x-business-auth-mode'] ?? 'ACTIVE', page: req.headers()['x-d4-page'] });
@@ -362,6 +370,57 @@ async function verify(report) {
     const preserved = await step('D-09', '/auth/me', 200);
     assert.equal(preserved.data?.username, 'population', 'D1_EXISTING_LOGIN_LOST');
     report.differentIdentity = { http: 401, code: 'FACE_AUTH_FAILED', existingSessionHttp: 200 };
+
+    report.phase = 'browser-response-loss';
+    // Forward one real isolated password login, then drop only its browser-facing response.
+    // The separate workbench fixture tests upstream response loss while a Java operation is pending.
+    let dropped = 0;
+    await page.route(`${bridge.origin}${prefix}/auth/login`, async (route) => {
+      try {
+        const actual = await route.fetch({ maxRedirects: 0, timeout: 8000 });
+        const raw = await actual.text();
+        if (actual.status() === 200 && !secret(raw) && JSON.parse(raw)?.data?.token === redacted) dropped++;
+        else errors.push('D1_DROPPED_RESPONSE_NOT_CONFIRMED');
+        await actual.dispose();
+      } catch { errors.push('D1_DROPPED_RESPONSE_NOT_CONFIRMED'); }
+      await route.abort('failed');
+    }, { times: 1 });
+    const loginButton = page.locator('button[data-business-step="D-01"]');
+    const runAllButton = page.locator('#business-run-all');
+    const resetButton = page.locator('#business-reset');
+    const refreshState = page.locator('#business-state-refresh');
+    const recover = page.locator('#business-recover');
+    const uncertain = page.locator('#business-recovery');
+    const exactResponse = (path) => (response) => response.url() === `${bridge.origin}${prefix}${path}`;
+    const beforeLoss = requests.filter(({ path }) => path === '/auth/login').length;
+    await page.locator('#business-password').fill(password);
+    await loginButton.click();
+    await expect(uncertain).toHaveAttribute('data-state', 'UNKNOWN');
+    await expect(page.locator('#business-status')).toHaveAttribute('data-status', 'UNKNOWN');
+    await expect(loginButton).toBeDisabled();
+    await expect(runAllButton).toBeDisabled();
+    await expect(resetButton).toBeDisabled();
+    await expect(page.locator('#business-password')).toHaveValue('');
+    assert.equal(dropped, 1, 'D1_DROP_WAS_NOT_BROWSER_LEG_ONLY');
+
+    const refreshed = page.waitForResponse(exactResponse('/state'));
+    await refreshState.click();
+    assert.equal((await refreshed).status(), 200, 'D1_UNKNOWN_STATE_REFRESH_FAILED');
+    await expect(page.locator('#business-status')).toHaveAttribute('data-status', 'OBSERVATION');
+    await expect(uncertain).toHaveAttribute('data-state', 'UNKNOWN');
+    await expect(runAllButton).toBeDisabled();
+    await expect(resetButton).toBeDisabled();
+    await expect(recover).toBeEnabled();
+    const recovered = page.waitForResponse(exactResponse('/session/recover'));
+    await recover.click();
+    assert.equal((await recovered).status(), 200, 'D1_BROWSER_RECOVERY_FAILED');
+    await expect(recover).toBeHidden();
+    await expect(loginButton).toBeEnabled();
+    await expect(runAllButton).toBeEnabled();
+    await expect(resetButton).toBeEnabled();
+    await expect(page.locator('tr[data-step="D-01"]')).toHaveAttribute('data-state', 'UNKNOWN');
+    assert.equal(requests.filter(({ path }) => path === '/auth/login').length, beforeLoss + 1, 'D1_BROWSER_REPLAYED_LOGIN');
+    report.browserResponseLoss = { responseDropped: dropped, refreshStayedLocked: true, explicitRecoveryUnlocked: true };
 
     report.phase = 'boundary';
     const boundary = [

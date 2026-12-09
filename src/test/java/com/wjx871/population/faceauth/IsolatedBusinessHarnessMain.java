@@ -6,6 +6,11 @@ import com.sun.net.httpserver.HttpServer;
 import com.wjx871.population.PopulationMinitermApplication;
 import com.wjx871.population.faceauth.inference.FaceInferenceClient;
 import com.wjx871.population.faceauth.inference.HttpFaceInferenceClient;
+import jakarta.servlet.DispatcherType;
+import jakarta.servlet.FilterChain;
+import jakarta.servlet.ServletException;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -14,11 +19,14 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.CharBuffer;
 import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -29,17 +37,22 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 import javax.imageio.ImageIO;
 import javax.imageio.stream.MemoryCacheImageInputStream;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.web.embedded.tomcat.TomcatWebServer;
+import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.boot.web.servlet.context.ServletWebServerApplicationContext;
+import org.springframework.core.Ordered;
 import org.springframework.core.env.ConfigurableEnvironment;
 import org.springframework.core.env.MapPropertySource;
 import org.springframework.core.env.StandardEnvironment;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.web.context.support.StandardServletEnvironment;
+import org.springframework.web.filter.OncePerRequestFilter;
 
 /** Test classpath only. No application or transport replacement other than the private inference fixture. */
 public final class IsolatedBusinessHarnessMain {
@@ -48,6 +61,10 @@ public final class IsolatedBusinessHarnessMain {
     static final String PREPROCESS = "r02-bgr112-sface-minifas80-v1";
     static final String POLICY = "r02-policy-v1";
     static final String ANALYZE = "/internal/v1/face/analyze";
+    private static final String PROFILE = "ISOLATED_H2";
+    private static final Pattern PASSWORD = Pattern.compile("[A-Za-z0-9_-]{24,64}");
+    // A 32-byte value has 43 unpadded Base64URL characters and two trailing zero bits.
+    private static final Pattern PROOF_VALUE = Pattern.compile("[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]");
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final SecureRandom RANDOM = new SecureRandom();
 
@@ -61,21 +78,13 @@ public final class IsolatedBusinessHarnessMain {
         var console = System.console();
         try (var input = new BufferedReader(console == null
                 ? new InputStreamReader(System.in, StandardCharsets.US_ASCII) : console.reader())) {
-            String password;
-            if (console == null) {
-                password = readPassword(input);
-            } else {
-                char[] entered = console.readPassword("Temporary synthetic fixture password: ");
-                try {
-                    if (entered == null || !Pattern.matches("[A-Za-z0-9_-]{24,64}", CharBuffer.wrap(entered))) {
-                        throw new IllegalArgumentException();
-                    }
-                    password = new String(entered);
-                } finally {
-                    if (entered != null) Arrays.fill(entered, '\0');
-                }
-            }
-            try (var fixture = new InferenceFixture(false)) {
+            String password = console == null ? readInput(input, 64, PASSWORD)
+                    : readConsole(console.readPassword("Temporary synthetic fixture password: "), PASSWORD);
+            String encodedKey = console == null ? readInput(input, 43, PROOF_VALUE)
+                    : readConsole(console.readPassword("Temporary Harness proof key: "), PROOF_VALUE);
+            try (var instance = new HarnessInstance(Base64.getUrlDecoder().decode(encodedKey));
+                    var fixture = new InferenceFixture(false)) {
+                encodedKey = null;
                 var settings = fixture.settings();
                 var env = new StandardServletEnvironment();
                 // A caller's environment must not select a datasource, Spring profile or connector.
@@ -85,7 +94,10 @@ public final class IsolatedBusinessHarnessMain {
                 var app = new SpringApplication(PopulationMinitermApplication.class);
                 app.setEnvironment(env);
                 app.setAddCommandLineProperties(false);
-                app.addInitializers(ctx -> verifyEnvironment(ctx.getEnvironment(), settings));
+                app.addInitializers(ctx -> {
+                    verifyEnvironment(ctx.getEnvironment(), settings);
+                    ctx.getBeanFactory().registerSingleton("p2D1HarnessInstanceFilter", instance.registration());
+                });
                 // Spring closes Tomcat/Hikari on JVM shutdown; this hook owns only the second listener.
                 var hook = new Thread(fixture::close, "p2-d1-inference-shutdown");
                 Runtime.getRuntime().addShutdownHook(hook);
@@ -93,9 +105,10 @@ public final class IsolatedBusinessHarnessMain {
                     verifyRuntime(context);
                     seedPasswords(context.getBean(JdbcTemplate.class), context.getBean(PasswordEncoder.class), password);
                     password = null;
+                    instance.ready(context.getWebServer().getPort());
                     System.out.printf(
-                            "{\"status\":\"READY\",\"port\":%d,\"profile\":\"ISOLATED_H2\",\"inferencePort\":%d}%n",
-                            context.getWebServer().getPort(), fixture.port());
+                            "{\"status\":\"READY\",\"port\":%d,\"profile\":\"%s\",\"inferencePort\":%d,\"instanceId\":\"%s\",\"pid\":%d}%n",
+                            instance.port, PROFILE, fixture.port(), instance.instanceId, instance.pid);
                     System.out.flush();
                     while (input.read() != -1) {
                         // The parent holds the pipe open. EOF, not browser traffic, ends this run.
@@ -115,19 +128,30 @@ public final class IsolatedBusinessHarnessMain {
         }
     }
 
-    private static String readPassword(BufferedReader input) throws IOException {
-        // Caller generates one ephemeral fixture password and sends it on stdin, never via args.
-        StringBuilder value = new StringBuilder(64);
+    private static String readInput(BufferedReader input, int maxLength, Pattern allowed) throws IOException {
+        // Bootstrap input is bounded and arrives only over stdin.
+        StringBuilder value = new StringBuilder(maxLength);
         for (int next; (next = input.read()) != '\n'; ) {
             if (next == '\r') {
                 if (input.read() != '\n') throw new IllegalArgumentException();
                 break;
             }
-            if (next < 0 || value.length() == 64) throw new IllegalArgumentException();
+            if (next < 0 || value.length() == maxLength) throw new IllegalArgumentException();
             value.append((char) next);
         }
-        if (!Pattern.matches("[A-Za-z0-9_-]{24,64}", value)) throw new IllegalArgumentException();
+        if (!allowed.matcher(value).matches()) throw new IllegalArgumentException();
         return value.toString();
+    }
+
+    private static String readConsole(char[] entered, Pattern allowed) {
+        try {
+            if (entered == null || !allowed.matcher(CharBuffer.wrap(entered)).matches()) {
+                throw new IllegalArgumentException();
+            }
+            return new String(entered);
+        } finally {
+            if (entered != null) Arrays.fill(entered, '\0');
+        }
     }
 
     static void seedPasswords(JdbcTemplate database, PasswordEncoder encoder, String password) {
@@ -169,6 +193,143 @@ public final class IsolatedBusinessHarnessMain {
                 || !(context.getBean(FaceInferenceClient.class) instanceof HttpFaceInferenceClient client)
                 || !client.isConfigured() || context.getBeanProvider(FaceMockShell.class).getIfAvailable() != null) {
             throw new IllegalStateException("isolated runtime did not bind expected listener and real client");
+        }
+    }
+
+    private enum OperationState { NONE, UNKNOWN, IN_FLIGHT, FINISHED }
+
+    /** Registered only by main, on its verified business connector. */
+    private static final class HarnessInstance extends OncePerRequestFilter implements AutoCloseable {
+        private static final String PATH = "/_d1/instance";
+        private static final String OPERATION_HEADER = "X-D1-Operation-Id";
+        private static final int MAX_OPERATIONS = 4096;
+        private static final Pattern OPERATION_ID = Pattern.compile(
+                "[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}");
+        private static final Set<String> POST_PATHS = Set.of("/api/auth/login", "/api/auth/logout",
+                "/api/me/face/reauth", "/api/me/face/enroll", "/api/me/face/template/update", "/api/me/face/revoke",
+                "/api/auth/face/challenge", "/api/auth/face/login");
+        private final byte[] key;
+        private final String instanceId = UUID.randomUUID().toString();
+        private final long pid = ProcessHandle.current().pid();
+        // Bounded for the lifetime of one fixture. Never reopen a finished ID by evicting it.
+        private final Map<String, OperationState> operations = new HashMap<>();
+        private volatile int port;
+
+        HarnessInstance(byte[] key) {
+            this.key = key;
+        }
+
+        FilterRegistrationBean<HarnessInstance> registration() {
+            var registration = new FilterRegistrationBean<>(this);
+            var paths = new ArrayList<>(POST_PATHS);
+            paths.add(PATH);
+            registration.setUrlPatterns(paths);
+            registration.setDispatcherTypes(DispatcherType.REQUEST);
+            // These handlers commit synchronously. Prevent future servlet async work from escaping the tracking scope.
+            registration.setAsyncSupported(false);
+            registration.setOrder(Ordered.HIGHEST_PRECEDENCE);
+            return registration;
+        }
+
+        void ready(int actualPort) {
+            if (actualPort < 1 || actualPort > 65_535) throw new IllegalArgumentException();
+            port = actualPort;
+        }
+
+        @Override
+        protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
+                throws IOException, ServletException {
+            String path = request.getRequestURI();
+            String method = request.getMethod();
+            if (port == 0 || port != request.getLocalPort() || !LOOPBACK.equals(request.getLocalAddr())
+                    || !LOOPBACK.equals(request.getRemoteAddr())) {
+                response.setStatus(503);
+                return;
+            }
+            if (PATH.equals(path)) {
+                prove(request, response, method);
+                return;
+            }
+            // Reject aliases that the container might map to one of the exact registered paths.
+            if (!POST_PATHS.contains(path)) {
+                response.setStatus(404);
+                return;
+            }
+            if (!"POST".equals(method)) {
+                chain.doFilter(request, response);
+                return;
+            }
+            String operationId = singleHeader(request, OPERATION_HEADER);
+            if (operationId == null || !OPERATION_ID.matcher(operationId).matches()) {
+                response.setStatus(400);
+                return;
+            }
+            synchronized (operations) {
+                if (operations.containsKey(operationId)) {
+                    response.setStatus(409);
+                    return;
+                }
+                if (operations.size() >= MAX_OPERATIONS) {
+                    response.setStatus(503);
+                    return;
+                }
+                operations.put(operationId, OperationState.IN_FLIGHT);
+            }
+            try {
+                chain.doFilter(request, response);
+            } finally {
+                synchronized (operations) {
+                    operations.put(operationId, OperationState.FINISHED);
+                }
+            }
+        }
+
+        private void prove(HttpServletRequest request, HttpServletResponse response, String method) throws IOException {
+            response.setHeader("Cache-Control", "no-store");
+            if (!"GET".equals(method) || request.getQueryString() != null) {
+                response.setStatus(404);
+                return;
+            }
+            String nonce = singleHeader(request, "X-D1-Nonce");
+            String operationId = singleHeader(request, OPERATION_HEADER);
+            if (nonce == null || !PROOF_VALUE.matcher(nonce).matches()
+                    || operationId != null && !OPERATION_ID.matcher(operationId).matches()) {
+                response.setStatus(400);
+                return;
+            }
+            OperationState state;
+            synchronized (operations) {
+                state = operationId == null ? OperationState.NONE
+                        : operations.getOrDefault(operationId, OperationState.UNKNOWN);
+            }
+            String message = String.join("\n", "D1-HARNESS-V1", nonce, instanceId, Long.toString(pid), LOOPBACK,
+                    Integer.toString(port), PROFILE, operationId == null ? "-" : operationId, state.name());
+            String proof;
+            try {
+                Mac mac = Mac.getInstance("HmacSHA256");
+                mac.init(new SecretKeySpec(key, "HmacSHA256"));
+                proof = HexFormat.of().formatHex(mac.doFinal(message.getBytes(StandardCharsets.UTF_8)));
+            } catch (GeneralSecurityException failure) {
+                response.setStatus(503);
+                return;
+            }
+            byte[] body = JSON.writeValueAsBytes(Map.of("instanceId", instanceId, "pid", pid, "address", LOOPBACK,
+                    "port", port, "profile", PROFILE, "operationState", state.name(), "proof", proof));
+            response.setContentType("application/json");
+            response.setContentLength(body.length);
+            response.getOutputStream().write(body);
+        }
+
+        private static String singleHeader(HttpServletRequest request, String name) {
+            var values = request.getHeaders(name);
+            if (!values.hasMoreElements()) return null;
+            String value = values.nextElement();
+            return values.hasMoreElements() ? "" : value;
+        }
+
+        @Override
+        public void close() {
+            Arrays.fill(key, (byte) 0);
         }
     }
 

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer, request } from 'node:http';
 import { createConnection } from 'node:net';
@@ -2232,6 +2232,33 @@ test('OPS.2 shutdown receipt does not claim a hung remote request completed', {
 
 const BUSINESS_ROOT = '/bridge/business/';
 const BUSINESS_TEST_CHALLENGE = randomBytes(32).toString('base64url');
+const BUSINESS_PROOF_PATH = '/_d1/instance';
+const BUSINESS_PROFILE = 'ISOLATED_H2';
+const BUSINESS_UUID = /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/u;
+const BUSINESS_HEALTH = { database: 'UP', revocationMode: 'SINGLE_INSTANCE_LOCAL', revocationStoreStatus: 'LOCAL_MEMORY' };
+
+function makeBusinessIdentity() {
+  return { secret: randomBytes(32).toString('base64url'), instanceId: randomUUID(), pid: process.pid };
+}
+
+// Build the wire proof independently of Bridge code so the transport test checks the actual contract.
+function businessProof(identity, nonce, port, operationId, operationState, profile = BUSINESS_PROFILE) {
+  const { instanceId, pid } = identity;
+  const address = '127.0.0.1';
+  const proof = createHmac('sha256', Buffer.from(identity.secret, 'base64url')).update([
+    'D1-HARNESS-V1', nonce, instanceId, String(pid), address, String(port), profile, operationId ?? '-', operationState,
+  ].join('\n'), 'utf8').digest('hex');
+  return { instanceId, pid, address, port, profile, operationState, proof };
+}
+
+function writeBusinessProof(res, proof, headers = {}) {
+  res.writeHead(200, { 'content-type': 'application/json', ...headers }).end(JSON.stringify(proof));
+}
+
+async function businessError(response, status, code) {
+  assert.equal(response.status, status);
+  assert.equal((await response.json()).publicErrorCode, code);
+}
 
 function businessUpload({ frames = 3, mime = 'image/jpeg', bytes = [255, 216, 255, 217], login = true, extra = [] } = {}) {
   const form = new FormData();
@@ -2248,33 +2275,67 @@ function businessApiResponse(res, status, data, extra = {}) {
   }));
 }
 
-async function withBusinessBridge(responder, check, options = {}) {
+async function withBusinessBridge(responder, check, options = {}, upstream = {}) {
   const calls = [];
+  const proofs = [];
+  const traffic = [];
+  const identity = makeBusinessIdentity();
+  const proofBySocket = new WeakMap();
   const java = createServer(async (req, res) => {
     try {
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
       const body = Buffer.concat(chunks);
+      if (req.url === BUSINESS_PROOF_PATH) {
+        const nonce = req.headers['x-d1-nonce'];
+        const operationId = req.headers['x-d1-operation-id'];
+        const cleanHeaders = req.method === 'GET' && body.length === 0 && !('authorization' in req.headers)
+          && !('x-face-diag-token' in req.headers) && !('x-d4-page' in req.headers)
+          && /^[A-Za-z0-9_-]{43}$/u.test(nonce ?? '') && (operationId === undefined || BUSINESS_UUID.test(operationId));
+        const payload = businessProof(identity, nonce, req.socket.localPort, operationId,
+          operationId === undefined ? 'NONE' : (upstream.operationState?.(operationId) ?? 'UNKNOWN'));
+        const earlierProof = proofBySocket.get(req.socket);
+        const entry = { nonce, operationId, cleanHeaders, proof: payload.proof,
+          sameSocketAsNonceProof: Boolean(earlierProof && earlierProof.operationId === undefined) };
+        proofs.push(entry);
+        proofBySocket.set(req.socket, entry);
+        if (upstream.respondToProof) await upstream.respondToProof({ req, res, payload, identity, java, nonce });
+        else writeBusinessProof(res, payload);
+        return;
+      }
       calls.push({ method: req.method, url: req.url });
+      const previousProof = proofBySocket.get(req.socket);
+      proofBySocket.delete(req.socket);
+      traffic.push({ proof: previousProof, operationId: req.headers['x-d1-operation-id'],
+        leakedNonce: 'x-d1-nonce' in req.headers });
       await responder(req, res, body);
     } catch {
-      businessApiResponse(res, 500, null);
+      if (!res.headersSent && !res.destroyed) businessApiResponse(res, 500, null);
+      else res.destroy();
     }
   });
   try {
     await new Promise((resolve, reject) => { java.once('error', reject); java.listen(0, '127.0.0.1', resolve); });
     await withExploratoryBridge({
-      options: { businessUpstream: `http://127.0.0.1:${java.address().port}`, businessProfile: 'ISOLATED_H2', ...options },
+      options: { businessUpstream: `http://127.0.0.1:${java.address().port}`,
+        businessProfile: BUSINESS_PROFILE, businessIdentity: identity, ...options },
     }, async (fixture) => {
       const page = randomUUID();
-      const call = (route, { method = 'GET', data, body, headers = {}, who = page, origin = fixture.bridge.origin } = {}) =>
+      const call = (route, {
+        method = 'GET', data, body, headers = {}, who = page, origin = fixture.bridge.origin, signal,
+      } = {}) =>
         fetch(fixture.bridge.origin + BUSINESS_ROOT + route, {
-          method, redirect: 'manual',
+          method, redirect: 'manual', signal,
           headers: { ...(origin === null ? {} : { Origin: origin }), 'X-D4-Page': who,
             ...(data === undefined ? {} : { 'Content-Type': 'application/json' }), ...headers },
           body: data === undefined ? body : JSON.stringify(data),
         });
-      await check({ ...fixture, page, call, calls });
+      await check({ ...fixture, page, call, calls, identity, proofs, traffic });
+      assert(proofs.every((entry) => entry.cleanHeaders), 'Bridge proof must never carry business credentials');
+      assert.equal(new Set(proofs.map(({ nonce }) => nonce)).size, proofs.length, 'Proof nonces must not be reused');
+      assert(traffic.every((entry, index) => entry.proof && !entry.leakedNonce
+        && (calls[index].method === 'POST' ? BUSINESS_UUID.test(entry.operationId ?? '') : entry.operationId === undefined)),
+      'Every forwarded request must use its authenticated socket, and every POST must have an operation ID');
     });
   } finally {
     java.closeAllConnections();
@@ -2285,13 +2346,18 @@ async function withBusinessBridge(responder, check, options = {}) {
 test('D: business options require an exploratory mode, a paired profile, and a separate literal loopback port', async () => {
   const token = randomBytes(32).toString('base64url');
   const address = 'http://127.0.0.1:18790';
+  const identity = makeBusinessIdentity();
   for (const settings of [
     { businessUpstream: address }, { businessProfile: 'ISOLATED_H2' },
-    { businessUpstream: address, businessProfile: 'PROD' },
-    { businessUpstream: 'http://127.0.0.1:8879', businessProfile: 'ISOLATED_H2' },
-    { businessUpstream: 'http://localhost:18790', businessProfile: 'ISOLATED_H2' },
-    { businessUpstream: 'http://127.0.0.1:18790/health', businessProfile: 'ISOLATED_H2' },
-    { businessUpstream: address, businessProfile: 'ISOLATED_H2', mode: 'preregistered' },
+    { businessIdentity: identity },
+    { businessUpstream: address, businessProfile: BUSINESS_PROFILE },
+    ...['PROD', 'ISOLATED_MYSQL', 'FACE_MOCK'].map((businessProfile) =>
+      ({ businessUpstream: address, businessProfile, businessIdentity: identity })),
+    ...['http://127.0.0.1:8879', 'http://localhost:18790', 'http://127.0.0.1:18790/health'].map((businessUpstream) =>
+      ({ businessUpstream, businessProfile: BUSINESS_PROFILE, businessIdentity: identity })),
+    ...[{ secret: 'bad' }, { instanceId: 'bad' }, { pid: 0 }].map((invalidIdentity) =>
+      ({ businessUpstream: address, businessProfile: BUSINESS_PROFILE, businessIdentity: { ...identity, ...invalidIdentity } })),
+    { businessUpstream: address, businessProfile: BUSINESS_PROFILE, businessIdentity: identity, mode: 'preregistered' },
   ]) {
     await assert.rejects(startDiagnosticsBridge({ port: 0, token, mode: 'exploratory', ...settings }), /D4_INVALID_OPTIONS/u);
   }
@@ -2324,6 +2390,8 @@ test('D: business routes require current page, exact same origin and fixed paths
       ['health', { headers: { 'X-Face-Diag-Token': '' } }, 403],
       ['health?baseUrl=ignored', {}, 400],
       ['health', { headers: { Authorization: 'Bearer caller' } }, 400],
+      ['health', { headers: { 'X-D1-Nonce': 'caller' } }, 400],
+      ['health', { headers: { 'X-D1-Operation-Id': randomUUID() } }, 400],
       ['health', { method: 'POST', origin: null, headers: { 'Sec-Fetch-Site': 'same-origin' } }, 403],
       ['health', { method: 'POST' }, 404],
       ['auth/anything', {}, 404],
@@ -2336,6 +2404,87 @@ test('D: business routes require current page, exact same origin and fixed paths
     assert.equal((await health.json()).data.database, 'DOWN');
     assert.deepEqual(calls, [{ method: 'GET', url: '/api/health' }]);
   });
+});
+
+for (const [label, respondToProof] of [
+  ['signed claims for another loopback port', ({ res, req, identity, nonce }) => {
+    const wrongPort = req.socket.localPort === 1 ? 2 : 1;
+    writeBusinessProof(res, businessProof(identity, nonce, wrongPort, undefined, 'NONE'));
+  }],
+  ['ordinary loopback service with UP health', ({ res }) => res.writeHead(404).end()],
+  ['signed claims for a different profile', ({ res, req, identity, nonce }) => {
+    writeBusinessProof(res, businessProof(identity, nonce, req.socket.localPort, undefined, 'NONE', 'ISOLATED_MYSQL'));
+  }],
+  ['signed claims for another instance ID and PID', ({ res, req, identity, nonce }) => {
+    writeBusinessProof(res, businessProof({ ...identity, instanceId: randomUUID(), pid: identity.pid + 1 },
+      nonce, req.socket.localPort, undefined, 'NONE'));
+  }],
+]) {
+  test(`D R01: rejects ${label} before sending any business request`, async () => {
+    await withBusinessBridge((_req, res) => businessApiResponse(res, 200, BUSINESS_HEALTH),
+      async ({ page, control, call, calls, proofs }) => {
+        await control('page', page);
+        await businessError(await call('health'), 502, 'BUSINESS_UPSTREAM_UNVERIFIED');
+        await businessError(await call('auth/login', { method: 'POST', data: {
+          username: 'viewer', password: randomBytes(24).toString('base64url'),
+        } }), 502, 'BUSINESS_UPSTREAM_UNVERIFIED');
+        await businessError(await call('face/login', { method: 'POST', body: businessUpload() }),
+          502, 'BUSINESS_UPSTREAM_UNVERIFIED');
+        assert.equal(proofs.length, 3);
+        assert.deepEqual(calls, []);
+        const state = await (await call('state')).json();
+        assert.equal(state.recovery, null);
+        assert.equal(state.steps.length, 2);
+        assert(state.steps.every(({ delivery }) => delivery === 'NOT_SENT'));
+      }, {}, { respondToProof });
+  });
+}
+
+test('D R01: a valid proof cannot transfer a password-session upload to a replacement listener', async () => {
+  const attackerCalls = [];
+  const replacement = createServer((req, res) => {
+    attackerCalls.push({ method: req.method, url: req.url });
+    req.resume();
+    businessApiResponse(res, 200, BUSINESS_HEALTH);
+  });
+  const token = Array.from({ length: 3 }, () => randomBytes(24).toString('base64url')).join('.');
+  let replaceOnProof = false;
+  let replacementStarted = false;
+  try {
+    await withBusinessBridge((_req, res) => businessApiResponse(res, 200, {
+      token, tokenType: 'Bearer', expiresIn: 600,
+      user: { username: 'viewer', roleCode: 'QUERY_VIEWER', roleLevel: 'L1', dataScope: 'ALL' },
+    }), async ({ page, control, call, calls, proofs }) => {
+      await control('page', page);
+      assert.equal((await call('auth/login', { method: 'POST', data: {
+        username: 'viewer', password: randomBytes(24).toString('base64url'),
+      } })).status, 200);
+      replaceOnProof = true;
+      await businessError(await call('face/enroll', { method: 'POST', body: businessUpload({ login: false }) }),
+        502, 'BUSINESS_UPSTREAM_UNVERIFIED');
+      assert.equal(replacementStarted, true, 'Replacement occupied the exact previously proved port');
+      assert.equal(proofs.length, 2);
+      assert.deepEqual(calls, [{ method: 'POST', url: '/api/auth/login' }]);
+      assert.deepEqual(attackerCalls, []);
+      const state = await (await call('state')).json();
+      assert.equal(state.recovery, null, 'No mutation crossed the proof boundary');
+      assert.deepEqual(state.steps.map(({ delivery }) => delivery), ['RESULT_CONFIRMED', 'NOT_SENT']);
+    }, {}, { respondToProof: async ({ req, res, payload, java }) => {
+      if (!replaceOnProof) return writeBusinessProof(res, payload);
+      // Keep the original proof socket alive while replacing its listener. The received proof is valid,
+      // but explicitly closes that socket, so there is no authenticated connection for the next request.
+      const port = req.socket.localPort;
+      java.close();
+      await new Promise((resolve, reject) => {
+        replacement.once('error', reject);
+        replacement.listen(port, '127.0.0.1', resolve);
+      });
+      replacementStarted = true;
+      writeBusinessProof(res, payload, { Connection: 'close' });
+    } });
+  } finally {
+    if (replacement.listening) await new Promise((resolve) => { replacement.close(resolve); replacement.closeAllConnections(); });
+  }
 });
 
 test('D: trusts only the allowlisted upload fields, JPEG magic and bounded frame count', async () => {
@@ -2439,7 +2588,9 @@ test('D: upstream redirects fail closed without retry; backend MULTI_FACE trigge
     assert.equal((await call('face/login', { method: 'POST', body: businessUpload() })).status, 422);
     assert.equal((await config()).bridgeSecurityLocked, true);
     assert.equal((await call('face/login', { method: 'POST' })).status, 409);
-    assert.equal((await control('trial/start', page, { 'X-D4-Action': 'TURN_LEFT' })).status, 409);
+    for (const headers of [
+      { 'X-D4-Action': 'TURN_LEFT' }, bStartHeaders(B1, 'TURN_LEFT'), cStartHeaders(C1),
+    ]) assert.equal((await control('trial/start', page, headers)).status, 409);
     assert.equal(calls.length, 2);
     const report = await (await call('export')).json();
     assert.equal(report.steps.at(-1).errorCode, 'MULTI_FACE');
@@ -2473,7 +2624,9 @@ test('D: in-flight business calls bar page takeover, duplicate requests and A/B/
       await entered.promise;
       assert.equal((await control('page', randomUUID())).status, 409);
       assert.equal((await control('page/resume', randomUUID())).status, 409);
-      assert.equal((await control('trial/start', page, { 'X-D4-Action': 'TURN_LEFT' })).status, 409);
+      for (const headers of [
+        { 'X-D4-Action': 'TURN_LEFT' }, bStartHeaders(B1, 'TURN_LEFT'), cStartHeaders(C1),
+      ]) assert.equal((await control('trial/start', page, headers)).status, 409);
       assert.equal((await call('health')).status, 409);
       assert.equal(calls.length, 1);
     } finally {
@@ -2485,4 +2638,148 @@ test('D: in-flight business calls bar page takeover, duplicate requests and A/B/
     assert.equal((await call('health')).status, 409);
     assert.equal(calls.length, 1);
   });
+});
+
+for (const failure of ['lost upstream response', 'browser disconnect']) {
+  test(`D R01: ${failure} quarantines a dispatched mutation until signed completion`, { timeout: 7000 }, async () => {
+    const entered = Promise.withResolvers();
+    const disconnected = Promise.withResolvers();
+    const client = new AbortController();
+    const token = Array.from({ length: 3 }, () => randomBytes(24).toString('base64url')).join('.');
+    const password = randomBytes(24).toString('base64url');
+    const login = { method: 'POST', data: { username: 'viewer', password } };
+    const write = { method: 'POST', headers: { 'X-Business-Step': 'D-11' }, data: { currentPassword: password } };
+    let operation;
+    let operationState = 'IN_FLIGHT';
+    let tamperCompletion = false;
+    let rejectInstance = false;
+    await withBusinessBridge((req, res) => {
+      if (req.url === '/api/health') return businessApiResponse(res, 200, BUSINESS_HEALTH);
+      if (req.url === '/api/auth/login') return businessApiResponse(res, 200, {
+        token, tokenType: 'Bearer', expiresIn: 600,
+        user: { username: 'viewer', roleCode: 'QUERY_VIEWER', roleLevel: 'L1', dataScope: 'ALL' },
+      });
+      operation = req.headers['x-d1-operation-id'];
+      res.once('close', disconnected.resolve);
+      entered.resolve(req.headers.authorization === 'Bearer ' + token);
+      if (failure === 'lost upstream response') res.destroy();
+    }, async ({ page, control, call, calls, proofs, identity, readLedger }) => {
+      await control('page', page);
+      assert.equal((await call('auth/login', login)).status, 200);
+      const response = call('face/revoke', { ...write, signal: client.signal });
+      response.catch(() => {});
+      try {
+        assert.equal(await entered.promise, true, 'Mutation must already have reached the isolated harness');
+        assert.equal(BUSINESS_UUID.test(operation ?? ''), true);
+        if (failure === 'browser disconnect') {
+          client.abort();
+          await assert.rejects(response, { name: 'AbortError' });
+        } else await businessError(await response, 502, 'BUSINESS_RESULT_UNKNOWN');
+        await disconnected.promise;
+      } finally { client.abort(); }
+
+      const getState = (who = page) => call('state', { who }).then((res) => res.json());
+      let state = await getState();
+      for (let attempts = 0; state.busy && attempts < 25; attempts++) {
+        await delay(10);
+        state = await getState();
+      }
+      assert.equal(state.busy, false);
+      assert.equal(state.recovery?.status, 'UNKNOWN');
+      assert.equal(state.recovery?.path, 'face/revoke');
+      assert.equal(state.recovery?.step, 'D-11');
+      assert(Number.isFinite(Date.parse(state.recovery.at)));
+      assert.equal(state.steps.find((row) => row.step === 'D-11')?.delivery, 'RESULT_UNKNOWN');
+      assert.deepEqual(state.recoveryHistory, [state.recovery]);
+      await businessError(await call('face/revoke', write), 409, 'BUSINESS_RESULT_UNKNOWN');
+      await businessError(await call('auth/login', login), 409, 'BUSINESS_RESULT_UNKNOWN');
+      await businessError(await call('session/reset', { method: 'POST' }), 409, 'BUSINESS_RESULT_UNKNOWN');
+
+      // Fresh page authority is allowed once the request settles, but it must inherit the quarantine.
+      const refreshedPage = randomUUID();
+      assert.equal((await control('page', refreshedPage)).status, 200);
+      assert.equal((await call('state')).status, 409);
+      const refreshed = await getState(refreshedPage);
+      assert.deepEqual(refreshed.recovery, state.recovery);
+      assert.equal(refreshed.auth.activeJwtStored, false);
+      await businessError(await call('auth/login', { ...login, who: refreshedPage }), 409, 'BUSINESS_RESULT_UNKNOWN');
+      await businessError(await call('session/reset', { method: 'POST', who: refreshedPage }), 409, 'BUSINESS_RESULT_UNKNOWN');
+      assert.equal((await call('health', { who: refreshedPage })).status, 200);
+      assert.deepEqual(calls.map((row) => row.url), ['/api/auth/login', '/api/me/face/revoke', '/api/health']);
+
+      const recover = () => call('session/recover', { method: 'POST', who: refreshedPage });
+      rejectInstance = true;
+      await businessError(await recover(), 502, 'BUSINESS_UPSTREAM_UNVERIFIED');
+      assert(proofs.every(({ operationId }) => operationId === undefined), 'Do not disclose an operation ID before proving the instance');
+      rejectInstance = false;
+      for (const pendingState of ['UNKNOWN', 'IN_FLIGHT']) {
+        operationState = pendingState;
+        await businessError(await recover(), 409, 'BUSINESS_RESULT_STILL_UNCONFIRMED');
+      }
+      operationState = 'FINISHED';
+      tamperCompletion = true;
+      await businessError(await recover(), 502, 'BUSINESS_UPSTREAM_UNVERIFIED');
+      assert.deepEqual((await getState(refreshedPage)).recovery, state.recovery);
+      tamperCompletion = false;
+      const recovery = await recover();
+      assert.equal(recovery.status, 200);
+      const settled = await recovery.json();
+      assert.equal(settled.recovery, null);
+      assert.deepEqual(settled.auth, { user: null, activeJwtStored: false, revokedJwtStored: false });
+      assert.deepEqual(settled.recoveryHistory.map(({ status, path, step }) => [status, path, step]), [
+        ['UNKNOWN', 'face/revoke', 'D-11'], ['UPSTREAM_FINISHED', 'face/revoke', 'D-11'],
+      ]);
+      const recoveryProofs = proofs.filter(({ operationId }) => operationId !== undefined);
+      assert.equal(recoveryProofs.length, 4);
+      assert(recoveryProofs.every(({ operationId, sameSocketAsNonceProof }) => operationId === operation && sameSocketAsNonceProof));
+      assert.equal(calls.length, 3, 'Recovery must not replay the mutation');
+      assert.equal((await call('auth/login', { ...login, who: refreshedPage })).status, 200);
+
+      const exported = await (await call('export', { who: refreshedPage })).text();
+      assert.deepEqual(JSON.parse(exported).recoveryHistory, settled.recoveryHistory);
+      for (const raw of [exported, JSON.stringify(await getState(refreshedPage)), (await readLedger()).raw]) {
+        assert([token, password, operation, identity.secret, identity.instanceId,
+          ...proofs.flatMap(({ nonce, proof }) => [nonce, proof])].every((value) => !raw.includes(value)),
+        'Recovery evidence must omit credentials and private proof identifiers');
+      }
+    }, {}, {
+      operationState: (operationId) => operationId === operation ? operationState : 'UNKNOWN',
+      respondToProof: ({ res, payload }) => {
+        if (rejectInstance) return res.writeHead(404).end();
+        if (tamperCompletion && payload.operationState === 'FINISHED') {
+          payload.proof = (payload.proof.startsWith('0') ? '1' : '0') + payload.proof.slice(1);
+        }
+        writeBusinessProof(res, payload);
+      },
+    });
+  });
+}
+
+test('D R01: shutdown reports a dispatched mutation with unknown remote completion', { timeout: 7000 }, async () => {
+  const entered = Promise.withResolvers();
+  const pipeName = process.platform === 'win32' ? `yixun-face-bridge-${randomUUID()}` : null;
+  let operation;
+  await withBusinessBridge((req, res) => {
+    operation = req.headers['x-d1-operation-id'];
+    entered.resolve();
+    res.destroy();
+  }, async ({ bridge, page, control, call, identity }) => {
+    await control('page', page);
+    const response = call('face/login', { method: 'POST', body: businessUpload() });
+    response.catch(() => {});
+    await entered.promise;
+    await businessError(await response, 502, 'BUSINESS_RESULT_UNKNOWN');
+    let receipt;
+    if (pipeName) {
+      const { pipe, receipt: report } = sendShutdown(pipeName);
+      try { receipt = (await report).result; } finally { pipe.destroy(); }
+    } else receipt = await bridge.close();
+    assert.equal(receipt.status, 'SHUTDOWN_COMPLETE');
+    assert.equal(receipt.businessProxyStopped, true);
+    assert.equal(receipt.businessRemoteCompletionUnverified, true);
+    assert.equal(receipt.businessUnconfirmedOperation?.status, 'UNKNOWN');
+    assert.equal(receipt.businessUnconfirmedOperation?.path, 'face/login');
+    assert([identity.secret, identity.instanceId, operation, BUSINESS_TEST_CHALLENGE]
+      .every((value) => !JSON.stringify(receipt).includes(value)));
+  }, pipeName ? { controlPipe: pipeName } : {});
 });

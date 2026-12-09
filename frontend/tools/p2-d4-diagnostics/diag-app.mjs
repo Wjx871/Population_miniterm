@@ -1441,7 +1441,7 @@ function applyConfig(value, seq = ++configSeq, replacesSessionId = null) {
   runMode = incomingMode;
   allowCamera = value?.allowCamera === true;
   const enabledBusiness = isExploratory() && value?.businessAuth?.enabled === true
-    && ['ISOLATED_H2', 'ISOLATED_MYSQL', 'FACE_MOCK'].includes(value.businessAuth.profile);
+    && value.businessAuth.profile === 'ISOLATED_H2';
   businessAuth = enabledBusiness ? { enabled: true, profile: value.businessAuth.profile, reason: null }
     : { enabled: false, profile: null, reason: isExploratory() ? 'BUSINESS_UPSTREAM_NOT_CONFIGURED' : 'PREREGISTERED_MODE_LOCKED' };
   if (value && Object.hasOwn(value, 'diagnosticRuleVersion')) {
