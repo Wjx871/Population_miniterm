@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { ASSET_ROOT, LOCK_URL, validateManifest, verifyBytes } from '../p2-d2-guide-assets/fetch_and_verify_assets.mjs';
 import { GUIDE_CONFIG_VERSION } from '../../src/modules/face-capture/candidate-config.js';
+import { BUSINESS_PREFIX, BUSINESS_PROFILES, createBusinessProxy } from './diag-business-proxy.mjs';
 import {
   ACTIONS,
   CALIBRATION_SPEC,
@@ -45,6 +46,7 @@ const CONTENT_TYPES = {
 const SOURCES = new Map([
   ['/', join(HERE, 'index.html')],
   ['/diag-app.mjs', join(HERE, 'diag-app.mjs')],
+  ['/diag-business-app.mjs', join(HERE, 'diag-business-app.mjs')],
   ['/diag-ui.mjs', join(HERE, 'diag-ui.mjs')],
   ['/diag-stats.mjs', join(HERE, 'diag-stats.mjs')],
   ['/pad-capture-machine.mjs', join(HERE, 'pad-capture-machine.mjs')],
@@ -278,7 +280,7 @@ function validTemplateState(state, requiredMode) {
  * Serve the isolated Face Auth Development Test Console and same-origin loopback bridge.
  * Supports PREREGISTERED (strict v3-capture-lock, default) and EXPLORATORY (multi-trial dev mode).
  * Browser headers never reach the upstream inference diagnostic server.
- * @param {{port?:number, upstream?:string, allowCamera?:boolean, token?:string, mode?:string, diagnosticRuleVersion?:string, sessionTtlMs?:number, maxTrials?:number, controlPipe?:string, evidenceDir?:string}} [options]
+ * @param {{port?:number, upstream?:string, allowCamera?:boolean, token?:string, mode?:string, diagnosticRuleVersion?:string, sessionTtlMs?:number, maxTrials?:number, controlPipe?:string, evidenceDir?:string, businessUpstream?:string, businessProfile?:string}} [options]
  */
 export async function startDiagnosticsBridge({
   port = 8766,
@@ -291,6 +293,8 @@ export async function startDiagnosticsBridge({
   maxTrials = 200,
   controlPipe,
   evidenceDir,
+  businessUpstream,
+  businessProfile,
 } = {}) {
   const target = validateLoopbackUpstream(upstream);
   const runMode = normalizeRunMode(mode);
@@ -307,12 +311,20 @@ export async function startDiagnosticsBridge({
     || typeof controlPipe !== 'string' || !CONTROL_PIPE_RE.test(controlPipe))) || (evidenceDir !== undefined && !isExploratory)) {
     throw new Error('D4_INVALID_OPTIONS');
   }
+  let businessTarget;
+  if (businessUpstream !== undefined || businessProfile !== undefined) {
+    if (!isExploratory || !BUSINESS_PROFILES.includes(businessProfile)) throw new Error('D4_INVALID_OPTIONS');
+    try { businessTarget = validateLoopbackUpstream(businessUpstream); }
+    catch { throw new Error('D4_INVALID_OPTIONS'); }
+    if (businessTarget.port === target.port || businessTarget.port === port) throw new Error('D4_INVALID_OPTIONS');
+  }
+  const business = businessTarget ? createBusinessProxy(businessTarget, businessProfile) : null;
   if (typeof token !== 'string' || !/^[\x21-\x7e]{32,256}$/u.test(token)) throw new Error('D4_TOKEN_REQUIRED');
 
   const assets = await mountAssets();
   const calibrationEvidence = !isExploratory && allowCamera ? await createLocalCalibrationEvidence() : null;
   let bridgeSecurityLocked = false;
-  const lockBridge = () => { bridgeSecurityLocked = true; };
+  const lockBridge = () => { bridgeSecurityLocked = true; business?.invalidate(); };
   const openExploratory = (ttlMs, limit) => createLocalExploratoryEvidence({
     allowCamera, sessionTtlMs: ttlMs, maxTrials: limit, evidenceDir, diagnosticRuleVersion, onSecurityLock: lockBridge,
   });
@@ -407,9 +419,11 @@ export async function startDiagnosticsBridge({
   }
   async function closeTemplateIfTerminal(workbenchRun = exploratoryEvidence?.run) {
     if (shuttingDown || sessionTransition || workbenchRun !== exploratoryEvidence?.run) return;
-    if (!workbenchRun || !identityMayHaveTemplate) return;
+    if (!workbenchRun) return;
     const { status: state, lockReason } = workbenchRun.view();
     if (state === 'ACTIVE') return;
+    business?.invalidate();
+    if (!identityMayHaveTemplate) return;
     const reason = state === 'EXPIRED' ? 'SESSION_EXPIRED' : lockReason === 'MAX_TRIALS_REACHED' ? lockReason
       : state === 'LOCKED' ? 'SECURITY_LOCK' : 'SESSION_CLOSED';
     try {
@@ -437,6 +451,10 @@ export async function startDiagnosticsBridge({
     spec: isExploratory ? EXPLORATORY_SPEC : CALIBRATION_SPEC,
     diagnosticRuleVersion,
     allowCamera,
+    businessAuth: {
+      enabled: Boolean(business), profile: business ? businessProfile : null,
+      reason: business ? null : isExploratory ? 'BUSINESS_UPSTREAM_NOT_CONFIGURED' : 'PREREGISTERED_MODE_LOCKED',
+    },
     clientAssets: {
       mediaPipeVersion: '0.10.35',
       faceLandmarker: 'float16/1',
@@ -451,7 +469,7 @@ export async function startDiagnosticsBridge({
   });
 
   function browserResumeState(run) {
-    if (run.hasActiveTrial() || upstreamState.inFlight > 0 || clearPending || activeWrites.size > 0 || sessionTransition) {
+    if (run.hasActiveTrial() || upstreamState.inFlight > 0 || clearPending || activeWrites.size > 0 || sessionTransition || business?.busy) {
       return 'BUSY';
     }
     if (bridgeSecurityLocked || shuttingDown || upstreamState.recoveryRequired || upstreamState.remoteCompletionUnverified) {
@@ -531,6 +549,43 @@ export async function startDiagnosticsBridge({
         return trackWrite(() => workbenchRun.ensureExpiryRecorded());
       };
 
+      if (path.startsWith(BUSINESS_PREFIX) || path === BUSINESS_PREFIX.slice(0, -1)) {
+        if (!isExploratory) throw new BridgeError(404, 'NOT_FOUND');
+        if (!business) throw new BridgeError(503, 'BUSINESS_UPSTREAM_NOT_CONFIGURED');
+        const site = req.headers['sec-fetch-site'];
+        const requestOrigin = req.headers.origin;
+        // Same-origin browser GET does not normally carry Origin; Fetch Metadata supplies the browser's check.
+        if (req.headers['x-face-diag-token'] !== undefined || (site !== undefined && site !== 'same-origin')
+          || (requestOrigin === undefined ? req.method !== 'GET' || site !== 'same-origin' : requestOrigin !== origin)) {
+          throw new BridgeError(403, 'D4_WRONG_ORIGIN');
+        }
+        const page = req.headers['x-d4-page'];
+        if (!UUID_RE.test(page ?? '') || req.url !== path) throw new BridgeError(400, 'INVALID_REQUEST');
+        await maintainExpiry();
+        const readHistory = req.method === 'GET' && ['state', 'export'].some((name) => path === BUSINESS_PREFIX + name);
+        const assertAuthority = (upload = false) => {
+          requireAccepting();
+          ensureCurrent();
+          if (!workbenchRun.pageHasAuthority(page)) {
+            if (workbenchRun.view().status !== 'ACTIVE') {
+              business.invalidate();
+              if (readHistory && business.ownsPage(page)) return;
+            }
+            if (bridgeSecurityLocked) throw new BridgeError(409, 'D4_SECURITY_LOCKED');
+            throw new BridgeError(409, 'D4_PAGE_NOT_AUTHORIZED');
+          }
+          if (bridgeSecurityLocked) throw new BridgeError(409, 'D4_SECURITY_LOCKED');
+          if (!readHistory && workbenchRun.hasActiveTrial()) throw new BridgeError(409, 'D4_TRIAL_IN_PROGRESS');
+          if (upload && allowCamera && !workbenchRun.scopeView().confirmed) throw new BridgeError(409, 'D4_SCOPE_NOT_CONFIRMED');
+        };
+        const result = await business.handle({ req, res, path, page, collect, assertAuthority, onMultipleFaces: async () => {
+          await trackWrite(() => workbenchRun.securityLock('BYSTANDER_OR_UNAUTHORIZED_SUBJECT', 'SUBMIT', null, 'MULTI_FACE'));
+          await closeTemplateIfTerminal(workbenchRun);
+        } });
+        if (!res.destroyed) send(...result);
+        return;
+      }
+
       if (workbenchRun && req.method === 'POST' && [SESSION_CONFIRM_PATH, SESSION_NEW_PATH].includes(path)) {
         if (req.headers.origin !== origin || req.headers['x-face-diag-token'] !== undefined) {
           throw new BridgeError(403, 'D4_WRONG_ORIGIN');
@@ -562,7 +617,7 @@ export async function startDiagnosticsBridge({
           if (!['CLOSED', 'EXPIRED'].includes(status) && !(status === 'LOCKED' && lockReason === 'MAX_TRIALS_REACHED')) {
             throw new BridgeError(409, 'D4_SESSION_NOT_ACTIVE');
           }
-          if (upstreamState.inFlight > 0 || clearPending || activeWrites.size > 0) throw new BridgeError(409, 'D4_UPSTREAM_BUSY');
+          if (upstreamState.inFlight > 0 || clearPending || activeWrites.size > 0 || business?.busy) throw new BridgeError(409, 'D4_UPSTREAM_BUSY');
           if (upstreamState.recoveryRequired || upstreamState.remoteCompletionUnverified) {
             throw new BridgeError(409, 'D4_UPSTREAM_RECOVERY_REQUIRED');
           }
@@ -582,6 +637,7 @@ export async function startDiagnosticsBridge({
                   try { await next.run.closeSession(null, 'BRIDGE_SHUTDOWN'); } finally { await next.close(); }
                 } else {
                   exploratoryEvidence = next;
+                  business?.clear();
                   await previous.close();
                 }
               } catch {
@@ -704,6 +760,7 @@ export async function startDiagnosticsBridge({
         if (state !== 'READY') throw new BridgeError(409, `D4_BROWSER_RESUME_${state}`);
         try { workbenchRun.attachIfIdle(page); }
         catch (error) { throw runError(error); }
+        if (workbenchRun.pageHasAuthority(page)) business?.claim(page);
         return send(200, config(page));
       }
 
@@ -741,19 +798,24 @@ export async function startDiagnosticsBridge({
             requireAccepting();
             ensureCurrent();
             if (path === '/bridge/workbench/page') {
+              if (business?.busy && !workbenchRun.pageHasAuthority(page)) throw new BridgeError(409, 'BUSINESS_REQUEST_IN_FLIGHT');
               await workbenchRun.attach(page);
+              if (workbenchRun.pageHasAuthority(page)) business?.claim(page);
             } else if (start) {
               if (!workbenchRun.scopeView().confirmed) throw new BridgeError(409, 'D4_SCOPE_NOT_CONFIRMED');
               const sampleCategory = req.headers['x-d4-sample-category'];
               if (allowCamera && sampleCategory !== undefined && sampleCategory !== 'LIVE_HUMAN') {
                 throw new BridgeError(403, 'D4_SCOPE_REQUIRES_SEPARATE_ADMISSION');
               }
-              if (upstreamState.inFlight > 0 || clearPending) throw new BridgeError(409, 'D4_UPSTREAM_BUSY');
+              if (upstreamState.inFlight > 0 || clearPending || business?.busy) throw new BridgeError(409, 'D4_UPSTREAM_BUSY');
               if (upstreamState.recoveryRequired) throw new BridgeError(409, 'D4_UPSTREAM_RECOVERY_REQUIRED');
               const action = req.headers['x-d4-action'];
               const mod = req.headers['x-d4-module'] ?? CONSOLE_MODULES.POSE_CAPTURE;
               startedTrial = await workbenchRun.startTrial(
-                page, action, mod, req.headers['x-d4-test-type'], sampleCategory, requireAccepting,
+                page, action, mod, req.headers['x-d4-test-type'], sampleCategory, () => {
+                  requireAccepting();
+                  if (business?.busy) throw new BridgeError(409, 'D4_UPSTREAM_BUSY');
+                },
               );
               if (clientDisconnected || res.destroyed) {
                 await workbenchRun.interruptTrial(startedTrial, {
@@ -1133,6 +1195,7 @@ export async function startDiagnosticsBridge({
       return closing;
     }
     shuttingDown = true;
+    business?.clear();
     clearTimeout(expiryTimer);
     pipeServer?.close();
     for (const [socket, accepted] of pipeSockets) if (!accepted) destroy(socket);
@@ -1213,7 +1276,9 @@ export async function startDiagnosticsBridge({
       server.once('error', reject);
       server.listen(port, '127.0.0.1', resolve);
     });
-    origin = `http://127.0.0.1:${server.address().port}`;
+    const actualPort = server.address().port;
+    if (actualPort === businessTarget?.port) throw new Error('D4_INVALID_OPTIONS');
+    origin = `http://127.0.0.1:${actualPort}`;
     if (controlPipe !== undefined) {
       pipeServer = createPipeServer(acceptPipeSocket);
       await new Promise((resolve, reject) => {
@@ -1250,6 +1315,8 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
       if (arg === '--allow-camera') options.allowCamera = true;
       else if (arg === '--port' && /^\d{1,5}$/u.test(args[i + 1] ?? '')) options.port = Number(args[++i]);
       else if (arg === '--upstream' && args[i + 1]) options.upstream = args[++i];
+      else if (arg === '--business-upstream' && args[i + 1]) options.businessUpstream = args[++i];
+      else if (arg === '--business-profile' && args[i + 1]) options.businessProfile = args[++i];
       else if (arg === '--mode' && args[i + 1]) options.mode = args[++i];
       else if (arg === '--diagnostic-rule-version' && args[i + 1]) options.diagnosticRuleVersion = args[++i];
       else if (arg === '--control-pipe' && CONTROL_PIPE_RE.test(args[i + 1] ?? '')) options.controlPipe = args[++i];

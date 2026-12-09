@@ -92,22 +92,6 @@ export const PLACEHOLDER_MODULES = Object.freeze({
     statusText: 'PREREGISTERED 模式仅开放模块 A；临时登记与身份核验只在 EXPLORATORY 模式下运行。',
     scope: '本页只读。临时模板、身份核验和清除记录不会进入正式预注册验收。',
   },
-  D_FULL_AUTH_FLOW: {
-    title: '模块 D：完整认证业务链路测试',
-    statusText: '待开发（本轮不启动 Java / MySQL 或业务联调）',
-    scope: '仅连接明确授权的隔离测试环境，覆盖冻结契约 FAPI-01～FAPI-07 完整认证链路验证，严禁接入真实人口库。',
-    plannedItems: [
-      'FAPI-01 本人绑定状态 / FAPI-02 密码复验 / FAPI-03 登记 / FAPI-04 更新 / FAPI-05 撤销',
-      'FAPI-06 公开防枚举登录挑战 / FAPI-07 1:1 人脸登录与统一 JWT 签发',
-      'AES-256-GCM 模板加密存储、一次性挑战消耗与 RBAC 会话状态核验',
-      '密码登录回退独立性、推理服务故障隔离与全链路脱敏审计验证',
-    ],
-    extensionPoints: [
-      '在隔离 Bridge 增加受控业务代理配置（仅指向授权测试后端），严格隔离生产域名',
-      '复用公共采集与编码模块对接 FAPI-03/04/07 multipart 提交与局部 401 处理',
-      '记录脱敏业务链路步骤状态与审计追踪 ID，不向浏览器持久化 JWT 或凭据',
-    ],
-  },
 });
 
 function el(tag, className, text) {

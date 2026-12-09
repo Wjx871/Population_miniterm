@@ -99,7 +99,7 @@
       <button type="button" class="nav-tab" data-module="D_FULL_AUTH_FLOW" aria-selected="false">
         <span class="nav-key">模块 D</span>
         <span class="nav-name">完整认证链路</span>
-        <span class="nav-tag tag-pending">待开发</span>
+        <span id="module-d-tag" class="nav-tag tag-pending">仅自由调试</span>
       </button>
     </nav>
 
@@ -349,6 +349,59 @@
         </section>
       </section>
 
+      <section id="module-d-panel" class="module-panel" aria-label="隔离业务链路" hidden>
+        <div class="panel business-panel">
+          <div class="panel-header">
+            <h2>模块 D：完整认证业务链路测试</h2>
+            <span id="business-profile" class="badge badge-neutral">不可用</span>
+          </div>
+          <p id="business-availability" class="rule-note"></p>
+          <div class="business-controls">
+            <label>隔离账号 <input id="business-username" type="text" maxlength="50" autocomplete="off" spellcheck="false" disabled></label>
+            <label>当前密码 <input id="business-password" type="password" maxlength="256" autocomplete="off" disabled></label>
+            <label id="business-identity-wrap">合成身份
+              <select id="business-identity" disabled>
+                <option value="identity-a">身份 A</option><option value="identity-b">异人身份 B</option>
+              </select>
+            </label>
+            <label class="business-consent"><input id="business-consent" type="checkbox" disabled> 明确同意隔离环境的测试登记／更新</label>
+          </div>
+          <p class="rule-note">复验时使用账号当前密码，输入仅发送到受控的隔离 Java 后端。每次使用后清空；人工复验请重新输入。请先查询本人状态与同意版本。</p>
+          <div class="business-actions">
+            <button type="button" id="business-health" class="btn btn-secondary" disabled>检查业务健康</button>
+            <button type="button" id="business-run-all" class="btn btn-primary" disabled>运行合成业务闭环（D-01～D-14）</button>
+            <button type="button" id="business-export" class="btn btn-secondary" disabled>导出脱敏步骤</button>
+            <button type="button" id="business-reset" class="btn btn-secondary" disabled>重置页面业务状态</button>
+          </div>
+          <p id="business-status" role="status" data-status="IDLE">尚未执行。</p>
+          <dl class="business-summary">
+            <div><dt>当前登录态</dt><dd id="business-auth-view">未登录</dd></div>
+            <div><dt>本人模板状态</dt><dd id="business-face-view">未查询本人状态</dd></div>
+            <div><dt>当前挑战（不显示 ID）</dt><dd id="business-challenge">未持有可提交的挑战</dd></div>
+          </dl>
+          <section id="business-capture" class="diagnostic-options" aria-label="业务采集" hidden>
+            <p id="business-capture-progress" role="status"></p>
+            <div class="business-viewfinder">
+              <video id="business-video" muted playsinline hidden></video>
+              <canvas id="business-canvas" width="640" height="480" hidden></canvas>
+              <img id="business-preview" alt="待确认的正脸帧（仅内存）" hidden>
+            </div>
+            <div class="business-actions">
+              <button type="button" id="business-camera-start" class="btn btn-primary" hidden disabled>开始采集（真人）</button>
+              <button type="button" id="business-confirm" class="btn btn-primary" hidden disabled>确认提交</button>
+              <button type="button" id="business-recapture" class="btn btn-secondary" hidden disabled>本地重拍</button>
+              <button type="button" id="business-cancel" class="btn btn-secondary" disabled>取消本次业务采集</button>
+            </div>
+          </section>
+          <div class="business-table-wrap">
+            <table class="business-table">
+              <caption>业务验证步骤</caption>
+              <thead><tr><th scope="col">步骤</th><th scope="col">操作</th><th scope="col">结果</th><th scope="col">HTTP / 业务码 / 错误</th><th scope="col">手动触发</th></tr></thead>
+              <tbody id="business-steps"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
       <section id="module-placeholder-panel" class="module-panel" hidden></section>
     </main>
   </div>

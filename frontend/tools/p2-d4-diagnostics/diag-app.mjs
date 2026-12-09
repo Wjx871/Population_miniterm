@@ -19,6 +19,7 @@ import {
   expectedFramesForTestType, IDENTITY_TEST_TYPES, RESULT_SCOPE_BY_TEST_TYPE,
 } from './diag-stats.mjs';
 import { createPadCaptureReducer } from './pad-capture-machine.mjs';
+import { createBusinessConsole } from './diag-business-app.mjs';
 import {
   formatAction,
   renderHistoryTable,
@@ -198,6 +199,16 @@ let historyFilter = 'ALL';
 let historyTestFilter = 'ALL';
 let historyIdentityFilter = 'ALL';
 let selectedHistoryKey = null;
+let businessAuth = { enabled: false, profile: null, reason: 'PREREGISTERED_MODE_LOCKED' };
+const business = createBusinessConsole({ pageId, onChange: paint,
+  onBystander: (alreadyReported) => {
+    if (!alreadyReported) return abortExploratoryTrial('BYSTANDER_OR_UNAUTHORIZED_SUBJECT', state, { phaseOverride: 'CAPTURE' });
+    bridgeSecurityLocked = true;
+    workbench = { ...workbench, status: 'LOCKED', lockReason: 'BYSTANDER_OR_UNAUTHORIZED_SUBJECT', activeTrial: null };
+    paint();
+    return refreshConfig();
+  },
+});
 
 function isExploratory() {
   return runMode === 'EXPLORATORY';
@@ -217,7 +228,7 @@ function hasCapturePanel() {
 }
 
 function trialBusy() {
-  return !!identityRequest || !!healthCall || !!activeTrialId || LIVE.includes(state.status);
+  return !!identityRequest || !!healthCall || !!activeTrialId || LIVE.includes(state.status) || business.busy;
 }
 
 function canStartIdentityTrial(testType) {
@@ -399,12 +410,13 @@ function paint() {
   const testType = testTypeSelected();
   const moduleB = isExploratory() && activeModule === 'B_LIVENESS';
   const moduleC = isExploratory() && activeModule === 'C_ENROLL_VERIFY';
+  const moduleD = activeModule === 'D_FULL_AUTH_FLOW';
   const padOnly = testType === 'B2_PASSIVE_PAD_ONLY';
   const frameTarget = expectedFramesForTestType(testType);
   const capturePanelVisible = hasCapturePanel();
   $('module-a-panel').hidden = !capturePanelVisible;
-  $('module-placeholder-panel').hidden = capturePanelVisible;
-  if (capturePanelVisible) displayedPlaceholder = null;
+  $('module-placeholder-panel').hidden = capturePanelVisible || moduleD;
+  if (capturePanelVisible || moduleD) displayedPlaceholder = null;
   else if (displayedPlaceholder !== activeModule) {
     renderPlaceholderModule($('module-placeholder-panel'), activeModule);
     displayedPlaceholder = activeModule;
@@ -413,6 +425,11 @@ function paint() {
     $(name).className = `nav-tag ${isExploratory() ? 'tag-ready' : 'tag-pending'}`;
     $(name).textContent = isExploratory() ? '已启用' : '仅自由调试';
   }
+  $('module-d-tag').className = `nav-tag ${businessAuth.enabled ? 'tag-ready' : 'tag-pending'}`;
+  $('module-d-tag').textContent = businessAuth.enabled ? `业务链路 · ${businessAuth.profile}`
+    : isExploratory() ? '业务后端未配置' : '仅自由调试';
+  business.update({ ...businessAuth, visible: moduleD, allowCamera, cameraConfirmed: cameraScopeConfirmed(),
+    locked: locked || disposed || sessionAuthorityUnavailable || !!activeTrialId || !!workbench?.activeTrial || !!sessionOperation });
   $('module-b-controls').hidden = !moduleB;
   $('test-type').disabled = !moduleB || busy || disposed || locked;
   $('test-scope-note').textContent = TEST_SCOPE_NOTE[testType] ?? '';
@@ -1423,6 +1440,10 @@ function applyConfig(value, seq = ++configSeq, replacesSessionId = null) {
   lastAppliedConfigSeq = seq;
   runMode = incomingMode;
   allowCamera = value?.allowCamera === true;
+  const enabledBusiness = isExploratory() && value?.businessAuth?.enabled === true
+    && ['ISOLATED_H2', 'ISOLATED_MYSQL', 'FACE_MOCK'].includes(value.businessAuth.profile);
+  businessAuth = enabledBusiness ? { enabled: true, profile: value.businessAuth.profile, reason: null }
+    : { enabled: false, profile: null, reason: isExploratory() ? 'BUSINESS_UPSTREAM_NOT_CONFIGURED' : 'PREREGISTERED_MODE_LOCKED' };
   if (value && Object.hasOwn(value, 'diagnosticRuleVersion')) {
     configuredDiagnosticRule = DIAGNOSTIC_RULE_VERSIONS.includes(value.diagnosticRuleVersion)
       ? value.diagnosticRuleVersion : null;
@@ -1601,6 +1622,7 @@ async function abortExploratoryTrial(reason, at = state, {
 
 async function closeExploratorySession() {
   if (!isExploratory() || isSessionLocked() || disposed || sessionOperation) return;
+  business.cancel();
   sessionOperation = 'CLOSE';
   activeTrialId = null;
   trialPhase = 'IDLE';
@@ -1624,6 +1646,7 @@ async function closeExploratorySession() {
 }
 
 function resetExploratorySessionView() {
+  business.resetView();
   activeTrialToken++;
   activeTrialId = null;
   identityRequest?.abort();
@@ -1870,6 +1893,7 @@ document.addEventListener('visibilitychange', () => {
     if (isExploratory() && !disposed) paint();
     return;
   }
+  business.cancel();
   if (isExploratory() && (healthCall || LIVE.includes(state.status) || activeTrialId)) {
     void abortExploratoryTrial('CLIENT_INTERRUPTED');
   } else if (allowCamera && (healthCall || LIVE.includes(state.status))) {
@@ -1887,6 +1911,7 @@ const ticker = setInterval(() => {
 
 window.addEventListener('pagehide', () => {
   disposed = true;
+  business.cancel();
   identityRequest?.abort();
   clearInterval(ticker);
   if (isExploratory() && activeTrialId) {

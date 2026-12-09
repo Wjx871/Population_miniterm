@@ -15,7 +15,7 @@
 | **双模式隔离（EXPLORATORY / PREREGISTERED）** | **已实现** | 通过 Bridge 启动参数 `--mode exploratory` / `--mode preregistered` 固定；测试开始后不可在界面切换。默认 `preregistered` 100% 保持原 v3 捕获锁行为。 |
 | **模块 B：主动与被动活体检测** | **已实现（仅自由模式；本轮只跑合成夹具）** | B1 完整活体诊断、B2 独立被动 PAD、B3 主动与连续性。显示失败类别、未执行门禁、分模型与融合计数，按专项和样本类别保留脱敏统计。 |
 | **模块 C：人脸登记与 1:1 身份核验** | **已实现（仅自由模式；本轮只跑合成夹具）** | 独立登记、模板状态、显式替换与清除，同一会话内的 1:1 核验。测试结果不签发 JWT、不接入数据库、不构成正式登录。 |
-| **模块 D：完整认证业务链路测试** | **预留（待开发）** | 已提供导航入口与只读规划说明；待 P2-F / R07 / R08 仅连接授权隔离测试环境验证 FAPI-01～FAPI-07、JWT/RBAC、密码回退与脱敏审计。 |
+| **模块 D：完整认证业务链路测试** | **已实现（仅配置业务上游的自由模式；D1 使用合成数据）** | 验证 FAPI-01～FAPI-07、JWT/RBAC、密码回退、登出与脱敏步骤。默认工作台不启用；不复用模块 C 临时模板。 |
 | **Windows 个人自主启停** | **P2-OPS.2 / P2-F-R03 阶段二；本次版本的真实 Azure 一键启停待独立验收** | 本人范围逐会话确认，独立 Bridge、隧道与临时容器；不继承往轮真人准入。历次人工探索性证据单独归档。 |
 
 ---
@@ -191,10 +191,30 @@ Python 从 `services/face-auth/` 执行；Node 和构建从 `frontend/` 执行�
 | 自由模式 Chrome | `node tools/p2-d4-diagnostics/verify_workbench.mjs` | 19 个基线试次与 7 个 R03 试次通过，另验证版本冲突提示、会话生命周期和安全锁。A 仍因姿态分歧阻断；B1/B3 有警告仍通过；B2 只对照脸数；C1 成功登记、C2 实际返回 `MATCH` 与 `NO_MATCH`。0 外联、0 真实相机调用、0 浏览器令牌暴露、0 页面异常，无新截图。 |
 | 生产构建与隔离核对 | `npm.cmd run build -- --outDir D:/CodexTemp/p2-f-r03-dist-6f342dbdd0c8441c9e5a991311d2224a` | Vite 转换 2,501 个模块，退出 0。扫描 169 个文件，未发现工作台/MediaPipe 引用、`.wasm` 或 `.task`；临时目录已移入回收站。 |
 
-## 5. 模块 D 后续接入最小扩展点
+## 5. 模块 D：隔离业务链路
 
-1. **共享层复用**：新模块直接复用 `frontend/src/modules/face-capture/`（采集 FSM、平滑、JPEG 预算）、`diag-stats.mjs`（白名单投影、统计与导出）、`diag-evidence.mjs`（试次锁与追加式 JSONL 写入）、`diag-bridge-server.mjs`（同源/CSP/令牌隔离/SSRF 防护）与 `diag-ui.mjs`（状态卡片与历史表格）。
-2. **模块 D（完整认证业务链路）**：后续为隔离 Bridge 增加显式受控业务后端地址校验（仅授权隔离环境），封装 FAPI-01～FAPI-07 步骤面板（复用局部 401 处理且不向浏览器存储持久化 JWT），沿用显式白名单审计日志。模块 C 没有接通上述流程。
+模块 D 使用单独的受控业务代理，正式采集核心仍从 `/core/index.js` 复用。启动器、A/B/C 默认配置和严格预注册模式保持原样；未给自由模式配置业务上游时，D 显示 `BUSINESS_UPSTREAM_NOT_CONFIGURED`。业务数据不进入 A/B/C 的诊断试次或模板库。
+
+**复验 D1（只用合成数据）**：在 `frontend/` 运行 `node tools/p2-d4-diagnostics/verify_business_console.mjs`。脚本启动本机隔离 Java、H2、回环合成推理替身、Bridge 和 Chrome，结束后关闭其自有进程及监听。
+
+**手动合成联调**：在仓库根构建测试 classpath 后启动 Java。启动器会无回显读取一次 24～64 字符的临时合成口令（仅 `A-Z a-z 0-9 _ -`）；在另一个终端继续启动 Bridge。请勿输入真实账号口令。`READY` 只输出端口和 `ISOLATED_H2` 标签。
+
+```powershell
+$cpFile = Join-Path $env:TEMP ('p2-d1-cp-' + [guid]::NewGuid().ToString('N') + '.txt')
+mvn -o -q '-DskipTests' test-compile dependency:build-classpath '-DincludeScope=test' "-Dmdep.outputFile=$cpFile"
+if ($LASTEXITCODE -ne 0) { throw '未能构建隔离测试 classpath' }
+$cp = "$(Resolve-Path target/test-classes);$(Resolve-Path target/classes);$([IO.File]::ReadAllText($cpFile).Trim())"
+try {
+  java '-Djdk.httpclient.disableRetryConnect=true' -cp $cp com.wjx871.population.faceauth.IsolatedBusinessHarnessMain
+} finally {
+  Add-Type -AssemblyName Microsoft.VisualBasic
+  [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($cpFile, 'OnlyErrorDialogs', 'SendToRecycleBin')
+}
+```
+
+按 §2.1 启动本地合成诊断夹具及自由模式 Bridge；在 **Bridge** 命令追加 `--business-upstream http://127.0.0.1:<READY.port> --business-profile ISOLATED_H2`，不要使用 `inferencePort` 或把业务端口设成诊断端口。合成联调不加 `--allow-camera`。页面进入模块 D 检查业务健康，输入 H2 合成账号 `viewer` 或 `population` 与该次临时口令、明确勾选测试登记/更新同意，再手动运行 D-01～D-14 或一键合成闭环。异人负例使用 `identity-b` 合成图，人脸拒绝后可用 D-09 核对原会话仍有效。
+
+JWT 仅按当前页面托管在 Bridge 内存；步骤导出是白名单摘要，挑战原值只用于当次采集。重置清除页面的托管状态和步骤，不撤销 Java 库内的模板；需要撤销时用 D-11。联调完结束会话并按 `Ctrl+C` 停止自有 Bridge 和合成夹具，结束 Java 的 stdin（控制台 EOF 或 `Ctrl+C`）。真人采集另需本轮书面准入与本人范围确认，手动开始和确认提交；D1 未运行真人模式。完整契约和配置见 [后端联调草案](p2-d-backend-handoff.md)。
 
 ## 6. 模块 C 离线证据
 

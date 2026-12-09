@@ -1,0 +1,573 @@
+import {
+  CANDIDATE_CAPTURE_CONFIG as GUIDE, createCaptureState, reduceCapture, validateCapturePolicy,
+  deriveChallengeDeadline, createSyntheticFrameSource, createCameraFrameSource, createFrameScheduler,
+  createMediaPipeWorkerAdapter, createPoseSmoother, encodeFrozenFrameJpeg, buildFaceSubmitFormData,
+} from '/core/index.js';
+import { renderYawFrame } from '/d2/render-yaw.mjs';
+import { imageYawForSyntheticAction, toImageAxisObservation } from './diag-direction.mjs';
+import { formatAction } from './diag-ui.mjs';
+
+const CAPTURE_LIVE = new Set(['LOAD_CAMERA', 'WAIT_SINGLE', 'FRONT_STABLE', 'TURN_GUIDE', 'TURN_HOLD',
+  'RETURN_STABLE', 'READY', 'CONFIRM', 'SUBMIT']);
+const STEPS = Object.freeze([
+  '密码登录', '查询本人绑定状态', '登记前复验与同意', '提交登记', '确认模板有效', '复验与更新模板',
+  '获取公开登录挑战', '提交人脸登录', '读取当前会话用户', '有权、越权及匿名 RBAC 检查',
+  '密码复验与撤销', '撤销后拒绝人脸登录', '密码回退与登出', '旧令牌拒绝且本人接口关闭',
+].map((label, index) => [`D-${String(index + 1).padStart(2, '0')}`, label]));
+const HINTS = Object.freeze({
+  LOAD_CAMERA: '正在准备帧源', FACE_FORWARD: '请正视镜头', RETURN_FORWARD: '请缓慢回正',
+  HOLD: '请保持当前姿态', NO_FACE: '请进入取景区域', READY: '等待手动确认人脸登录',
+  CONFIRM: '前置采集已完成，请检查正脸预览并确认', SUBMIT: '正在提交；结果不明时请先查状态，勿重发',
+  LOW_QUALITY: '请调整光照、位置与清晰度', TOO_CLOSE: '请稍微远离摄像头', TOO_FAR: '请靠近摄像头',
+  OFF_CENTER: '请移到取景区中央', TRACK_BROKEN: '单脸追踪中断，请重新正视',
+  ANALYSIS_GAP: '帧分析断档，请重新正视', FACE_LOST: '持续失脸，请重新正视',
+});
+const NOW = () => performance.now();
+const safeCode = (value) => typeof value === 'string' && /^[A-Z][A-Z0-9_]{0,62}$/.test(value) ? value : null;
+const cleanAtom = (value) => typeof value === 'string' && /^[A-Za-z0-9_.-]{1,96}$/.test(value) ? value : null;
+const make = (tag, text) => Object.assign(document.createElement(tag), { textContent: text });
+
+/** Render a disposable synthetic frame for the workbench and its Chrome regression. */
+export async function renderBusinessSyntheticFrame(identity, variant, action = null) {
+  const image = await renderYawFrame(1, variant, action === null ? 0 : imageYawForSyntheticAction(action));
+  try {
+    const frame = new OffscreenCanvas(image.width, image.height);
+    const ctx = frame.getContext('2d');
+    ctx.drawImage(image, 0, 0);
+    const bandWidth = 128;
+    const sign = identity === 'identity-b' ? -1 : 1;
+    // Only the background bands carry the fixture's JPEG colour signal. Leave the central head pixels intact.
+    for (const x of [0, frame.width - bandWidth]) {
+      const { height } = frame;
+      const pixels = ctx.getImageData(x, 0, bandWidth, height);
+      for (let i = 0; i < pixels.data.length; i += 4) {
+        const luma = 0.299 * pixels.data[i] + 0.587 * pixels.data[i + 1] + 0.114 * pixels.data[i + 2];
+        const tint = sign * Math.min(1, luma / 82, (255 - luma) / 82);
+        pixels.data[i] = luma + 80 * tint;
+        pixels.data[i + 1] = luma - 25 * tint;
+        pixels.data[i + 2] = luma - 82 * tint;
+      }
+      ctx.putImageData(pixels, x, 0);
+    }
+    return frame;
+  } finally { image.close(); }
+}
+
+/** Browser-side wiring for the isolated business console. All upstream calls are fixed same-origin Bridge routes. */
+export function createBusinessConsole({ pageId, onChange, onBystander }) {
+  const $ = id => document.getElementById(id);
+  const panel = $('module-d-panel');
+  const canvas = $('business-canvas');
+  const video = $('business-video');
+  const preview = $('business-preview');
+  const stepsBody = $('business-steps');
+  let context = { enabled: false, visible: false, locked: true, allowCamera: false, cameraConfirmed: false };
+  let operation = null;
+  let challenge = null;
+  let capture = null;
+  let view = null;
+  let previewUrl = null;
+  let localLock = false;
+  let currentStatus = 'IDLE';
+  let currentNote = '使用隔离测试账号；不会将密码写入报告。';
+  const rows = new Map();
+  for (const [id, label] of STEPS) {
+    const button = make('button', '执行');
+    button.type = 'button';
+    button.className = 'btn btn-secondary btn-sm';
+    button.dataset.businessStep = id;
+    button.setAttribute('aria-label', `${id} ${label}`);
+    button.addEventListener('click', event => { if (event.isTrusted) void operate(id); });
+    const row = document.createElement('tr');
+    row.dataset.step = id;
+    const status = make('td', '未执行');
+    const detail = make('td', '—');
+    const action = document.createElement('td');
+    action.append(button);
+    const heading = make('th', id);
+    heading.scope = 'row';
+    row.append(heading, make('td', label), status, detail, action);
+    stepsBody.append(row);
+    rows.set(id, { row, button, status, detail, decision: 'PENDING', receipts: [] });
+  }
+  const available = () => context.enabled && context.visible && !context.locked && !localLock;
+  const synthetic = () => !context.allowCamera;
+  const canCapture = () => available() && (synthetic() || context.cameraConfirmed) && !document.hidden;
+
+  function announce(status, note) {
+    currentStatus = status;
+    currentNote = note;
+    paint();
+  }
+
+  function paint() {
+    panel.hidden = !context.visible;
+    $('business-profile').textContent = context.enabled ? context.profile : '不可用';
+    $('business-availability').textContent = context.enabled
+      ? '仅限受控的隔离测试后端。此结果不计入正式检查点。'
+      : context.reason === 'PREREGISTERED_MODE_LOCKED'
+        ? 'PREREGISTERED_MODE_LOCKED · 严格模式不开放业务测试。'
+        : 'BUSINESS_UPSTREAM_NOT_CONFIGURED · 启动 Bridge 时须同时配置回环业务上游与隔离 Profile。';
+    const disabled = !available() || !!operation;
+    for (const control of ['business-health', 'business-reset', 'business-export', 'business-username',
+      'business-password', 'business-identity', 'business-consent']) $(control).disabled = disabled;
+    $('business-identity-wrap').hidden = !synthetic();
+    $('business-run-all').hidden = !synthetic();
+    $('business-run-all').disabled = disabled || !synthetic();
+    for (const row of rows.values()) row.button.disabled = disabled;
+    const status = capture?.state.status ?? 'IDLE';
+    $('business-capture').hidden = !capture;
+    $('business-camera-start').hidden = synthetic() || status !== 'IDLE';
+    $('business-camera-start').disabled = !capture || !canCapture() || status !== 'IDLE';
+    $('business-confirm').hidden = !['READY', 'CONFIRM'].includes(status);
+    $('business-confirm').disabled = !canCapture() || !['READY', 'CONFIRM'].includes(status);
+    $('business-confirm').textContent = capture?.purpose === 'LOGIN' ? '确认提交人脸登录' : '确认提交';
+    $('business-recapture').hidden = status !== 'CONFIRM';
+    $('business-recapture').disabled = !canCapture() || status !== 'CONFIRM';
+    $('business-cancel').disabled = !capture;
+    const pending = capture?.pending;
+    const requested = pending ?? challenge;
+    $('business-challenge').textContent = requested ? `${requested.purpose} · ${formatAction(requested.action)} · `
+      + `${requested.capturePolicy.targetFrames} 帧，间隔至少 ${requested.capturePolicy.captureIntervalMs} ms` : '未持有可提交的挑战';
+    $('business-capture-progress').textContent = capture
+      ? `${status} · ${capture.state.frames.length} / ${capture.state.policy?.targetFrames ?? pending?.capturePolicy.targetFrames ?? '—'} · `
+        + ((status === 'IDLE' ? (!context.cameraConfirmed ? '请先确认本人测试范围' : '请手动开始采集')
+          : HINTS[capture.state.hint] ?? (['TURN_LEFT', 'TURN_RIGHT'].includes(capture.state.hint)
+            ? formatAction(capture.state.hint) : capture.state.hint))) : '';
+    $('business-status').dataset.status = currentStatus;
+    $('business-status').textContent = currentNote;
+    const auth = view?.auth;
+    const user = auth?.user;
+    $('business-auth-view').textContent = auth?.activeJwtStored === true
+      ? `${cleanAtom(user?.username) ?? '—'} · ${cleanAtom(user?.roleCode) ?? '—'} · ${cleanAtom(user?.roleLevel) ?? '—'} · `
+        + `${cleanAtom(user?.dataScope) ?? '—'} · JWT 已由 Bridge 托管`
+      : auth?.revokedJwtStored === true ? '已登出 · 旧 JWT 等待一次撤销验证' : '未登录';
+    const face = view?.faceStatus;
+    $('business-face-view').textContent = face && ['NOT_ENROLLED', 'ACTIVE', 'REVOKED'].includes(face.status)
+      ? `${face.status} · 模板 ${cleanAtom(face.templateVersion) ?? '—'} · 同意版本 ${cleanAtom(face.consent?.version) ?? '—'} · `
+        + `可登记 ${face.canEnroll === true ? '是' : '否'} / 可更新 ${face.canUpdate === true ? '是' : '否'} / 可撤销 ${face.canRevoke === true ? '是' : '否'}`
+      : '未查询本人状态';
+    for (const item of rows.values()) {
+      item.row.dataset.state = item.decision;
+      item.status.textContent = ({ PENDING: '未执行', BUSY: '进行中', PASS: 'PASS', FAIL: 'FAIL' })[item.decision];
+      item.detail.textContent = item.receipts.length ? item.receipts.map(r =>
+        `${r.status ?? '无 HTTP'}/${r.code ?? '—'}${r.errorCode ? `/${r.errorCode}` : ''}`).join(' · ') : '—';
+    }
+  }
+
+  function clearPreview() {
+    if (previewUrl) URL.revokeObjectURL(previewUrl);
+    previewUrl = null;
+    preview.removeAttribute('src');
+    preview.hidden = true;
+  }
+
+  function stopResources(job) {
+    const r = job.resources;
+    job.resources = null;
+    clearTimeout(r?.timer);
+    r?.scheduler?.stop();
+    r?.source?.stop();
+    void r?.adapter?.dispose();
+    canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height);
+    video.hidden = canvas.hidden = true;
+  }
+
+  function finishCapture(job, response, error) {
+    if (capture !== job) return;
+    capture = null;
+    clearInterval(job.ticker);
+    stopResources(job);
+    clearPreview();
+    job.state = createCaptureState(); // release references to retained frames and spent challenge
+    job.pending = null;
+    if (error) job.reject(error); else job.resolve(response);
+    paint();
+  }
+
+  async function api(op, route, { method = 'GET', body, mode, step } = {}) {
+    const requireOperation = () => {
+      if (operation !== op || op.controller.signal.aborted || !available()) throw new Error('BUSINESS_OPERATION_CANCELLED');
+    };
+    requireOperation();
+    const headers = { 'X-D4-Page': pageId };
+    if (step) headers['X-Business-Step'] = step;
+    if (mode) headers['X-Business-Auth-Mode'] = mode;
+    if (body && !(body instanceof FormData)) {
+      headers['Content-Type'] = 'application/json';
+      body = JSON.stringify(body);
+    }
+    const beganAt = NOW();
+    const http = await fetch(`/bridge/business/${route}`, {
+      method, body, headers, credentials: 'omit', redirect: 'error', cache: 'no-store', signal: op.controller.signal,
+    });
+    const value = await http.json().catch(() => null);
+    requireOperation();
+    const receivedAt = NOW();
+    const receipt = { status: http.status, code: Number.isInteger(value?.code) ? value.code : null,
+      errorCode: safeCode(value?.errorCode ?? value?.publicErrorCode ?? value?.data?.errorCode) };
+    if (step) rows.get(step).receipts.push(receipt);
+    return { ...receipt, value, data: value?.data ?? null, receivedAt, rtt: receivedAt - beganAt };
+  }
+
+  function requireResult(response, status = 200, errorCode = undefined) {
+    if (response.status !== status || (errorCode !== undefined && response.errorCode !== errorCode)
+      || (status === 200 && response.code !== 200)) throw new Error('BUSINESS_UNEXPECTED_RESPONSE');
+    return response.data;
+  }
+
+  function rememberChallenge(response, purpose, username) {
+    const c = requireResult(response);
+    if (c?.purpose !== purpose || !['TURN_LEFT', 'TURN_RIGHT'].includes(c.action)
+      || typeof c.challengeId !== 'string' || !c.challengeId.length) throw new Error('BUSINESS_INVALID_CHALLENGE');
+    const serverTimestamp = response.value.timestamp;
+    if (deriveChallengeDeadline(c.expiresAt, serverTimestamp, response.receivedAt, response.rtt) <= NOW()) {
+      throw new Error('BUSINESS_CHALLENGE_EXPIRED');
+    }
+    challenge = Object.freeze({ challengeId: c.challengeId, purpose, action: c.action, expiresAt: c.expiresAt,
+      capturePolicy: validateCapturePolicy(c.capturePolicy), serverTimestamp, receivedAt: response.receivedAt,
+      rtt: response.rtt, username });
+    paint();
+  }
+
+  async function refreshState(op) {
+    const response = await api(op, 'state');
+    if (response.status === 200 && response.value?.profile === context.profile) view = response.value;
+    paint();
+  }
+
+  async function generate(job, resource) {
+    if (capture !== job || job.resources !== resource) return;
+    const start = NOW();
+    const action = job.state.stage === 'TURN' ? job.state.challenge.action : null;
+    const frame = await renderBusinessSyntheticFrame(job.identity, resource.frameNumber++, action);
+    if (capture !== job || job.resources !== resource) return;
+    const ts = NOW();
+    canvas.getContext('2d').drawImage(frame, 0, 0, canvas.width, canvas.height);
+    resource.source.push({ source: frame, mediaTimeMs: ts, timestampMs: ts });
+    resource.timer = setTimeout(() => void generate(job, resource).catch(() => failResource(job)),
+      Math.max(0, 1000 / GUIDE.analysisHz - (NOW() - start)));
+  }
+
+  function failResource(job, reason = 'CAPTURE_UNAVAILABLE') {
+    if (capture === job) dispatch(job, 'RESOURCE_ERROR', { reason });
+  }
+
+  async function startResources(job) {
+    if (!canCapture() || capture !== job) return finishCapture(job, null, new Error('BUSINESS_CAPTURE_UNAVAILABLE'));
+    stopResources(job);
+    const source = synthetic() ? createSyntheticFrameSource()
+      : createCameraFrameSource({ facingMode: { ideal: 'user' }, width: { ideal: 640 }, height: { ideal: 480 } }, { video });
+    const resource = { source, frameNumber: 0, smoother: createPoseSmoother(), adapter: createMediaPipeWorkerAdapter({ quality: GUIDE.quality }) };
+    job.resources = resource;
+    canvas.hidden = !synthetic();
+    video.hidden = synthetic();
+    await resource.adapter.ready();
+    if (capture !== job || job.resources !== resource || !canCapture()) return;
+    resource.scheduler = createFrameScheduler({
+      frameSource: source, getEpoch: () => job.state.epoch, minIntervalMs: 1000 / GUIDE.analysisHz,
+      analyze: frame => resource.adapter.analyze(frame), onDiscontinuity: reason => dispatch(job, 'DISCONTINUITY', { reason }),
+      onError: () => failResource(job),
+      onResult(observation, frame) {
+        if (capture !== job || job.resources !== resource) return;
+        if (observation.faceCount > 1) {
+          localLock = true;
+          void onBystander(false);
+          finishCapture(job, null, new Error('BUSINESS_BYSTANDER_LOCK'));
+          return;
+        }
+        return dispatch(job, 'OBSERVATION', { observation: resource.smoother.update(toImageAxisObservation(observation), NOW()),
+          epoch: frame.epoch }, frame);
+      },
+    });
+    await resource.scheduler.start();
+    if (capture !== job || job.resources !== resource) return;
+    dispatch(job, 'SOURCE_READY', { epoch: job.state.epoch });
+    if (synthetic()) await generate(job, resource);
+  }
+
+  async function encode(job, effect, frame) {
+    const { frameId, epoch, stage } = effect;
+    if (frame?.frameId !== frameId || frame.epoch !== epoch || !canCapture()) return;
+    try {
+      const blob = await encodeFrozenFrameJpeg(frame, job.state.policy);
+      dispatch(job, 'FRAME_ENCODED', { frameId, epoch, stage, blob });
+    } catch {
+      dispatch(job, 'FRAME_ENCODE_FAILED', { frameId, epoch, stage });
+    }
+  }
+
+  async function submit(job, effect) {
+    // No retry, irrespective of the response. Discard the usable challenge before sending.
+    challenge = null;
+    job.pending = null;
+    job.state = { ...job.state, challenge: null, username: undefined };
+    try {
+      if (!canCapture()) throw new Error('BUSINESS_CAPTURE_UNAVAILABLE');
+      const body = buildFaceSubmitFormData(effect);
+      effect = null;
+      const route = { LOGIN: 'face/login', UPDATE: 'face/template/update', ENROLL: 'face/enroll' }[job.purpose];
+      const reply = await api(job.op, route, { method: 'POST', body, step: job.step });
+      finishCapture(job, reply);
+      if (reply.errorCode === 'MULTI_FACE') {
+        localLock = true;
+        // Receiving the projected upstream code means Bridge has already recorded the lock.
+        void onBystander(true);
+      }
+    } catch {
+      finishCapture(job, null, new Error('BUSINESS_SUBMISSION_UNCONFIRMED'));
+    }
+  }
+
+  function dispatch(job, type, fields = {}, frame = null) {
+    if (capture !== job) return;
+    const next = reduceCapture(job.state, { type, nowMs: NOW(), ...fields });
+    job.state = next.state;
+    if (['CANCELLED', 'ERROR', 'TIMEOUT'].includes(job.state.status)) {
+      challenge = null;
+      if (job.state.submitted) job.op.controller.abort();
+      return finishCapture(job, null, new Error(job.state.status === 'TIMEOUT' ? 'BUSINESS_CHALLENGE_EXPIRED' : 'BUSINESS_CAPTURE_CANCELLED'));
+    }
+    paint();
+    for (const effect of next.effects) {
+      switch (effect.type) {
+        case 'START_CAPTURE_RESOURCES': void startResources(job).catch(() => failResource(job)); break;
+        case 'STOP_CAPTURE_RESOURCES': stopResources(job); break;
+        case 'RESET_SMOOTHER': job.resources?.smoother.reset({ preserveTrack: effect.preserveTrack === true }); break;
+        case 'CLEAR_PREVIEW': clearPreview(); break;
+        case 'SHOW_PREVIEW':
+          previewUrl = URL.createObjectURL(effect.blob); preview.src = previewUrl; preview.hidden = false;
+          if (job.auto) dispatch(job, 'CONFIRM_SUBMIT');
+          break;
+        case 'ADVANCE_READY':
+          if (job.purpose !== 'LOGIN' || job.auto) dispatch(job, 'ADVANCE_READY', { epoch: effect.epoch });
+          break;
+        case 'CAPTURE_FRAME': return encode(job, effect, frame);
+        case 'SUBMIT': void submit(job, effect); break;
+        default: break;
+      }
+    }
+  }
+
+  function startCapture(job) {
+    if (!job || !job.pending || job.state.status !== 'IDLE' || !canCapture()) return;
+    const pending = job.pending;
+    dispatch(job, 'START', { challenge: pending, username: pending.username,
+      serverTimestamp: pending.serverTimestamp, challengeRttMs: pending.rtt + (NOW() - pending.receivedAt) });
+  }
+
+  function collect(op, step, purpose) {
+    if (!challenge || challenge.purpose !== purpose || !canCapture()) throw new Error('BUSINESS_CAPTURE_UNAVAILABLE');
+    if (challenge.username !== op.username) throw new Error('BUSINESS_CHALLENGE_ACCOUNT_MISMATCH');
+    return new Promise((resolve, reject) => {
+      const job = { op, step, purpose, auto: synthetic(), resolve, reject, identity: op.identity, pending: challenge,
+        state: createCaptureState(), resources: null, ticker: null };
+      challenge = null;
+      capture = job;
+      job.ticker = setInterval(() => {
+        if (CAPTURE_LIVE.has(job.state.status)) dispatch(job, 'TICK');
+        else if (job.pending && deriveChallengeDeadline(job.pending.expiresAt, job.pending.serverTimestamp,
+          job.pending.receivedAt, job.pending.rtt) <= NOW()) finishCapture(job, null, new Error('BUSINESS_CHALLENGE_EXPIRED'));
+      }, 100);
+      paint();
+      if (job.auto) startCapture(job);
+    });
+  }
+
+  async function runStep(op, step, password) {
+    const get = (route, mode) => api(op, route, { step, mode });
+    const post = (route, body) => api(op, route, { method: 'POST', step, body });
+    const status = async () => requireResult(await get('face/status'));
+    const requirePassword = () => {
+      if (!password) throw new Error('BUSINESS_PASSWORD_REQUIRED');
+      return password;
+    };
+    const need = (ok, code = 'BUSINESS_UNEXPECTED_RESPONSE') => { if (!ok) throw new Error(code); };
+    const passwordLogin = async () => {
+      challenge = null;
+      const data = requireResult(await post('auth/login', { username: op.username, password: requirePassword() }));
+      need(data?.tokenStoredInBridge === true && data?.user?.username === op.username);
+    };
+    const reauth = async (purpose, consent) => {
+      need(op.consent && typeof consent?.version === 'string', 'BUSINESS_CONSENT_REQUIRED');
+      challenge = null;
+      rememberChallenge(await post('face/reauth', { purpose, currentPassword: requirePassword(),
+        consentAccepted: true, consentVersion: consent.version }), purpose, op.username);
+    };
+    const loginChallenge = async () => {
+      challenge = null;
+      rememberChallenge(await post('face/challenge', { username: op.username }), 'LOGIN', op.username);
+    };
+    if (['D-02', 'D-03', 'D-04', 'D-05', 'D-06', 'D-09', 'D-10', 'D-11'].includes(step)) {
+      need(view?.auth?.user?.username === op.username, 'BUSINESS_ACTIVE_ACCOUNT_REQUIRED');
+    }
+    switch (step) {
+      case 'D-01': await passwordLogin(); break;
+      case 'D-02': need(['NOT_ENROLLED', 'ACTIVE', 'REVOKED'].includes((await status()).status)); break;
+      case 'D-03': await reauth('ENROLL', view?.faceStatus?.consent ?? (await status()).consent); break;
+      case 'D-04': requireResult(await collect(op, step, 'ENROLL')); break;
+      case 'D-05': { const active = await status(); need(active.status === 'ACTIVE' && typeof active.templateVersion === 'string'); break; }
+      case 'D-06': {
+        const before = await status();
+        need(before.status === 'ACTIVE' && typeof before.templateVersion === 'string' && Number.isSafeInteger(before.enrolledAt));
+        await reauth('UPDATE', before.consent);
+        requireResult(await collect(op, step, 'UPDATE'));
+        const after = await status();
+        need(after.status === 'ACTIVE' && typeof after.templateVersion === 'string' && after.templateVersion !== before.templateVersion
+          && after.enrolledAt === before.enrolledAt);
+        break;
+      }
+      case 'D-07': await loginChallenge(); break;
+      case 'D-08': {
+        const before = view?.auth;
+        const response = await collect(op, step, 'LOGIN');
+        if (synthetic() && op.identity === 'identity-b') {
+          requireResult(response, 401, 'FACE_AUTH_FAILED');
+          await refreshState(op);
+          need(!before?.activeJwtStored || (view?.auth?.activeJwtStored === true && view.auth.user?.username === before.user?.username));
+        } else {
+          const data = requireResult(response);
+          need(data?.tokenStoredInBridge === true && data?.user?.username === op.username);
+        }
+        break;
+      }
+      case 'D-09': need(requireResult(await get('auth/me'))?.username === op.username); break;
+      case 'D-10':
+        requireResult(await get('rbac/persons'));
+        requireResult(await get('rbac/approvals-pending'), 403);
+        requireResult(await get('rbac/persons', 'NONE'), 401);
+        break;
+      case 'D-11': {
+        requireResult(await post('face/revoke', { currentPassword: requirePassword() }));
+        need((await status()).status === 'REVOKED');
+        break;
+      }
+      case 'D-12':
+        await loginChallenge();
+        requireResult(await collect(op, step, 'LOGIN'), 401, 'FACE_AUTH_FAILED');
+        break;
+      case 'D-13':
+        await passwordLogin();
+        requireResult(await post('auth/logout'));
+        break;
+      case 'D-14':
+        need(view?.auth?.activeJwtStored === false && view.auth.revokedJwtStored === true, 'BUSINESS_REVOKED_TOKEN_NOT_AVAILABLE');
+        requireResult(await get('auth/me', 'REVOKED'), 401);
+        requireResult(await get('face/status', 'NONE'), 401);
+        break;
+      default: throw new Error('BUSINESS_UNKNOWN_STEP');
+    }
+    await refreshState(op);
+  }
+
+  async function checkHealth(op) {
+    const response = await api(op, 'health');
+    const health = response.value?.data ?? response.value;
+    if (response.status !== 200 || health?.database !== 'UP' || !health?.revocationMode || !health?.revocationStoreStatus) {
+      throw new Error('BUSINESS_HEALTH_UNAVAILABLE');
+    }
+    return health;
+  }
+
+  async function operate(action) {
+    if (!available() || operation || (action === 'ALL' && !synthetic())) return;
+    const op = { controller: new AbortController(), username: $('business-username').value.trim(),
+      consent: $('business-consent').checked, identity: action === 'ALL' ? 'identity-a' : $('business-identity').value };
+    let password = ['ALL', 'D-01', 'D-03', 'D-06', 'D-11', 'D-13'].includes(action) ? $('business-password').value : '';
+    if (password || action === 'RESET') $('business-password').value = '';
+    operation = op;
+    let current = null;
+    announce('BUSY', '正在执行隔离业务请求…');
+    onChange();
+    try {
+      if (action === 'HEALTH') {
+        const health = await checkHealth(op);
+        announce('PASS', `业务健康 HTTP 200 · 数据库 ${safeCode(health.database) ?? '已报告'} · 撤销存储 ${safeCode(health.revocationStoreStatus) ?? '已报告'}`);
+      } else if (action === 'EXPORT') {
+        const reply = await api(op, 'export');
+        if (reply.status !== 200) throw new Error('BUSINESS_EXPORT_UNAVAILABLE');
+        const link = document.createElement('a');
+        const url = URL.createObjectURL(new Blob([JSON.stringify(reply.value, null, 2)], { type: 'application/json' }));
+        link.href = url;
+        link.download = 'yixun-face-business-summary.json';
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(url), 0);
+        announce('PASS', '已导出 Bridge 的白名单脱敏步骤。');
+      } else if (action === 'RESET') {
+        challenge = null;
+        const reply = await api(op, 'session/reset', { method: 'POST' });
+        if (reply.status !== 200) throw new Error('BUSINESS_RESET_UNAVAILABLE');
+        for (const item of rows.values()) { item.decision = 'PENDING'; item.receipts = []; }
+        view = null;
+        $('business-consent').checked = false;
+        await refreshState(op);
+        announce('PASS', '已清空当前页面的 Bridge 登录托管和步骤；未改动 Java 测试数据库。');
+      } else {
+        if (!op.username) throw new Error('BUSINESS_USERNAME_REQUIRED');
+        if (action === 'ALL' && !op.consent) throw new Error('BUSINESS_CONSENT_REQUIRED');
+        if (action === 'ALL') await checkHealth(op);
+        for (const id of action === 'ALL' ? STEPS.map(([id]) => id) : [action]) {
+          current = rows.get(id);
+          current.decision = 'BUSY'; current.receipts = [];
+          announce('BUSY', `${id} 进行中`);
+          await runStep(op, id, password);
+          current.decision = 'PASS';
+        }
+        announce('PASS', action === 'ALL' ? '合成闭环 D-01～D-14 均按预期执行。' : `${action} 已按预期执行。`);
+      }
+    } catch (error) {
+      if (current) current.decision = 'FAIL';
+      const code = safeCode(error?.message) ?? 'BUSINESS_RESULT_UNCONFIRMED';
+      announce('FAIL', `${action} · ${code}。提交失败或结果不明时先查本人状态；不要重放请求。`);
+    } finally {
+      password = '';
+      if (operation === op) operation = null;
+      paint();
+      onChange();
+    }
+  }
+
+  function cancel() {
+    challenge = null;
+    $('business-password').value = '';
+    if (capture) {
+      if (capture.state.status === 'SUBMIT') capture.op.controller.abort();
+      finishCapture(capture, null, new Error('BUSINESS_CAPTURE_CANCELLED'));
+    }
+    operation?.controller.abort();
+  }
+
+  for (const [id, action] of [['business-health', 'HEALTH'], ['business-reset', 'RESET'],
+    ['business-export', 'EXPORT'], ['business-run-all', 'ALL']]) {
+    $(id).onclick = event => { if (event.isTrusted) void operate(action); };
+  }
+  $('business-camera-start').onclick = event => { if (event.isTrusted && context.allowCamera) startCapture(capture); };
+  $('business-confirm').onclick = event => {
+    if (!event.isTrusted || !capture || !canCapture()) return;
+    if (capture.state.status === 'READY' && capture.purpose === 'LOGIN') dispatch(capture, 'ADVANCE_READY', { epoch: capture.state.epoch });
+    else if (capture.state.status === 'CONFIRM') dispatch(capture, 'CONFIRM_SUBMIT');
+  };
+  $('business-recapture').onclick = event => {
+    if (event.isTrusted && capture && canCapture() && capture.state.status === 'CONFIRM') dispatch(capture, 'RECAPTURE');
+  };
+  $('business-cancel').onclick = event => { if (event.isTrusted) cancel(); };
+
+  return {
+    get busy() { return operation !== null; },
+    cancel,
+    update(next) {
+      const left = context.visible && !next.visible;
+      const scopeChanged = context.allowCamera !== next.allowCamera || (context.cameraConfirmed && !next.cameraConfirmed);
+      context = next;
+      if (left || scopeChanged || (next.locked && (operation || challenge))) cancel();
+      paint();
+    },
+    resetView() {
+      cancel();
+      view = null;
+      for (const item of rows.values()) { item.decision = 'PENDING'; item.receipts = []; }
+      $('business-consent').checked = false;
+      announce('IDLE', '当前页面尚未执行隔离业务步骤。');
+    },
+  };
+}

@@ -289,15 +289,11 @@ async function verify(screenshotDir) {
     await expect(page.locator('#evidence')).toContainText('exploratory/p2-d4-exploratory-');
     assert(await page.locator('#camera').isDisabled());
 
-    // 1. D remains a placeholder; B and C only open in exploratory mode.
-    for (const [mod, expectedTitle] of [
-      ['D_FULL_AUTH_FLOW', '模块 D：完整认证业务链路测试'],
-    ]) {
-      await page.locator(`.nav-tab[data-module="${mod}"]`).click();
-      await expect(page.locator('#module-placeholder-panel')).toBeVisible();
-      await expect(page.locator('#module-placeholder-panel')).toContainText(expectedTitle);
-      await expect(page.locator('#module-placeholder-panel')).toContainText('待开发');
-    }
+    // 1. D is unavailable without an explicitly configured isolated backend.
+    await page.locator('.nav-tab[data-module="D_FULL_AUTH_FLOW"]').click();
+    await expect(page.locator('#module-d-panel')).toBeVisible();
+    await expect(page.locator('#business-availability')).toContainText('BUSINESS_UPSTREAM_NOT_CONFIGURED');
+    await expect(page.locator('#business-run-all')).toBeDisabled();
     await page.locator('.nav-tab[data-module="A_POSE_CAPTURE"]').click();
     await expect(page.locator('#module-a-panel')).toBeVisible();
 

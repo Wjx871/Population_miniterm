@@ -2229,3 +2229,260 @@ test('OPS.2 shutdown receipt does not claim a hung remote request completed', {
     } finally { pipe.destroy(); }
   });
 });
+
+const BUSINESS_ROOT = '/bridge/business/';
+const BUSINESS_TEST_CHALLENGE = randomBytes(32).toString('base64url');
+
+function businessUpload({ frames = 3, mime = 'image/jpeg', bytes = [255, 216, 255, 217], login = true, extra = [] } = {}) {
+  const form = new FormData();
+  form.append('challengeId', BUSINESS_TEST_CHALLENGE);
+  if (login) form.append('username', 'viewer');
+  for (let i = 0; i < frames; i++) form.append('frames', new Blob([Uint8Array.from(bytes)], { type: mime }), `f-${i}.jpg`);
+  for (const [key, value] of extra) form.append(key, value);
+  return form;
+}
+
+function businessApiResponse(res, status, data, extra = {}) {
+  res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify({
+    code: status, message: 'not forwarded', data, timestamp: Date.now(), ...extra,
+  }));
+}
+
+async function withBusinessBridge(responder, check, options = {}) {
+  const calls = [];
+  const java = createServer(async (req, res) => {
+    try {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const body = Buffer.concat(chunks);
+      calls.push({ method: req.method, url: req.url });
+      await responder(req, res, body);
+    } catch {
+      businessApiResponse(res, 500, null);
+    }
+  });
+  try {
+    await new Promise((resolve, reject) => { java.once('error', reject); java.listen(0, '127.0.0.1', resolve); });
+    await withExploratoryBridge({
+      options: { businessUpstream: `http://127.0.0.1:${java.address().port}`, businessProfile: 'ISOLATED_H2', ...options },
+    }, async (fixture) => {
+      const page = randomUUID();
+      const call = (route, { method = 'GET', data, body, headers = {}, who = page, origin = fixture.bridge.origin } = {}) =>
+        fetch(fixture.bridge.origin + BUSINESS_ROOT + route, {
+          method, redirect: 'manual',
+          headers: { ...(origin === null ? {} : { Origin: origin }), 'X-D4-Page': who,
+            ...(data === undefined ? {} : { 'Content-Type': 'application/json' }), ...headers },
+          body: data === undefined ? body : JSON.stringify(data),
+        });
+      await check({ ...fixture, page, call, calls });
+    });
+  } finally {
+    java.closeAllConnections();
+    await new Promise((resolve) => java.close(resolve));
+  }
+}
+
+test('D: business options require an exploratory mode, a paired profile, and a separate literal loopback port', async () => {
+  const token = randomBytes(32).toString('base64url');
+  const address = 'http://127.0.0.1:18790';
+  for (const settings of [
+    { businessUpstream: address }, { businessProfile: 'ISOLATED_H2' },
+    { businessUpstream: address, businessProfile: 'PROD' },
+    { businessUpstream: 'http://127.0.0.1:8879', businessProfile: 'ISOLATED_H2' },
+    { businessUpstream: 'http://localhost:18790', businessProfile: 'ISOLATED_H2' },
+    { businessUpstream: 'http://127.0.0.1:18790/health', businessProfile: 'ISOLATED_H2' },
+    { businessUpstream: address, businessProfile: 'ISOLATED_H2', mode: 'preregistered' },
+  ]) {
+    await assert.rejects(startDiagnosticsBridge({ port: 0, token, mode: 'exploratory', ...settings }), /D4_INVALID_OPTIONS/u);
+  }
+  for (const [mode, status, reason] of [
+    ['exploratory', 503, 'BUSINESS_UPSTREAM_NOT_CONFIGURED'],
+    ['preregistered', 404, 'PREREGISTERED_MODE_LOCKED'],
+  ]) {
+    await withExploratoryBridge({ options: { mode } }, async ({ bridge, config, requests }) => {
+      assert.deepEqual((await config()).businessAuth, { enabled: false, profile: null, reason });
+      const response = await fetch(bridge.origin + BUSINESS_ROOT + 'health');
+      assert.equal(response.status, status);
+      assert.equal(requests.length, 0);
+    });
+  }
+});
+
+test('D: business routes require current page, exact same origin and fixed paths; health is forward-only', async () => {
+  await withBusinessBridge((req, res) => businessApiResponse(res, 200, {
+    database: 'DOWN', revocationMode: 'DURABLE_DB_REQUIRED', revocationStoreStatus: 'DB_PRIMARY_DOWN',
+  }), async ({ call, calls, config, control, page }) => {
+    assert.deepEqual((await config()).businessAuth, { enabled: true, profile: 'ISOLATED_H2', reason: null });
+    assert.equal((await call('health')).status, 409);
+    assert.equal((await control('page', page)).status, 200);
+    for (const [route, options, expected] of [
+      ['health', { who: randomUUID() }, 409],
+      ['health', { origin: null }, 403],
+      ['health', { origin: '', headers: { 'Sec-Fetch-Site': 'same-origin' } }, 403],
+      ['health', { origin: 'http://127.0.0.1:1111' }, 403],
+      ['health', { headers: { 'Sec-Fetch-Site': 'cross-site' } }, 403],
+      ['health', { headers: { 'X-Face-Diag-Token': '' } }, 403],
+      ['health?baseUrl=ignored', {}, 400],
+      ['health', { headers: { Authorization: 'Bearer caller' } }, 400],
+      ['health', { method: 'POST', origin: null, headers: { 'Sec-Fetch-Site': 'same-origin' } }, 403],
+      ['health', { method: 'POST' }, 404],
+      ['auth/anything', {}, 404],
+    ]) {
+      assert.equal((await call(route, options)).status, expected);
+    }
+    assert.equal(calls.length, 0);
+    const health = await call('health', { origin: null, headers: { 'Sec-Fetch-Site': 'same-origin' } });
+    assert.equal(health.status, 200);
+    assert.equal((await health.json()).data.database, 'DOWN');
+    assert.deepEqual(calls, [{ method: 'GET', url: '/api/health' }]);
+  });
+});
+
+test('D: trusts only the allowlisted upload fields, JPEG magic and bounded frame count', async () => {
+  await withBusinessBridge((_req, res) => businessApiResponse(res, 401, { errorCode: 'FACE_AUTH_FAILED' }),
+    async ({ page, control, call, calls }) => {
+      await control('page', page);
+      for (const [body, status] of [
+        [businessUpload({ frames: 2 }), 400],
+        [businessUpload({ frames: 9 }), 413],
+        [businessUpload({ bytes: new Uint8Array(204801) }), 413],
+        [businessUpload({ mime: 'image/png' }), 400],
+        [businessUpload({ bytes: [0, 0, 0] }), 400],
+        [businessUpload({ login: false }), 400],
+        ...['clientSummary', 'expectedAction', 'testType', 'frames[]', 'profile', 'challengeId', 'username']
+          .map((field) => [businessUpload({ extra: [[field, 'duplicated-or-forbidden']] }), 400]),
+      ]) {
+        assert.equal((await call('face/login', { method: 'POST', body })).status, status);
+      }
+      assert.equal(calls.length, 0);
+      assert.equal((await call('face/login', { method: 'POST', body: businessUpload() })).status, 401);
+      assert.deepEqual(calls, [{ method: 'POST', url: '/api/auth/face/login' }]);
+    });
+});
+
+test('D: Bridge owns JWTs, preserves active password login on public face rejection, and exports only safe rows', async () => {
+  const jwt = Array.from({ length: 3 }, () => randomBytes(24).toString('base64url')).join('.');
+  const pw = randomBytes(24).toString('base64url');
+  const user = { username: 'viewer', roleCode: 'QUERY_VIEWER', roleLevel: 'L1', dataScope: 'ALL', realName: pw };
+  let revoked = false;
+  let credentialBoundaryIntact = true;
+  await withBusinessBridge((req, res) => {
+    credentialBoundaryIntact &&= req.headers['x-face-diag-token'] === undefined && req.headers['x-d4-page'] === undefined;
+    if (req.url === '/api/auth/login') {
+      credentialBoundaryIntact &&= req.headers.authorization === undefined;
+      businessApiResponse(res, 200, { token: jwt, tokenType: 'Bearer', expiresIn: 600, user }, { message: pw });
+    } else if (req.url === '/api/auth/face/challenge') {
+      credentialBoundaryIntact &&= req.headers.authorization === undefined;
+      businessApiResponse(res, 200, { challengeId: BUSINESS_TEST_CHALLENGE, purpose: 'LOGIN', action: 'TURN_LEFT', expiresAt: Date.now() + 120000,
+        expiresIn: 120, capturePolicy: { targetFrames: 6, maxFrames: 8, captureIntervalMs: 500, maxWidth: 640, maxHeight: 480,
+          maxFrameBytes: 204800, maxRequestBytes: 3145728 } });
+    } else if (req.url === '/api/auth/face/login') {
+      credentialBoundaryIntact &&= req.headers.authorization === undefined;
+      businessApiResponse(res, 401, { errorCode: 'FACE_AUTH_FAILED', raw: jwt });
+    } else if (req.url === '/api/auth/logout') {
+      credentialBoundaryIntact &&= req.headers.authorization === 'Bearer ' + jwt;
+      revoked = true;
+      businessApiResponse(res, 200, null);
+    } else if (req.url === '/api/auth/me' && req.headers.authorization === 'Bearer ' + jwt && !revoked) {
+      businessApiResponse(res, 200, user);
+    } else {
+      credentialBoundaryIntact &&= req.headers.authorization === 'Bearer ' + jwt && revoked;
+      businessApiResponse(res, 401, null);
+    }
+  }, async ({ page, control, call, calls, readLedger }) => {
+    await control('page', page);
+    const passwordLogin = await call('auth/login', { method: 'POST', data: { username: 'viewer', password: pw } });
+    const wrappedLogin = await passwordLogin.text();
+    assert.equal(passwordLogin.status, 200);
+    assert(!wrappedLogin.includes(jwt) && !wrappedLogin.includes(pw));
+    assert.equal(JSON.parse(wrappedLogin).data.token, '[REDACTED_IN_BRIDGE]');
+    assert.equal(JSON.parse(wrappedLogin).data.tokenStoredInBridge, true);
+    const challenge = await call('face/challenge', { method: 'POST', data: { username: 'viewer' } });
+    assert.equal(challenge.status, 200);
+    assert.equal((await challenge.json()).data.challengeId === BUSINESS_TEST_CHALLENGE, true);
+    const face = await call('face/login', { method: 'POST', body: businessUpload() });
+    assert.equal(face.status, 401);
+    assert.equal((await face.json()).errorCode, 'FACE_AUTH_FAILED');
+    assert.equal((await call('auth/me')).status, 200);
+    assert.equal((await call('auth/logout', { method: 'POST' })).status, 200);
+    const state = await (await call('state')).json();
+    assert.deepEqual(state.auth, { user: null, activeJwtStored: false, revokedJwtStored: true });
+    assert.equal((await call('auth/me', { headers: { 'X-Business-Auth-Mode': 'REVOKED', 'X-Business-Step': 'D-14' } })).status, 401);
+    assert.equal((await call('auth/me', { headers: { 'X-Business-Auth-Mode': 'REVOKED' } })).status, 409);
+    assert.equal(calls.filter((row) => row.url === '/api/auth/me').length, 2);
+    for (const raw of [await (await call('state')).text(), await (await call('export')).text(), (await readLedger()).raw]) {
+      assert(!raw.includes(jwt) && !raw.includes(pw) && !raw.includes(BUSINESS_TEST_CHALLENGE));
+    }
+    const report = await (await call('export')).json();
+    assert(report.steps.some((step) => step.step === 'D-14' && step.httpStatus === 401));
+    assert.equal(credentialBoundaryIntact, true);
+    const page2 = randomUUID();
+    await control('page', page2);
+    assert.equal((await call('state')).status, 409);
+    const next = await (await call('state', { who: page2 })).json();
+    assert.deepEqual(next.auth, { user: null, activeJwtStored: false, revokedJwtStored: false });
+    assert.deepEqual(next.steps, []);
+    assert.equal((await call('session/reset', { method: 'POST', who: page2 })).status, 200);
+  });
+});
+
+test('D: upstream redirects fail closed without retry; backend MULTI_FACE triggers the shared lock', async () => {
+  await withBusinessBridge((req, res) => {
+    if (req.url === '/api/health') res.writeHead(307, { Location: '/api/auth/login' }).end();
+    else businessApiResponse(res, 422, { errorCode: 'MULTI_FACE' });
+  }, async ({ page, control, call, calls, config }) => {
+    await control('page', page);
+    const redirect = await call('health');
+    assert.equal(redirect.status, 502);
+    assert.equal(redirect.headers.has('location'), false);
+    assert.equal(calls.length, 1);
+    assert.equal((await call('face/login', { method: 'POST', body: businessUpload() })).status, 422);
+    assert.equal((await config()).bridgeSecurityLocked, true);
+    assert.equal((await call('face/login', { method: 'POST' })).status, 409);
+    assert.equal((await control('trial/start', page, { 'X-D4-Action': 'TURN_LEFT' })).status, 409);
+    assert.equal(calls.length, 2);
+    const report = await (await call('export')).json();
+    assert.equal(report.steps.at(-1).errorCode, 'MULTI_FACE');
+  });
+});
+
+test('D: live-mode submissions require the confirmed SELF_ONLY scope before Java receives any bytes', async () => {
+  await withBusinessBridge((_req, res) => businessApiResponse(res, 401, { errorCode: 'FACE_AUTH_FAILED' }),
+    async ({ page, control, call, calls, bridge }) => {
+      await control('page', page);
+      const upload = () => call('face/login', { method: 'POST', body: businessUpload() });
+      assert.equal((await call('face/login', { method: 'POST' })).status, 409);
+      assert.equal(calls.length, 0);
+      assert.equal((await opsSession(bridge, page, 'confirm-scope', { subjectScope: 'SELF_ONLY' })).status, 200);
+      assert.equal((await upload()).status, 401);
+      assert.equal(calls.length, 1);
+    }, { allowCamera: true });
+});
+
+test('D: in-flight business calls bar page takeover, duplicate requests and A/B/C trial starts', async () => {
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  await withBusinessBridge(async (_req, res) => {
+    entered.resolve();
+    await release.promise;
+    businessApiResponse(res, 200, { database: 'UP', revocationMode: 'SINGLE_INSTANCE_LOCAL', revocationStoreStatus: 'LOCAL_MEMORY' });
+  }, async ({ page, control, call, calls }) => {
+    await control('page', page);
+    const health = call('health');
+    try {
+      await entered.promise;
+      assert.equal((await control('page', randomUUID())).status, 409);
+      assert.equal((await control('page/resume', randomUUID())).status, 409);
+      assert.equal((await control('trial/start', page, { 'X-D4-Action': 'TURN_LEFT' })).status, 409);
+      assert.equal((await call('health')).status, 409);
+      assert.equal(calls.length, 1);
+    } finally {
+      release.resolve();
+      assert.equal((await health).status, 200);
+    }
+    const active = await control('trial/start', page, { 'X-D4-Action': 'TURN_LEFT' });
+    assert.equal(active.status, 200);
+    assert.equal((await call('health')).status, 409);
+    assert.equal(calls.length, 1);
+  });
+});
