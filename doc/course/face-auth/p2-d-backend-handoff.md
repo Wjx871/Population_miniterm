@@ -88,7 +88,7 @@ Java 将 `requestId`、`purpose`、`expectedAction`、三项版本和有序 `fra
 ## 证据边界与 D2/D3 待办
 
 - E0：冻结契约、默认关闭、源码/产物和配置隔离核对。E1：`face-mock`、合成数据下的正常 Java + H2 + 私有 HTTP 替身及模块 D 浏览器验收。D1 不用 H2 或合成替身代替真实模型与真实数据库评价。
-- E2：[P1 MySQL 8.4](p1-mysql84-e2-evidence.md)和 [P2-C 隔离模型容器](p2-c-runtime-verification-evidence.md)分别证明数据库和模型侧范围。[D2-B 串联验收](p2-d2-real-integration-plan-and-sop.md#5-d2-b-无真人样本串联记录)已验证独立 MySQL、Java、Bridge 和正式模型联网工作，覆盖真实 `NO_FACE` 拒绝、挑战消费、持久 JWT 撤销及推理断连隔离。有效模板和真人端到端（E3）仍待 D2-C；个人探索性诊断不能替代。
+- E2：[P1 MySQL 8.4](p1-mysql84-e2-evidence.md)和 [P2-C 隔离模型容器](p2-c-runtime-verification-evidence.md)分别证明数据库和模型侧范围。[D2-B 串联验收](p2-d2-real-integration-plan-and-sop.md#5-d2-b-无真人样本串联记录)验证了独立 MySQL、Java、Bridge 和正式模型联网工作及推理断连隔离；[D2-C 本人业务闭环](p2-d2-real-integration-plan-and-sop.md#6-d2-c-本人业务闭环)已完成单人手工 `D-01`–`D-14` 全链路与撤销净核（个人工程证据，不替代正式多主体独立评测）。
 
 | D1 基线本机实测 | 结果 |
 | --- | --- |
@@ -102,5 +102,5 @@ P2-D1-R01 隔离回归（E1）：Node 79 项、Windows PowerShell 5.1 启停 27 
 
 ### 后续交付
 
-- D2：按 [D2-A/B/C 计划与 SOP](p2-d2-real-integration-plan-and-sop.md) 使用隔离实例证明和固定恢复标记。D2-B 验证了 Java 的服务不可用 `503`、Bridge 的 `502 BUSINESS_RESULT_UNKNOWN` 以及同实例签名完成后的恢复；不得将完成证明解释为原操作成功或重放旧挑战。正常链路 6 次私有推理均为视觉拒绝，P95 为 1,067 ms，0 超时；完整真人路径仍未验证，读取超时维持 5000 ms。D2-C 本人测试须另行放行。
-- D3：与张蕊联调正式页面，重点核对局部 401、同意版本、服务下发策略、本地重拍、失效挑战、代理非 JSON、旧 JWT 拒绝及功能关闭时原登录体验。验收完成后更新本指南，不前置放行正式 CP。
+- D2：按 [D2-A/B/C 计划与 SOP](p2-d2-real-integration-plan-and-sop.md) 使用隔离实例证明和固定恢复标记。D2-B 验证了 Java 的服务不可用 `503`、Bridge 的 `502 BUSINESS_RESULT_UNKNOWN` 以及同实例签名完成后的恢复；D2-C 由本人完成 `D-01`–`D-14` 真实完整闭环（含更新、1:1 登录、密码复验撤销清除载荷及撤销后 `401 FACE_AUTH_FAILED`）。5 次真人私有推理调用 P50 `1,237 ms`、P95/max `2,415 ms`、0 超时，读取超时维持 `5000 ms` 不调整。
+- D3：与张蕊联调正式页面，重点核对局部 401、同意版本、服务下发策略、本地重拍、失效挑战、代理非 JSON、旧 JWT 拒绝、Nginx HTTPS 边界及功能关闭时原登录体验；同步消除本文档 §第二类 中仅限 H2 的历史过渡表述并在验收后冻结本指南，不前置放行正式 CP。

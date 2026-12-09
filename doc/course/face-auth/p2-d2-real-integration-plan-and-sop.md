@@ -1,6 +1,6 @@
 # P2-D2 隔离 MySQL 与正式推理集成计划
 
-D2-A 只做离线验证。2026-12-09 完成 D2-B 无真人样本的隔离串联验收（E2，见 §5）；D2-C 本人业务闭环尚未运行，须另行准入。下列实机命令须经当轮授权后执行。正式 CP 保持 `12/28 PASS`，G0–G3 保持 `BLOCKED`。公共契约以 [Face API](../../api/face-auth-api.md) 和 [后端交付草案](p2-d-backend-handoff.md) 为准。
+D2-A 只做离线验证。2026-12-09 完成 D2-B 无真人样本的隔离串联验收（E2，见 §5）与 D2-C 获准本人单人业务闭环（E2/个人实机工程验证，见 §6）；仅作个人工程集成证据，不替代正式多主体独立评测。下列实机命令须经当轮授权后执行。正式 CP 保持 `12/28 PASS`，G0–G3 保持 `BLOCKED`。公共契约以 [Face API](../../api/face-auth-api.md) 和 [后端交付草案](p2-d-backend-handoff.md) 为准。
 
 ## 1. D2-A 离线验收
 
@@ -283,11 +283,65 @@ Bridge 命名管道返回 `SHUTDOWN_COMPLETE`、`inFlightSettled=true`、`sessio
 
 ## 6. D2-C 本人业务闭环
 
-仅在 D2-B 接入验收和本轮书面准入后执行。操作者仅 walker 本人，用独立合成账号绑定本人，不使用其他人、人口档案资料或真实账号；每轮明确同意、手动开相机、手动采集和确认提交。不保存原图、视频、明文模板、网络日志、截图或连续分数；脱敏报表只记录合同结果和统计，不替代独立测试。
+仅在 D2-B 接入验收和本轮书面准入后执行。操作者仅 walker 本人，用独立合成账号 `d2_viewer` 绑定本人，不使用其他人、人口档案资料或真实账号；每轮明确同意、手动开相机、手动采集和确认提交。不保存原图、视频、明文模板、网络日志、截图或连续分数；脱敏报表只记录合同结果和统计，不替代正式独立评测。
 
-- [ ] 由指挥方独立复核 D2-B 证据，书面确认 D2-C 本人采集、锁版客户端资产真机使用、境外处理和 SSH 传输、证据保留及硬停规则。
-- [ ] 复核冻结提交、独立实例 UUID、数据目录、撤销水位、固定恢复标记及前轮净核；重新核验私有 SSH、正式容器、模型散列和签名就绪。
-- [ ] 冻结合成业务账号及本人操作范围。若要跨进程保留合法模板，先确认模板密钥和版本的获准保管渠道；本人撤销清除密文后复核。
-- [ ] 只在当轮放行后显式启用相机，由本人逐次确认，不重放挑战。分开记录真实全链路时延、故障及公开登录后置拒绝；不凭本轮合成拒绝推进 CP。
+- [x] 由指挥方独立复核 D2-B 证据（小 g 远端复核通过），walker 书面确认 D2-C 本人采集、锁版 MediaPipe `0.10.35` 真机使用、香港 Azure 境外处理与 Tailscale/SSH 传输、脱敏证据保留及硬停规则。
+- [x] 复核冻结运行提交 `6f19d4270d3c054f4bd4788c7462a12c0ba2ebc2`（文档基线 `6082ed286c757619395b878b022c7c27b4249bab`）、独立 MySQL 8.4.8（PID `42612`，`127.0.0.1:13328`，UUID `da6700e2-f388-11f1-8000-080058000005`，`D:\tmp\yixun-d2-mysql84\data\`）、`GLOBAL_JWT_CUTOFF=READY`（`1796790659000`）、恢复标记 `RECONCILED` 与前轮 `face_template=0`；重新核验私有 SSH（PID `15240`）、正式容器 `yixun-face-auth-p2-c`（`sha256:54d47d0d...`）、五资产散列与四项就绪探针。
+- [x] 固定使用合成账号 `d2_viewer`（`QUERY_VIEWER`）；为测试中断可撤销兜底，本轮模板主密钥（版本 `p2-d2c-v1`）经当前用户 DPAPI 仓外保管，在最终只读 SQL 核实 `REVOKED` 且密文/nonce/tag 全为 `NULL` 后已移入回收站。
+- [x] 本轮显式启用 `--allow-camera`（Bridge PID `31328`，`http://127.0.0.1:8766/`），由 walker 手动逐次采集并确认提交，未重放旧挑战；独立记录真实完整推理时延、视觉拒绝与后置 `401 FACE_AUTH_FAILED`。
 
-D-01 密码登录 → D-02 查询本人状态 → D-03 复验和同意 → D-04 登记 → D-05 查 ACTIVE → D-06 复验和更新并核对模板版本 → D-07 取登录挑战 → D-08 本人登录 → D-09 本人 JWT → D-10 RBAC → D-11 撤销 → D-12 撤销后拒绝 → D-13 密码回退并登出 → D-14 旧 JWT 拒绝。失败后按合同处理；遇环境身份、权限、越界、旁人入镜或隐私问题立刻停。未确认写入按 §4 恢复，不补发旧请求。D2-C 当前 `NOT_RUN`。
+2026-12-09（北京时间）由 walker 本人完成 `D-01`–`D-14` 全 14 步手工闭环，结果 **14/14 PASS**（Bridge 脱敏导出共 26 条记录，`recovery=null`，`recoveryHistory=[]`，无未确认写入或安全锁）。Java Harness（PID `40508`，`127.0.0.1:2109`，`DURABLE_DB_REQUIRED`，Hikari `10`，读取超时 `5000 ms`，`configDigest=a4a593fe85c13c717db149fd5b4a46c0a4c6cd363dcb535f3378619f072b3c02`）全程运行冻结生产业务链路。
+
+### 6.1 D-01～D-14 实测业务矩阵
+
+| 步骤 | 实测路由与 HTTP / 业务码 / Bridge 耗时 | 脱敏结果说明 |
+| --- | --- | --- |
+| D-01 | `auth/login` `200/200`（`294 ms`） | `d2_viewer` 密码登录成功，JWT 由 Bridge 托管 |
+| D-02 | `face/status` `200/200`（`41 ms`） | `NOT_ENROLLED`，`canEnroll=true` |
+| D-03 | `face/reauth` `200/200`（`131 ms`） | 同意 `face-consent-v0.2` 并签发 `ENROLL` 挑战（`TURN_RIGHT`） |
+| D-04 | `face/enroll` `200/200`（`2485 ms`） | 本人手动采集一次通过，状态转为 `ACTIVE`（`canUpdate=true / canRevoke=true`） |
+| D-05 | `face/status` `200/200`（`16 ms`） | 确认 `ACTIVE` 与有效模板版本 |
+| D-06 | `face/status` `200/200`（`12 ms`、`13 ms`）→ `face/reauth` `200/200`（`97 ms`，`UPDATE/TURN_LEFT`）→ `face/template/update` `200/200`（`1286 ms`）→ `face/status` `200/200`（`15 ms`） | 首次点击未输入口令前查询状态后，二次补齐口令完成更新；前端运行时断言核实 `templateVersion` 更换且 `enrolledAt` 保持原登记时间 |
+| D-07 | `face/challenge` `200/200`（`31 ms`） | 公开签发 `LOGIN` 挑战（`TURN_RIGHT`） |
+| D-08 | `face/login` `200/200`（`1271 ms`） | 本人 1:1 核验通过并由正式 Java 签发既有 `LoginVO`（JWT 托管于 Bridge） |
+| D-09 | `auth/me` `200/200`（`12 ms`） | 人脸登录获得的 JWT 正常访问受保护接口 |
+| D-10 | `rbac/persons` `200/200`（`64 ms`）；`rbac/approvals-pending` `403/403`（`23 ms`）；`rbac/persons`（`NONE`）`401/401`（`6 ms`） | 正常授权、越权拒绝与匿名拒绝均经正式安全过滤链 |
+| D-11 | `face/revoke` `200/200`（`99 ms`）→ `face/status` `200/200`（`12 ms`） | 密码复验撤销成功，状态转为 `REVOKED`（`canEnroll=true / canUpdate=false / canRevoke=false`） |
+| D-12 | 第 1 次：`face/challenge` `200/200`（`29 ms`，`TURN_RIGHT`）→ `face/login` `422/422 LIVENESS_FAILED`（`1177 ms`）；第 2 次：`face/challenge` `200/200`（`30 ms`，`TURN_RIGHT`）→ `face/login` `401/401 FACE_AUTH_FAILED`（`1368 ms`） | 第 1 次遇普通视觉拒绝未重放旧挑战，重新申请新挑战后第 2 次本人合格采集到达后置身份裁决并返回预期 `401 FACE_AUTH_FAILED` |
+| D-13 | `auth/login` `200/200`（`85 ms`）→ `auth/logout` `200/200`（`45 ms`） | 密码回退登录与正常登出成功（`jwtRevoked=true`） |
+| D-14 | `auth/me`（`REVOKED`）`401/401`（`6 ms`）；`face/status`（`NONE`）`401/401`（`3 ms`） | 旧 JWT 经持久撤销库拒绝，匿名本人接口关闭 |
+
+### 6.2 真实完整推理与公开路由耗时
+
+Java 私有推理 HTTP 数据来自 `/_d2/timing-summary`（已核验 `D2-TIMING-RESPONSE-V1` HMAC、实例 ID `54a800f5-e038-490f-9121-303f33910bcb` 与 `configDigest`）；P50/P95 均为 nearest-rank。本轮 5 次真人推理调用覆盖同一操作者的少量工程试次，**仅用于验证链路与超时预算，不得据此计算或声称正式识别准确率或活体指标**。
+
+| Java → Python 私有 HTTP 口径 | N | P50 / P95 / max（ms） | 超时 / 丢弃 | 用途分布 |
+| --- | ---: | --- | --- | --- |
+| 本轮全部真实推理调用 | 5 | 1237 / 2415 / 2415 | 0 / 0 | `ENROLL=1`、`UPDATE=1`、`LOGIN=3`（`OTHER=0`） |
+
+| Bridge 导出分组（公开 FAPI 端到端） | N | P50 / P95 / max（ms） | 明细（ms） |
+| --- | ---: | --- | --- |
+| 完整推理成功（`face/enroll`、`face/template/update`、`face/login` `200`） | 3 | 1286 / 2485 / 2485 | `2485`、`1286`、`1271` |
+| 推理后置拒绝（`face/login` `401 FACE_AUTH_FAILED`） | 1 | 1368 / 1368 / 1368 | `1368` |
+| 视觉门禁拒绝（`face/login` `422 LIVENESS_FAILED`） | 1 | 1177 / 1177 / 1177 | `1177` |
+| 全部 5 次含推理路由汇总 | 5 | 1286 / 2485 / 2485 | `1177`、`1271`、`1286`、`1368`、`2485` |
+| `auth/login` / `auth/logout` | 2 / 1 | 85/294/294；45 | `[294, 85]`；`[45]` |
+| `face/status`（200）/ `face/reauth` / `face/challenge` / `face/revoke` | 6 / 2 / 3 / 1 | 13/41/41；97/131/131；30/31/31；99 | — |
+| `auth/me`（200/401）/ `rbac/persons`（200/401）/ `rbac/approvals-pending`（403）/ `face/status`（401） | 2 / 2 / 1 / 1 | 12 / 6；64 / 6；23；3 | — |
+
+**超时预算结论**：私有 HTTP 最大值 `2415 ms`、端到端最大值 `2485 ms`，均低于默认读取超时 `5000 ms` 且 `timeoutCount=0`，**保持 `5000 ms` 不调整**。
+
+### 6.3 数据库脱敏状态、撤销核验与资源收尾
+
+- **模板与载荷清除（只读 SQL 终态）**：`face_template` 共 1 行（`template_id=1`，`user_id=9`，`status=REVOKED`，`row_version=2` 对应 `0 登记 → 1 更新 → 2 撤销`，`key_version=p2-d2c-v1`，`aad_version=v1`，`model_version=r02-bundle-v1`，`preprocess_version=r02-bgr112-sface-minifas80-v1`，`policy_version=r02-policy-v1`，`consent_version=face-consent-v0.2`，`enrolled_at=2026-12-09T05:45:29.201Z`，`updated_at=revoked_at=2026-12-09T05:46:43.847Z`）。终态 `OCTET_LENGTH(embedding_ciphertext)`、`OCTET_LENGTH(aes_nonce)`、`OCTET_LENGTH(aes_tag)` 均为 `NULL`（`payloadAllNull=true`）。
+  - *如实边界说明*：本轮仓外轮询器因标准输入阻塞未在 `D-11` 撤销前单独抓取 `ACTIVE` 中间态 SQL 快照；有效态 AES-GCM 长度（密文 `512 B`、nonce `12 B`、tag `16 B`）由已核验生效的数据库 `CHECK` 约束 `ck_face_template_payload`（`ENFORCED=YES`）及 `D-04/D-06/D-08` 完整加解密闭环保障，`D-06` 同时由前端严格断言核实 `templateVersion` 变更且 `enrolledAt` 不变。
+- **关联表增量（相对 D2-B 终态）**：`face_consent_record` 新增 2 条（`ENROLL=1`、`UPDATE=1`，均 `face-consent-v0.2`，且 `revoked_at` 均已置位）；`face_challenge` 全部为 `CONSUMED`（`ENROLL 4→5`、`UPDATE 0→1`、`LOGIN 3→6`，零 `ISSUED`/`EXPIRED`）；`jwt_revocation` 新增 1 条 `LOGOUT`（`6→7`）；`operation_log` 离散增量：`FACE_REAUTH_SUCCESS +2`、`FACE_ENROLL_SUCCESS +1`、`FACE_UPDATE_SUCCESS +1`、`FACE_LOGIN_SUCCESS +1`、`FACE_REVOKE_SUCCESS +1`、`FACE_LOGIN_FAILED +2`、`AUTH/LOGIN_SUCCESS +2`、`AUTH/LOGOUT +1`、`AUTH/ACCESS_DENIED +1`。
+- **受控收尾**：Bridge 命名管道返回 `SHUTDOWN_COMPLETE`（`inFlightSettled=true`、`sessionClosed=true`、`evidenceFlushed=true`、`businessProxyStopped=true`、`businessRemoteCompletionUnverified=false`、`businessUnconfirmedOperation=null`），Bridge 与 Java 退出码均为 `0`；本轮 SSH 隧道（PID `15240`）已停止；Azure 远端 `docker diff=0`、`/tmp=0`、累计 66 行日志远端脱敏扫描 `0` 命中、容器恢复 `exited`（`sha256:54d47d0d...`）、五资产散列与 `0644 root:root` 权限不变、`127.0.0.1:8870` 已释放、未停 VM；本机 MySQL 停机前 D2 活跃会话 `0`、InnoDB 事务 `0`，`mysqladmin shutdown` 退出 `0`、`13328` 释放，系统 `3306` 保持原 PID `7228`。保留 `D:\tmp\yixun-d2-mysql84`、DPAPI 数据库凭据与恢复标记 `%LOCALAPPDATA%\yixun\d2-business-recovery\face_d2_app.json`（`RECONCILED`）；临时 classpath 与已失效的 `d2c-template-key.dpapi.json` 已移入回收站。
+
+| 仓外 D2-C 核心回执（`D:\tmp\yixun-d2-mysql84\evidence\`） | 字节 | SHA-256 |
+| --- | ---: | --- |
+| `p2-d2c-business-summary-20261209T054738Z.json` | 7676 | `a59ba9b53b52caa29679b9195880f057f2847e0b3d4550f00486503a6d862a2d` |
+| `p2-d2c-timing-final-20261209T053608Z.json` | 1048 | `d745bca07dc4dd993326d61dd2a674ba247d95afc12e1b9ff6764f8c3576e06b` |
+| `p2-d2c-runtime-receipt-20261209T053608Z.json` | 25215 | `1afb111d448577dda5b259aa889fb69e66425e0c5c1681d2b3144ce85cbaa850` |
+
+D2-C 个人工程闭环已完成并净核收尾；正式 CP 仍维持 `12/28 PASS`，`G0–G3` 保持 `BLOCKED`。
