@@ -2,7 +2,16 @@
 $script:WbRepo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 $script:WbPackage = 'services/face-auth/tools/p2_d4_diagnostics'
 $script:WbSourceNames = @('__init__.py', 'diagnostic_evaluator.py', 'diag_server.py', 'identity_matcher.py')
-$script:WbCommit = 'b924f2e3efaaf174d2ee1f87ccc46a8dc65498c0'
+$script:WbCommit = '98d8ae3b5cf9244079a7b19ad2fcb082f3c8e07f'
+$script:WbDiagnosticRuleStrict = 'p2-d4-strict-same-frame-v1'
+$script:WbDiagnosticRulePose = 'p2-f-r03-pose-diagnostic-v1'
+$script:WbDiagnosticRuleVersion = $script:WbDiagnosticRulePose
+$script:WbExpectedSourceHashes = [ordered]@{
+    '__init__.py' = '3656ac260542ae029a6fcd6a40209aadf72b4cad3f5404ed2d3e6a12cd6411d5'
+    'diagnostic_evaluator.py' = '66073cd82bffa181b2ec8b9f060a04cb41e23ae9064eadbf88c50520d9221bce'
+    'diag_server.py' = '3d6cde86463e0218c3e0fb9ba5c9c5cb2787e37cddf2c1047acee38e090cf56e'
+    'identity_matcher.py' = '039a3809709f99224143c63ba75bf357ffe7b8f306d81d99e8730ec3e5b339fa'
+}
 $script:WbPrivate = '100.105.79.96'
 $script:WbPublic = '20.247.49.90'
 $script:WbRemoteName = 'yixun-face-auth-p2-d4-diag'
@@ -44,6 +53,15 @@ function Write-WbFailure {
             Write-Host 'An authorized public route requires an explicit -PublicFallback. Do not change routing or firewall settings.'
         }
         'WB_RECOVERY_REQUIRED' { Write-Host 'Run stop-face-workbench again with the same state path and an authorized route. Preserve the state and do not stop unrelated processes.' }
+        'WB_DIAGNOSTIC_VERSION_CONFLICT' {
+            Write-Host "Expected frozen commit $script:WbCommit and diagnostic rule $script:WbDiagnosticRuleVersion."
+            Write-Host 'If an existing workbench is running, run stop-face-workbench.bat with the same configuration and state paths before starting again.'
+            Write-Host 'Remove the old frozenDiagCommit and diagnosticRuleVersion overrides from config.json, or set them to the expected values. Do not edit runtime-state.json.'
+        }
+        'WB_SOURCE_HASH_MISMATCH' {
+            Write-Host "The four diagnostic sources must match the SHA-256 pins for $script:WbCommit ($script:WbDiagnosticRuleVersion)."
+            Write-Host 'Verify the frozen commit and repository objects before retrying. Do not use working-tree files or change the pins.'
+        }
     }
 }
 
@@ -90,6 +108,11 @@ function Test-WbInt {
     return (($Value -is [int] -or $Value -is [long]) -and $Value -ge $Min -and $Value -le $Max)
 }
 
+function Test-WbDiagnosticRule {
+    param($Value)
+    return ($Value -is [string] -and $Value -cin @($script:WbDiagnosticRuleStrict, $script:WbDiagnosticRulePose))
+}
+
 function Read-WbJson {
     param([string]$Path, [string]$Code)
     try {
@@ -120,6 +143,7 @@ function Get-WbSettings {
     $config = [ordered]@{
         sshUser = 'azureuser'; bridgePort = 8766; tunnelPort = 8879; remoteDiagPort = 8879
         defaultSessionTtlMin = 240; defaultMaxTrials = 200; frozenDiagCommit = $script:WbCommit
+        diagnosticRuleVersion = $script:WbDiagnosticRuleVersion
         tailscaleExe = $null; evidenceDir = $null
     }
     if ([IO.File]::Exists($configFile)) {
@@ -129,6 +153,7 @@ function Get-WbSettings {
     } elseif ($explicitConfig) { Stop-WbWith 'CONFIG_NOT_FOUND' }
     if ($config.sshUser -isnot [string] -or $config.sshUser -cnotmatch '^[a-zA-Z_][a-zA-Z0-9_.-]{0,31}$' -or
         $config.frozenDiagCommit -isnot [string] -or $config.frozenDiagCommit -cnotmatch '^[a-f0-9]{40}$' -or
+        !(Test-WbDiagnosticRule $config.diagnosticRuleVersion) -or
         !(Test-WbInt $config.bridgePort 1024 65535) -or !(Test-WbInt $config.tunnelPort 1024 65535) -or
         !(Test-WbInt $config.remoteDiagPort 1024 65535) -or $config.remoteDiagPort -eq 8870 -or
         $config.bridgePort -eq $config.tunnelPort -or
@@ -202,10 +227,18 @@ function Test-WbEvidenceId {
 
 function Assert-WbState {
     param($s)
-    Assert-WbFields $s @('schemaVersion', 'status', 'runId', 'startedAtUtc', 'updatedAtUtc', 'route',
+    $fields = @('schemaVersion', 'status', 'runId', 'startedAtUtc', 'updatedAtUtc', 'route',
         'sshUser', 'bridgePort', 'tunnelPort', 'remoteDiagPort', 'frozenDiagCommit', 'sourceHashes',
         'repoRoot', 'remoteAddress', 'publicFallback', 'remoteHostName', 'expectedImageId', 'modelHashes',
-        'controlPipe', 'evidenceId', 'remote', 'bridge', 'tunnel', 'lastIssue') -Complete
+        'controlPipe', 'evidenceId', 'remote', 'bridge', 'tunnel', 'lastIssue')
+    $stateFields = if ($s -is [System.Collections.IDictionary]) { @($s.Keys) } else { @($s.PSObject.Properties.Name) }
+    if ($stateFields -ccontains 'diagnosticRuleVersion') {
+        $fields += 'diagnosticRuleVersion'
+        if ($null -ne $s.diagnosticRuleVersion -and !(Test-WbDiagnosticRule $s.diagnosticRuleVersion)) {
+            Stop-WbWith 'INVALID_STATE'
+        }
+    }
+    Assert-WbFields $s $fields -Complete
     if ($s.schemaVersion -ne 1 -or $s.status -cnotin @('STARTING', 'RUNNING', 'STOPPING', 'RECOVERY_REQUIRED', 'STOPPED') -or
         $s.runId -cnotmatch '^[a-f0-9]{32}$' -or $s.route -cnotin @('TAILSCALE', 'PUBLIC_FALLBACK') -or
         $s.repoRoot -ine $script:WbRepo -or $s.remoteHostName -cne 'yixun-face-auth' -or $s.expectedImageId -cne $script:WbImage -or
@@ -273,6 +306,7 @@ function New-WbState {
         expectedImageId = $script:WbImage; modelHashes = [pscustomobject]$script:WbModelHashes
         sshUser = $Config.sshUser; bridgePort = $Config.bridgePort; tunnelPort = $Config.tunnelPort
         remoteDiagPort = $Config.remoteDiagPort; frozenDiagCommit = $Config.frozenDiagCommit; sourceHashes = $null
+        diagnosticRuleVersion = $Config.diagnosticRuleVersion
         remote = [pscustomobject]@{
             containerName = $script:WbRemoteName; containerId = $null; stagePath = $null
             stagePhase = 'NONE'; launchPending = $false; formalSnapshot = $null
@@ -444,7 +478,13 @@ function New-WbSourceExport {
             if ($blob.Code -or $bytes.Code -or $blob.Text -cnotmatch '^[a-f0-9]{40}$' -or $blob.Text -cne $bytes.Text) {
                 Stop-WbWith 'SOURCE_BYTES_MISMATCH'
             }
-            $hashes[$script:WbSourceNames[$i]] = (Get-FileHash -LiteralPath $sources[$i] -Algorithm SHA256).Hash.ToLowerInvariant()
+            $name = $script:WbSourceNames[$i]
+            $digest = (Get-FileHash -LiteralPath $sources[$i] -Algorithm SHA256).Hash.ToLowerInvariant()
+            # Recovery uses the saved commit and source hashes, not the new launch pins.
+            if (!$Recovery -and $digest -cne $script:WbExpectedSourceHashes[$name]) {
+                Stop-WbWith 'SOURCE_HASH_MISMATCH'
+            }
+            $hashes[$name] = $digest
         }
         $item.Hashes = [pscustomobject]$hashes
         return $item
@@ -546,6 +586,9 @@ run='$($State.runId)'
 name='$script:WbRemoteName'
 image='$script:WbImage'
 port='$($State.remoteDiagPort)'
+readonly diagnostic_rule='$($State.diagnosticRuleVersion)'
+readonly diagnostic_rule_strict='$script:WbDiagnosticRuleStrict'
+readonly diagnostic_rule_pose='$script:WbDiagnosticRulePose'
 saved_cid='$($State.remote.containerId)'
 saved_formal='$($State.remote.formalSnapshot)'
 stage_phase='$($State.remote.stagePhase)'
@@ -679,15 +722,18 @@ port_loopback() {
   listening=$(ss -H -ltn "sport = :$port" | awk '{print $4}') && test "$listening" = "127.0.0.1:$port"
 }
 check_existing() {
-  local inspected
+  local inspected expected_cmd
   cid=$(cid_by_name "$name") || fail REMOTE_DOCKER_UNAVAILABLE
   test -n "$cid" || return 0
   [[ "$cid" =~ ^[a-f0-9]{64}$ ]] && test "$launch_pending" = 1 &&
     { test -z "$saved_cid" || test "$saved_cid" = "$cid"; } || fail REMOTE_CONTAINER_NOT_OWNED
   inspected=$(docker container inspect --format '{{.Name}}|{{index .Config.Labels "yixun.workbench.run_id"}}|{{.Image}}|{{.HostConfig.NetworkMode}}|{{json .Config.Cmd}}' "$cid") ||
     fail REMOTE_CONTAINER_UNVERIFIED
-  test "$inspected" = "/$name|$run|$image|host|[\"python\",\"-B\",\"-m\",\"tools.p2_d4_diagnostics.diag_server\",\"--host\",\"127.0.0.1\",\"--port\",\"$port\"]" ||
-    fail REMOTE_CONTAINER_NOT_OWNED
+  expected_cmd="[\"python\",\"-B\",\"-m\",\"tools.p2_d4_diagnostics.diag_server\",\"--host\",\"127.0.0.1\",\"--port\",\"$port\""
+  if test -n "$diagnostic_rule"; then
+    expected_cmd="$expected_cmd,\"--diagnostic-rule-version\",\"$diagnostic_rule\""
+  fi
+  test "$inspected" = "/$name|$run|$image|host|$expected_cmd]" || fail REMOTE_CONTAINER_NOT_OWNED
 }
 check_image() {
   test "$(docker image inspect --format '{{.Id}}' "$image")" = "$image" || fail REMOTE_IMAGE_MISMATCH
@@ -715,6 +761,10 @@ prepare)
   ;;
 launch)
   test "$stage_phase" = UPLOADED && test "$launch_pending" = 1 || fail REMOTE_LAUNCH_INTENT_UNVERIFIED
+  case "$diagnostic_rule" in
+    "$diagnostic_rule_strict"|"$diagnostic_rule_pose") ;;
+    *) fail DIAGNOSTIC_VERSION_CONFLICT ;;
+  esac
   IFS= read -r FACE_DIAG_TOKEN || fail TEMPORARY_TOKEN_REQUIRED
   [[ "$FACE_DIAG_TOKEN" =~ ^[A-Za-z0-9_-]{43}$ ]] || fail TEMPORARY_TOKEN_REQUIRED
   trap 'unset FACE_DIAG_TOKEN' EXIT
@@ -734,7 +784,8 @@ launch)
     -v "$stage:/srv/face-auth/tools/p2_d4_diagnostics:ro" -v "$models:/models:ro" \
     -e FACE_DIAG_TOKEN -e FACE_DIAG_ALLOW_ISOLATED_MODELS=1 \
     -e FACE_DIAG_MODEL_DIR=/models -e FACE_DIAG_MANIFEST_PATH=/models/manifest.json \
-    "$image" python -B -m tools.p2_d4_diagnostics.diag_server --host 127.0.0.1 --port "$port") ||
+    "$image" python -B -m tools.p2_d4_diagnostics.diag_server --host 127.0.0.1 --port "$port" \
+    --diagnostic-rule-version "$diagnostic_rule") ||
     fail REMOTE_CONTAINER_START_FAILED
   unset FACE_DIAG_TOKEN
   [[ "$cid" =~ ^[a-f0-9]{64}$ ]] || fail REMOTE_CONTAINER_UNVERIFIED
@@ -839,6 +890,7 @@ function Get-WbBridgeArguments {
         '--control-pipe', $State.controlPipe
     )
     if ($Settings.Config.evidenceDir) { $argsForNode += @('--evidence-dir', $Settings.Config.evidenceDir) }
+    if ($State.diagnosticRuleVersion) { $argsForNode += @('--diagnostic-rule-version', $State.diagnosticRuleVersion) }
     return $argsForNode
 }
 
@@ -851,7 +903,7 @@ function Get-WbTunnelArguments {
 }
 
 function Get-WbLocalHttp {
-    param([int]$Port, [string]$Route, [string]$MediaType)
+    param([int]$Port, [string]$Route, [string]$MediaType, [switch]$WithStatus)
     $request = [Net.HttpWebRequest]::Create("http://127.0.0.1:$Port$Route")
     $request.Proxy = $null
     $request.AllowAutoRedirect = $false
@@ -861,13 +913,18 @@ function Get-WbLocalHttp {
     $response = $null
     $reader = $null
     try {
-        $response = $request.GetResponse()
-        if ([int]$response.StatusCode -ne 200 -or ($response.ContentType -split ';')[0] -ine $MediaType) { return $null }
+        try { $response = $request.GetResponse() }
+        catch [Net.WebException] { $response = $_.Exception.Response }
+        if (!$response -or ($response.ContentType -split ';')[0] -ine $MediaType) { return $null }
+        $statusCode = [int]$response.StatusCode
+        if ($statusCode -ne 200 -and !($WithStatus -and $statusCode -eq 502)) { return $null }
         $reader = [IO.StreamReader]::new($response.GetResponseStream(), $script:WbUtf8)
         $buffer = New-Object char[] 32769
         $length = $reader.ReadBlock($buffer, 0, $buffer.Length)
         if ($length -ge $buffer.Length) { return $null }
-        return [string]::new($buffer, 0, $length)
+        $body = [string]::new($buffer, 0, $length)
+        if ($WithStatus) { return [pscustomobject]@{ StatusCode = $statusCode; Body = $body } }
+        return $body
     } catch { return $null }
     finally {
         if ($reader) { $reader.Dispose() }
@@ -922,6 +979,12 @@ function Get-WbBridgeConfig {
     if (!$rawConfig) { return $null }
     try { $bridgeConfig = ConvertFrom-Json $rawConfig -ErrorAction Stop }
     catch { return $null }
+    $expectedRule = $State.diagnosticRuleVersion
+    if ($bridgeConfig.mode -ceq 'EXPLORATORY' -and
+        ($bridgeConfig.publicErrorCode -ceq 'DIAGNOSTIC_RULE_VERSION_MISMATCH' -or
+            $bridgeConfig.diagnosticRuleVersion -isnot [string] -or $bridgeConfig.diagnosticRuleVersion -cne $expectedRule)) {
+        Stop-WbWith 'DIAGNOSTIC_VERSION_CONFLICT'
+    }
     if ($bridgeConfig.mode -ceq 'EXPLORATORY' -and $bridgeConfig.allowCamera -is [bool] -and $bridgeConfig.allowCamera -and
         $bridgeConfig.spec -ceq 'p2-d4-unmirrored-exploratory-workbench-v1' -and
         $bridgeConfig.clientAssets.mediaPipeVersion -ceq '0.10.35' -and
@@ -938,14 +1001,24 @@ function Get-WbBridgeConfig {
 function Test-WbBridgeReady {
     param($State)
     if (!(Test-WbLocalOwnership $State) -or !(Test-WbUnauthenticatedTunnel $State.tunnelPort)) { return $null }
-    $rawHealth = Get-WbLocalHttp $State.bridgePort '/bridge/diag/health' 'application/json'
+    $healthResponse = Get-WbLocalHttp $State.bridgePort '/bridge/diag/health' 'application/json' -WithStatus
+    if (!$healthResponse) { return $null }
+    try { $health = ConvertFrom-Json $healthResponse.Body -ErrorAction Stop }
+    catch { return $null }
+    if ($healthResponse.StatusCode -eq 502 -and $health.publicErrorCode -ceq 'DIAGNOSTIC_RULE_VERSION_MISMATCH') {
+        Stop-WbWith 'DIAGNOSTIC_VERSION_CONFLICT'
+    }
+    if ($healthResponse.StatusCode -ne 200 -or $health.status -cne 'UP' -or $health.mode -cne 'ISOLATED_MODELS') {
+        return $null
+    }
+    $expectedRule = $State.diagnosticRuleVersion
+    if ($health.diagnosticRuleVersion -isnot [string] -or $health.diagnosticRuleVersion -cne $expectedRule) {
+        Stop-WbWith 'DIAGNOSTIC_VERSION_CONFLICT'
+    }
     $bridgeConfig = Get-WbBridgeConfig $State
     $html = Get-WbLocalHttp $State.bridgePort '/' 'text/html'
-    if (!$rawHealth -or !$bridgeConfig -or !$html) { return $null }
-    try { $health = ConvertFrom-Json $rawHealth -ErrorAction Stop }
-    catch { return $null }
-    if ($health.status -ceq 'UP' -and $health.mode -ceq 'ISOLATED_MODELS' -and
-            $health.upstreamBusy -is [bool] -and !$health.upstreamBusy -and
+    if (!$bridgeConfig -or !$html) { return $null }
+    if ($health.upstreamBusy -is [bool] -and !$health.upstreamBusy -and
             $health.recoveryRequired -is [bool] -and !$health.recoveryRequired -and
             $health.remoteCompletionUnverified -is [bool] -and !$health.remoteCompletionUnverified -and
             (Test-WbInt $bridgeConfig.upstreamGate.inFlight 0 0) -and
@@ -1193,7 +1266,7 @@ function Invoke-WbRetire {
 function Write-WbReady {
     param($State, [switch]$NoBrowser, [scriptblock]$Adapter)
     $url = 'http://127.0.0.1:' + $State.bridgePort + '/'
-    Write-Host "[PASS] face-workbench READY $url  ($($State.route), EXPLORATORY)"
+    Write-Host "[PASS] face-workbench READY $url  ($($State.route), EXPLORATORY, $($State.diagnosticRuleVersion))"
     Write-Host "Sanitized evidence: $($State.evidenceId)"
     Write-Host 'Use the camera only within the separately approved session and transmission route.'
     if (!$NoBrowser) {
@@ -1204,11 +1277,19 @@ function Write-WbReady {
 
 function Invoke-WbStart {
     param($Settings, [switch]$PublicFallback, [switch]$NoBrowser, [scriptblock]$Adapter = { param($Op, $Ctx) Invoke-WbProduction $Op $Ctx })
+    if ($Settings.Config.frozenDiagCommit -cne $script:WbCommit -or
+        $Settings.Config.diagnosticRuleVersion -cne $script:WbDiagnosticRuleVersion) {
+        Stop-WbWith 'DIAGNOSTIC_VERSION_CONFLICT'
+    }
     $lock = Open-WbLock $Settings
     try {
         $state = Get-WbState $Settings
         $route = if ($PublicFallback) { 'PUBLIC_FALLBACK' } else { 'TAILSCALE' }
-        if ($state -and $state.status -eq 'RUNNING') {
+        if ($state -and $state.status -ceq 'RUNNING') {
+            if ($state.frozenDiagCommit -cne $script:WbCommit -or
+                $state.diagnosticRuleVersion -cne $script:WbDiagnosticRuleVersion) {
+                Stop-WbWith 'DIAGNOSTIC_VERSION_CONFLICT'
+            }
             if ($state.route -cne $route) { Stop-WbWith 'RUNNING_ROUTE_MISMATCH' }
             try {
                 $conn = & $Adapter Connect @{ State = $state; PublicFallback = [bool]$PublicFallback }
@@ -1220,7 +1301,9 @@ function Invoke-WbStart {
                     Save-WbState $Settings $state
                 }
             } catch {
-                Set-WbRecovery $Settings $state (Get-WbErrorCode $_)
+                $issue = Get-WbErrorCode $_
+                if ($issue -ceq 'WB_DIAGNOSTIC_VERSION_CONFLICT') { throw }
+                Set-WbRecovery $Settings $state $issue
                 Stop-WbWith 'RECOVERY_REQUIRED'
             }
             $url = 'http://127.0.0.1:' + $state.bridgePort + '/#resume'

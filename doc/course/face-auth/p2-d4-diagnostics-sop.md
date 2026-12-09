@@ -50,9 +50,9 @@ $diagPeer = $diagConnection.Target
 ```
 
 - 启动完成后打开本机回环页面 `http://127.0.0.1:8766/`；`-NoBrowser` 只核验服务，不打开页面。仅需公网运维回退且符合现有白名单时显式用 `-PublicFallback`，不存在自动回退。此开关不替代对实际真人传输路径的书面放行。
-- 如误关页面，可再次执行启动入口（省略 `-NoBrowser`）。已有工作台健康且没有活跃试次或在途请求时，启动器只重开浏览器，复用原桥接、隧道和容器。如有试次在进行中，回原页面处理，或等试次结算后再重试；不要手动另开普通工作台地址来接管试次。若试次在打开新页的间隙开始，Bridge 会拒绝新页接管。
-- 仓库外 `%LOCALAPPDATA%\yixun\face-workbench\config.json` 可覆盖非秘密设置：`sshUser`、`bridgePort`、`tunnelPort`、`remoteDiagPort`、`defaultSessionTtlMin`（5–720，默认 240）、`defaultMaxTrials`（1–500，默认 200）、`frozenDiagCommit`、`tailscaleExe`、`evidenceDir`。不填写密钥、令牌、目标主机或公网回退开关。若指定其他 `-ConfigPath` 或 `-StatePath`，停止时复用对应路径。
-- 启动器验证已锁定的客户端资产、固定 Ed25519 指纹、五份远端模型/清单及已验收镜像。从默认冻结提交 `b924f2e3efaaf174d2ee1f87ccc46a8dc65498c0` 导出 `__init__.py`、`diagnostic_evaluator.py`、`diag_server.py`、`identity_matcher.py` 四份源码，核对 Git 对象和 SHA-256，上传至本轮新的只读暂存目录。临时诊断容器只读挂载源码和模型，并经 `127.0.0.1:8879` SSH 转发。每次生成独立临时令牌，经 SSH 标准输入和本机 Bridge 子进程环境传递。
+- 如误关页面，可再次执行启动入口（省略 `-NoBrowser`）。已有工作台版本匹配、健康且没有活跃试次或在途请求时，启动器只重开浏览器，复用原桥接、隧道和容器。如有试次在进行中，回原页面处理，或等试次结算后再重试；不要手动另开普通工作台地址来接管试次。若试次在打开新页的间隙开始，Bridge 会拒绝新页接管。
+- 仓库外 `%LOCALAPPDATA%\yixun\face-workbench\config.json` 可覆盖非秘密设置：`sshUser`、`bridgePort`、`tunnelPort`、`remoteDiagPort`、`defaultSessionTtlMin`（5–720，默认 240）、`defaultMaxTrials`（1–500，默认 200）、`frozenDiagCommit`、`diagnosticRuleVersion`、`tailscaleExe`、`evidenceDir`。不填写密钥、令牌、目标主机或公网回退开关。若指定其他 `-ConfigPath` 或 `-StatePath`，停止时复用对应路径。版本字段可省略；保存时须使用下节给出的冻结提交与规则值。
+- 启动器验证已锁定的客户端资产、固定 Ed25519 指纹、五份远端模型/清单及已验收镜像。四份源码从下节的冻结提交按原始 Git 字节导出，逐份核对 Git 对象与固定 SHA-256 后，才上传至本轮新的只读暂存目录。临时诊断容器只读挂载源码和模型，并经 `127.0.0.1:8879` SSH 转发。每次生成独立临时令牌，经 SSH 标准输入和本机 Bridge 子进程环境传递。
 - 启停脚本不把令牌写入命令行、配置、运行态、历史证据或应用日志。远端容器启用 `--log-driver=none`、`--rm`，结束后核对容器已移除。这些措施限制令牌暴露范围，不承诺只驻留内存、无宿主侧副本或安全擦除。
 - `runtime-state.json` 与 `runtime.lock` 用于记录和保护本轮资源归属。端口、容器或旧进程有冲突时先核对归属；不要手动删除状态文件，也不要按进程名批量终止。正常结束试次后先结束会话，再执行停止入口。停止会请求 Bridge 刷盘和清理临时模板，再关闭确认属于本轮的 SSH 隧道及远端容器，并复核本地端口、远端源码、模型与正式服务快照。只含源码的远端只读暂存目录和本地历史 JSONL 保留。
 - 若停止时 SSH 不可达、资源净核不完整或 Bridge 关停回执未确认，状态记为 `RECOVERY_REQUIRED`。保留状态文件，恢复连接后重跑停止入口；若确认启用了显式公网运维回退，也可用停止入口的 `-PublicFallback`。若工作台显示远端完成状态未确认，即使健康检查返回 `UP`，也不能凭它继续试次或新开会话；用停止入口完成净核后再启动。
@@ -62,19 +62,30 @@ $diagPeer = $diagConnection.Target
 
 本轮施工只做合成及模拟验证。实际 Azure 一键启停、独立容器净核和 VM 正常开关机周期恢复留待独立验收；首次现场验收保持摄像头关闭。下节手工流程继续用于预注册模式及分步核查。
 
-## P2-F-R03 阶段一：规则版本与合成复核
+## P2-F-R03 冻结源码与启动规则
+
+阶段一已独立验收，冻结提交为 `98d8ae3b5cf9244079a7b19ad2fcb082f3c8e07f`。以下文件位于 `services/face-auth/tools/p2_d4_diagnostics/`，散列按 Git blob 原始 LF 字节计算。
+
+| 文件 | Git blob | 字节数 | SHA-256 |
+| --- | --- | ---: | --- |
+| `__init__.py` | `4025ff20c79bb586e1f2c41d2cd42ab3d2490fce` | 77 | `3656ac260542ae029a6fcd6a40209aadf72b4cad3f5404ed2d3e6a12cd6411d5` |
+| `diagnostic_evaluator.py` | `aa4991280f21e7fd3f1e7e8a6e67ac89f6b182e9` | 21671 | `66073cd82bffa181b2ec8b9f060a04cb41e23ae9064eadbf88c50520d9221bce` |
+| `diag_server.py` | `2c4351c2844fb0dc0792e8e9a1756af061e11734` | 28530 | `3d6cde86463e0218c3e0fb9ba5c9c5cb2787e37cddf2c1047acee38e090cf56e` |
+| `identity_matcher.py` | `6ca0bb239e6221b9be60984fc8b434e90c61263e` | 7005 | `039a3809709f99224143c63ba75bf357ffe7b8f306d81d99e8730ec3e5b339fa` |
+
+- 阶段二的一键启动器只接受上述 `frozenDiagCommit` 和 `diagnosticRuleVersion: "p2-f-r03-pose-diagnostic-v1"`。它给本机 Bridge 与隔离诊断容器都显式传递 `--diagnostic-rule-version p2-f-r03-pose-diagnostic-v1`，核对 Bridge 配置、真实隔离健康与正式 R02 模型版本四元组后才打开页面。版本不一致不会自动切换规则；健康返回明确的上游规则冲突时立即回滚本次归属资源。若报 `WB_SOURCE_HASH_MISMATCH`，核对本机是否具有上述完整冻结提交和原始 blob，不要替换校验值或改用工作区源码。
+- 遇到 `WB_DIAGNOSTIC_VERSION_CONFLICT`，若有旧运行或待恢复状态，先用 `stop-face-workbench.bat` 正常停服或恢复，核对已停止后再启动；原运行不会被当作新版复用。检查仓库外 `config.json`，删除过时的 `frozenDiagCommit` 或 `diagnosticRuleVersion` 覆盖项以使用默认值，或改为本节精确值。历史 `schemaVersion: 1` 运行态没有规则字段仍可读取，`STOPPED` 状态无需迁移；旧 `RUNNING` / `RECOVERY_REQUIRED` 继续按记录中的归属、旧容器命令和历史源码散列安全停止。不要删改 `runtime-state.json`。
 
 - `p2-d4-strict-same-frame-v1` 为隔离诊断服务与 Bridge 的默认规则，且为 `PREREGISTERED` 唯一允许的规则。仅在 `EXPLORATORY` 中，可由维护者给 Python 和 Bridge 的启动命令同时追加 `--diagnostic-rule-version p2-f-r03-pose-diagnostic-v1`。Python 也接受 `FACE_DIAG_RULE_VERSION`；两处配置冲突或取值未知会拒绝启动。不能从浏览器或提交请求变更规则。
 - 先在本机以 `--synthetic-fixture` 及不开放相机的 Bridge 核对规则，具体命令见 [工作台指南](p2-d4-test-console-guide.md) 的离线合成示例。健康检查与 B/C 分析回执的 `diagnosticRuleVersion` 必须和 Bridge 完全一致；缺失或冲突均属于不兼容，停止试次并核对版本，不按任一版本猜测处理，也不清除未确认的远端状态。四个模型及正式策略字段不变。
-- B/C 使用回答已鉴权健康预检的同一条上游 HTTP 连接上传帧；连接已关闭或无法复用时，不另开连接补传。维持既有 SSH TCP 转发，不在中间引入会分拆请求或强制断开持久连接的 HTTP 代理。新故障之后到达的旧健康响应不能解除恢复门禁。
+- B/C 使用回答已鉴权健康预检的同一条上游 HTTP 连接上传帧；连接已关闭或无法复用时，不另开连接补传。冻结的隔离诊断服务将 HTTP 空闲连接的 `timeout_keep_alive` 设为 10 秒，这不改变推理超时或门禁。维持既有 SSH TCP 转发，不在中间引入会分拆请求或强制断开持久连接的 HTTP 代理。新故障之后到达的旧健康响应不能解除恢复门禁。
 - 在新版规则下，B1/B3/C1/C2 的合法阶段、方向分歧单列为姿态诊断警告。适用的后端门禁、脸数一致性、逐帧顺序和比较字段完整性仍是约束，模块 C 仍须走完整 R02 才可登记或核验。模块 A 校准、B2 三帧脸数对照、预注册顺序和硬停规则不变。只保留脱敏类别和次数，不保存图片、姿态角度或明文特征。
-- 阶段一不改一键启动器或其冻结提交。既有冻结诊断服务未返回规则字段，与新版 Bridge 配对会被拒绝，即使 Bridge 设为默认严格也是如此。先完成阶段一独立验收与提交，再由阶段二统一更新四份冻结诊断源码的来源提交、规则配置和启动器健康核对；在此之前不通过一键入口部署本阶段工作树。
 
 ## 仅在获书面放行后：手动远端准备与本机隧道
 
 在 Windows PowerShell 5.1，从本仓库根运行。先填写本轮书面批准的诊断源码完整提交 SHA；模块 C 的 `diag_server.py` 在启动时依赖同一提交的 `identity_matcher.py`。以下命令从单个冻结提交提取四份指定的源码，逐份核对原始 Git 文件对象，并输出提交与四行 SHA-256，供远端启动前及停机后核验。`ssh-keygen -F` 只查已存的固定记录；出现不一致或未知主机时停止。不上传临时 ZIP、模型、令牌或样本，不开放额外公网端口。
 
-先在本窗口执行上一节的 SSH 初始化，再运行下列命令。
+先在本窗口执行 P2-OPS.1 的 SSH 初始化，再运行下列命令。
 
 ```powershell
 $diagCommit = '<填写本轮获准的完整小写提交 SHA>'
@@ -99,7 +110,11 @@ $diagHashes = for ($i = 0; $i -lt $diagNames.Count; $i++) {
 }
 "Frozen diagnostic commit: $diagCommit"
 $diagHashes
+```
 
+使用 P2-F-R03 冻结源码时，先将上述提交和四行 SHA-256 与本手册的冻结表逐项核对；不符停止。核对通过并获放行后，继续传输源码：
+
+```powershell
 & $diagSshExe @diagSsh $diagPeer 'mkdir -p "$HOME/p2-d4-stage/tools" && mkdir -m 0755 "$HOME/p2-d4-stage/tools/p2_d4_diagnostics"'
 if ($LASTEXITCODE -ne 0) { throw 'Could not prepare tool-only stage' }
 scp.exe @diagSsh @diagTools "${diagPeer}:p2-d4-stage/tools/p2_d4_diagnostics/"

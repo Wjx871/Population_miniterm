@@ -7,12 +7,17 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '..\face-workbench-common.ps1')
 $script:TestPassed = 0
 $script:TestFailed = 0
+$script:TestSkipped = 0
 $script:TestRoot = Join-Path ([IO.Path]::GetTempPath()) ('wb-ops-test-' + [guid]::NewGuid().ToString('N'))
 $null = [IO.Directory]::CreateDirectory($script:TestRoot)
 $script:CaseFiles = [System.Collections.Generic.List[string]]::new()
 $script:FixtureEvidence = 'exploratory/p2-d4-exploratory-2026-12-08T12-34-56-789Z-deadbeef.jsonl'
 $script:FixtureId = 'd' * 64
 $script:FixtureFormal = ('c' * 64) + '|exited|0|2026-12-07T13:11:43.804076949Z|0|no|' + $script:WbImage
+$script:LegacyCommit = 'b924f2e3efaaf174d2ee1f87ccc46a8dc65498c0'
+$script:FrozenCommit = '98d8ae3b5cf9244079a7b19ad2fcb082f3c8e07f'
+$script:StrictRule = 'p2-d4-strict-same-frame-v1'
+$script:PoseRule = 'p2-f-r03-pose-diagnostic-v1'
 
 function Assert-Test {
     param([bool]$Ok, [string]$Message)
@@ -42,17 +47,32 @@ function Test-Case {
 }
 
 function Get-TestSettings {
-    param([string]$Name, [hashtable]$Config)
+    param([string]$Name, [hashtable]$Config = @{})
     $state = Join-Path $script:TestRoot ($Name + '.json')
+    $file = Join-Path $script:TestRoot ($Name + '.config.json')
     $script:CaseFiles.Add($state)
     $script:CaseFiles.Add($state + '.lock')
-    if ($Config) {
-        $file = Join-Path $script:TestRoot ($Name + '.config.json')
-        $script:CaseFiles.Add($file)
-        [IO.File]::WriteAllText($file, (ConvertTo-Json $Config -Compress), $script:WbUtf8)
-        return Get-WbSettings -StatePath $state -ConfigPath $file
-    }
-    return Get-WbSettings -StatePath $state
+    $script:CaseFiles.Add($file)
+    [IO.File]::WriteAllText($file, (ConvertTo-Json -InputObject $Config -Compress), $script:WbUtf8)
+    return Get-WbSettings -StatePath $state -ConfigPath $file
+}
+
+function Get-TestLoopbackPort {
+    $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+    $listener.Start()
+    try { return ([Net.IPEndPoint]$listener.LocalEndpoint).Port }
+    finally { $listener.Stop() }
+}
+
+function Set-TestLegacyState {
+    param($Settings, [string]$Status)
+    $state = Get-WbState $Settings
+    $state.status = $Status
+    $state.frozenDiagCommit = $script:LegacyCommit
+    $state.PSObject.Properties.Remove('diagnosticRuleVersion')
+    # Write the old schema as a fixture without letting the new saver normalize it.
+    [IO.File]::WriteAllText($Settings.StatePath, (ConvertTo-Json $state -Depth 7), $script:WbUtf8)
+    return [IO.File]::ReadAllText($Settings.StatePath)
 }
 
 function Reset-Fake {
@@ -132,7 +152,9 @@ $script:FakeAdapter = {
             if ($Ctx.Kind -ceq 'Bridge') {
                 Assert-Test ($Ctx.Secret -ceq $script:Fake.token) 'Bridge does not have the same per-run token'
                 Assert-Test (!$command.Contains($Ctx.Secret)) 'Secret appeared in Node argv'
-                Assert-Test ($command -match '--mode exploratory --allow-camera --port 8766 --upstream http://127\.0\.0\.1:8879') 'Bridge mode or loopback invariant changed'
+                $loopbackArgs = "--mode exploratory --allow-camera --port $($Ctx.State.bridgePort) --upstream http://127.0.0.1:$($Ctx.State.tunnelPort)"
+                Assert-Test ($command.Contains($loopbackArgs)) 'Bridge mode or loopback invariant changed'
+                Assert-Test ($command.Contains('--diagnostic-rule-version ' + $script:PoseRule)) 'Bridge rule is not explicitly pinned'
                 Assert-Test ($command.Contains($Ctx.State.controlPipe)) 'Missing private control pipe'
                 $script:Fake.bridge = $true
             } else {
@@ -180,9 +202,13 @@ try {
         }
         Push-Location $script:TestRoot
         try {
-            $settings = Get-WbSettings -StatePath '.\relative.json'
-            Assert-Test ($settings.StatePath -ceq (Join-Path $script:TestRoot 'relative.json')) 'Relative state path resolution differs'
-            $gitRoot = (git -C $script:WbRepo rev-parse --show-toplevel).Replace('/', '\')
+            $config = Get-TestSettings relative-config
+            $settings = Get-WbSettings -StatePath '.\relative.json' -ConfigPath $config.ConfigPath
+            Assert-Test ($settings.StatePath -ieq (Join-Path $script:TestRoot 'relative.json')) 'Relative state path resolution differs'
+            $gitExe = (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source
+            $result = Invoke-WbCapture $gitExe @('-c', 'core.quotepath=false', 'rev-parse', '--show-toplevel')
+            Assert-Test ($result.Code -eq 0) 'Git could not resolve the repository root'
+            $gitRoot = $result.Text.Replace('/', '\')
             Assert-Test ([string]::Equals($script:WbRepo, $gitRoot, [StringComparison]::OrdinalIgnoreCase)) 'Repository root changed with cwd'
         } finally { Pop-Location }
     }
@@ -193,10 +219,139 @@ try {
         Expect-TestFailure 'WB_INVALID_CONFIG_FIELD' { Get-TestSettings config-secret @{ FACE_DIAG_TOKEN = 'forbidden' } }
         Expect-TestFailure 'WB_INVALID_CONFIG_VALUE' { Get-TestSettings config-port @{ bridgePort = 8879 } }
         Expect-TestFailure 'WB_INVALID_CONFIG_VALUE' { Get-TestSettings config-budget @{ defaultMaxTrials = 501 } }
-        Expect-TestFailure 'WB_PATH_IN_REPOSITORY' { Get-WbSettings -StatePath (Join-Path $script:WbRepo 'should-not-write.json') }
+        Expect-TestFailure 'WB_INVALID_CONFIG_VALUE' { Get-TestSettings config-rule-case @{ diagnosticRuleVersion = $script:PoseRule.ToUpperInvariant() } }
+        Expect-TestFailure 'WB_INVALID_CONFIG_VALUE' { Get-TestSettings config-rule-number @{ diagnosticRuleVersion = 1 } }
+        Expect-TestFailure 'WB_PATH_IN_REPOSITORY' { Get-WbSettings -StatePath (Join-Path $script:WbRepo 'should-not-write.json') -ConfigPath $s.ConfigPath }
         $lock = Open-WbLock $s
         try { Expect-TestFailure 'WB_RUNTIME_LOCK_BUSY' { Open-WbLock $s } }
         finally { $lock.Dispose() }
+    }
+
+    Test-Case 'real Git export matches Phase 1 commit, blob IDs, sizes and SHA-256 pins' {
+        Assert-Test ($script:WbCommit -ceq $script:FrozenCommit -and
+            $script:WbDiagnosticRuleStrict -ceq $script:StrictRule -and
+            $script:WbDiagnosticRulePose -ceq $script:PoseRule -and
+            $script:WbDiagnosticRuleVersion -ceq $script:PoseRule) 'Frozen diagnostic defaults changed'
+        $expected = [ordered]@{
+            '__init__.py' = @('4025ff20c79bb586e1f2c41d2cd42ab3d2490fce', 77, '3656ac260542ae029a6fcd6a40209aadf72b4cad3f5404ed2d3e6a12cd6411d5')
+            'diagnostic_evaluator.py' = @('aa4991280f21e7fd3f1e7e8a6e67ac89f6b182e9', 21671, '66073cd82bffa181b2ec8b9f060a04cb41e23ae9064eadbf88c50520d9221bce')
+            'diag_server.py' = @('2c4351c2844fb0dc0792e8e9a1756af061e11734', 28530, '3d6cde86463e0218c3e0fb9ba5c9c5cb2787e37cddf2c1047acee38e090cf56e')
+            'identity_matcher.py' = @('6ca0bb239e6221b9be60984fc8b434e90c61263e', 7005, '039a3809709f99224143c63ba75bf357ffe7b8f306d81d99e8730ec3e5b339fa')
+        }
+        $settings = Get-TestSettings frozen-source
+        $state = New-WbState $settings.Config
+        $export = New-WbSourceExport $state
+        try {
+            Assert-Test ($export.Files.Count -eq $expected.Count -and
+                $script:WbExpectedSourceHashes.Count -eq $expected.Count) 'Frozen source inventory changed'
+            foreach ($path in $export.Files) {
+                $name = [IO.Path]::GetFileName($path)
+                $blob, $size, $hash = $expected[$name]
+                $object = & git.exe -C $script:WbRepo hash-object --no-filters -- $path
+                Assert-Test ($LASTEXITCODE -eq 0 -and $object -ceq $blob) "$name has the wrong Git blob ID"
+                Assert-Test ((Get-Item -LiteralPath $path).Length -eq $size) "$name has the wrong byte count"
+                Assert-Test ($export.Hashes.PSObject.Properties[$name].Value -ceq $hash -and
+                    $script:WbExpectedSourceHashes[$name] -ceq $hash) "$name differs from the independent SHA-256 pin"
+            }
+        } finally { Remove-WbSourceExport $export }
+    }
+
+    Test-Case 'version conflicts in an otherwise valid config leave no state and make no SSH call' {
+        foreach ($config in @(@{ frozenDiagCommit = $script:LegacyCommit }, @{ diagnosticRuleVersion = $script:StrictRule })) {
+            Reset-Fake
+            $name = 'old-config-' + @($config.Keys)[0]
+            $settings = Get-TestSettings $name $config
+            Expect-TestFailure 'WB_DIAGNOSTIC_VERSION_CONFLICT' { Invoke-WbStart $settings -Adapter $script:FakeAdapter }
+            Assert-Test ($script:Fake.events.Count -eq 0 -and ![IO.File]::Exists($settings.StatePath)) 'Version conflict reached an adapter or wrote runtime state'
+        }
+    }
+
+    Test-Case 'a bad fixed source pin fails the real export and recycles its temporary tree' {
+        $settings = Get-TestSettings bad-source-pin
+        $state = New-WbState $settings.Config
+        $root = Join-Path ([IO.Path]::GetTempPath()) ('yixun-face-workbench-' + $state.runId)
+        Assert-Test (![IO.Directory]::Exists($root)) 'Temp fixture would overwrite an existing directory'
+        $original = $script:WbExpectedSourceHashes['diag_server.py']
+        try {
+            $script:WbExpectedSourceHashes['diag_server.py'] = '0' * 64
+            Expect-TestFailure 'WB_SOURCE_HASH_MISMATCH' {
+                $unexpected = New-WbSourceExport $state
+                Remove-WbSourceExport $unexpected
+            }
+            Assert-Test (![IO.Directory]::Exists($root)) 'A pin mismatch left the export behind'
+        } finally { $script:WbExpectedSourceHashes['diag_server.py'] = $original }
+    }
+
+    Test-Case 'an older partial stage authenticates against its saved source hashes, not the new pins' {
+        $settings = Get-TestSettings old-partial-source @{ frozenDiagCommit = $script:LegacyCommit }
+        $state = New-WbState $settings.Config
+        $state.PSObject.Properties.Remove('diagnosticRuleVersion')
+        $state.remote.stagePhase = 'PENDING'
+        $historical = New-WbSourceExport $state -Recovery
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try {
+            $state.sourceHashes = $historical.Hashes
+            Assert-Test ($state.sourceHashes.'diag_server.py' -cne $script:WbExpectedSourceHashes['diag_server.py']) 'Legacy source must differ from the current pin'
+            $index = [array]::IndexOf($script:WbSourceNames, 'diag_server.py')
+            $bytes = [IO.File]::ReadAllBytes($historical.Files[$index])
+            $digest = [BitConverter]::ToString($sha.ComputeHash($bytes, 0, 128)).Replace('-', '').ToLowerInvariant()
+            $proof = "STAGE_PARTIAL|${index}:128:$digest"
+            Assert-WbPartialSourceProof $state $proof
+            $state.sourceHashes.'diag_server.py' = $script:WbExpectedSourceHashes['diag_server.py']
+            Expect-TestFailure 'WB_REMOTE_PARTIAL_STAGE_UNVERIFIED' { Assert-WbPartialSourceProof $state $proof }
+        } finally { $sha.Dispose(); Remove-WbSourceExport $historical }
+    }
+
+    Test-Case 'historical STOPPED state can start a current run without altering the old run ID in advance' {
+        Reset-Fake
+        $settings = Get-TestSettings old-stopped
+        Save-WbState $settings (New-WbState $settings.Config)
+        $null = Set-TestLegacyState $settings 'STOPPED'
+        $legacy = Get-WbState $settings
+        Assert-Test ($legacy.status -ceq 'STOPPED' -and $null -eq $legacy.diagnosticRuleVersion) 'Old STOPPED state did not load'
+        Invoke-WbStart $settings -NoBrowser -Adapter $script:FakeAdapter
+        $state = Get-WbState $settings
+        Assert-Test ($state.runId -cne $legacy.runId -and $state.status -ceq 'RUNNING' -and
+            $state.frozenDiagCommit -ceq $script:FrozenCommit -and $state.diagnosticRuleVersion -ceq $script:PoseRule) 'A newly started run is not stamped with current pins'
+        Invoke-WbStop $settings -Adapter $script:FakeAdapter
+    }
+
+    Test-Case 'historical RUNNING state cannot be reused and remains stoppable with an older config' {
+        Reset-Fake
+        $settings = Get-TestSettings old-running
+        Invoke-WbStart $settings -NoBrowser -Adapter $script:FakeAdapter
+        $currentJson = [IO.File]::ReadAllText($settings.StatePath)
+        $script:Fake.events.Clear()
+        $script:Fake.failAt = 'ObserveLocal'; $script:Fake.errorCode = 'DIAGNOSTIC_VERSION_CONFLICT'
+        Expect-TestFailure 'WB_DIAGNOSTIC_VERSION_CONFLICT' { Invoke-WbStart $settings -Adapter $script:FakeAdapter }
+        Assert-Test ($script:Fake.events -cnotcontains 'Open' -and
+            [IO.File]::ReadAllText($settings.StatePath) -ceq $currentJson) 'A conflicting live Bridge altered the current run state'
+        $script:Fake.failAt = $null
+        $legacyJson = Set-TestLegacyState $settings 'RUNNING'
+        $script:Fake.events.Clear()
+        Expect-TestFailure 'WB_DIAGNOSTIC_VERSION_CONFLICT' { Invoke-WbStart $settings -Adapter $script:FakeAdapter }
+        Assert-Test ($script:Fake.events.Count -eq 0 -and $script:Fake.bridge -and $script:Fake.tunnel -and
+            $script:Fake.id -ceq $script:FixtureId -and [IO.File]::ReadAllText($settings.StatePath) -ceq $legacyJson) 'Version conflict opened or altered an older instance'
+        $oldConfig = Get-TestSettings old-running-settings @{
+            frozenDiagCommit = $script:LegacyCommit; diagnosticRuleVersion = $script:StrictRule
+        }
+        $oldConfig.StatePath = $settings.StatePath
+        $oldConfig.LockPath = $settings.LockPath
+        Invoke-WbStop $oldConfig -Adapter $script:FakeAdapter
+        Assert-Test ((Get-WbState $oldConfig).status -ceq 'STOPPED' -and !$script:Fake.id -and
+            !$script:Fake.bridge -and !$script:Fake.tunnel -and ($script:Fake.events -ccontains 'Remote:retire') -and
+            ($script:Fake.events -ccontains 'Remote:verify')) 'Old config blocked safe shutdown and cleanup'
+    }
+
+    Test-Case 'historical RECOVERY_REQUIRED state can be retired and verified' {
+        Reset-Fake
+        $settings = Get-TestSettings old-recovery
+        Invoke-WbStart $settings -NoBrowser -Adapter $script:FakeAdapter
+        $null = Set-TestLegacyState $settings 'RECOVERY_REQUIRED'
+        $script:Fake.events.Clear()
+        Invoke-WbStop $settings -Adapter $script:FakeAdapter
+        Assert-Test ((Get-WbState $settings).status -ceq 'STOPPED' -and !$script:Fake.id -and
+            ($script:Fake.events -ccontains 'Remote:retire') -and ($script:Fake.events -ccontains 'Remote:verify')) 'Legacy recovery did not retire and verify its original run'
     }
 
     Test-Case 'private preflight requires the pinned tailnet peer online without using MagicDNS' {
@@ -332,6 +487,82 @@ try {
         Assert-Test ($script:Fake.events -ccontains 'Remote:retire' -and $script:Fake.events -ccontains 'Remote:verify') 'Readiness rollback did not verify cloud teardown'
     }
 
+    Test-Case 'real loopback readiness rejects missing or outdated rules and HTTP 502 without retrying' {
+        # Keep HTTP status handling, JSON validation and startup rollback real;
+        # emulate only OS ownership checks and Azure/tunnel lifecycle.
+        function Test-WbLocalOwnership { param($State) return $true }
+        function Test-WbUnauthenticatedTunnel { param($Port) return $true }
+        $adapter = {
+            param($Op, $Ctx)
+            if ($Op -ceq 'Ready') { return (Test-WbBridgeReady $Ctx.State) }
+            if ($Op -ceq 'Wait') { Stop-WbWith 'TEST_READINESS_RETRIED' }
+            & $script:FakeAdapter $Op $Ctx
+        }
+        $node = (Get-Command node.exe -CommandType Application | Select-Object -First 1).Source
+        $server = @'
+const f = JSON.parse(process.argv[1]);
+require("node:http").createServer((req, res) => {
+  if (req.url === "/bridge/config") {
+    res.writeHead(200, {"Content-Type": "application/json"}).end(JSON.stringify(f.config));
+  } else if (req.url === "/bridge/diag/health") {
+    res.writeHead(f.status, {"Content-Type": "application/json"}).end(JSON.stringify(f.health));
+  } else {
+    res.writeHead(200, {"Content-Type": "text/html"}).end("<!doctype html><script src=diag-app.mjs></script>");
+  }
+}).listen(Number(process.argv[2]), "127.0.0.1");
+'@
+        foreach ($variant in @('ready', 'missing-health', 'old-health', 'explicit-502', 'old-config')) {
+            Reset-Fake
+            $port = Get-TestLoopbackPort
+            $settings = Get-TestSettings ("http-" + $variant) @{ bridgePort = $port }
+            $health = @{
+                status = 'UP'; mode = 'ISOLATED_MODELS'; diagnosticRuleVersion = $script:PoseRule
+                upstreamBusy = $false; recoveryRequired = $false; remoteCompletionUnverified = $false
+            }
+            $config = @{
+                mode = 'EXPLORATORY'; allowCamera = $true; diagnosticRuleVersion = $script:PoseRule
+                spec = 'p2-d4-unmirrored-exploratory-workbench-v1'; evidenceId = $script:FixtureEvidence
+                clientAssets = @{ mediaPipeVersion = '0.10.35'; faceLandmarker = 'float16/1'; guideConfigVersion = 'p2-d4-guide-candidate-v1' }
+                serverModels = @{ modelVersion = 'r02-bundle-v1'; modelBundleVersion = 'r02-bundle-v1'; policyVersion = 'r02-policy-v1';
+                    preprocessVersion = 'r02-bgr112-sface-minifas80-v1' }
+                upstreamGate = @{ inFlight = 0; busy = $false; recoveryRequired = $false; remoteCompletionUnverified = $false }
+                bridgeSecurityLocked = $false; shuttingDown = $false
+            }
+            $status = 200
+            switch ($variant) {
+                'missing-health' { $health.Remove('diagnosticRuleVersion') }
+                'old-health' { $health.diagnosticRuleVersion = $script:StrictRule }
+                'explicit-502' {
+                    $status = 502
+                    $health = @{ publicErrorCode = 'DIAGNOSTIC_RULE_VERSION_MISMATCH' }
+                }
+                'old-config' { $config.diagnosticRuleVersion = $script:StrictRule }
+            }
+            $data = ConvertTo-Json -InputObject @{ status = $status; config = $config; health = $health } -Depth 5 -Compress
+            $arguments = @('-e', $server, $data, [string]$port)
+            $plan = Get-WbProcessPlan $node $arguments
+            try {
+                Start-WbOwnedProcess $plan $arguments
+                $listening = $false
+                for ($i = 0; $i -lt 20 -and !$listening; $i++) {
+                    $listening = [bool](Get-WbLocalHttp $port '/' 'text/html')
+                    if (!$listening) { Start-Sleep -Milliseconds 50 }
+                }
+                Assert-Test $listening "Loopback fixture did not start ($variant)"
+                if ($variant -ceq 'ready') {
+                    Invoke-WbStart $settings -NoBrowser -Adapter $adapter
+                    Assert-Test ((Get-WbState $settings).status -ceq 'RUNNING') 'Consistent health and config did not pass readiness'
+                    Invoke-WbStop $settings -Adapter $script:FakeAdapter
+                } else {
+                    Expect-TestFailure 'WB_DIAGNOSTIC_VERSION_CONFLICT' { Invoke-WbStart $settings -Adapter $adapter }
+                    Assert-Test ((Get-WbState $settings).status -ceq 'STOPPED' -and !$script:Fake.id -and
+                        !$script:Fake.bridge -and !$script:Fake.tunnel -and ($script:Fake.events -ccontains 'Remote:retire') -and
+                        ($script:Fake.events -ccontains 'Remote:verify') -and ($script:Fake.events -cnotcontains 'Open')) "Version conflict did not roll back ($variant)"
+                }
+            } finally { $null = Stop-WbLocalProcess ([pscustomobject]@{tunnel=$plan}) Tunnel }
+        }
+    }
+
     Test-Case 'unknown launch outcome and subsequent SSH disconnect recovery' {
         Reset-Fake
         $s = Get-TestSettings lost-launch
@@ -371,6 +602,12 @@ try {
     Test-Case 'state rejects unknown fields before writing' {
         $s = Get-TestSettings schema
         $fakeState = New-WbState $s.Config
+        foreach ($badRule in @($script:PoseRule.ToUpperInvariant(), 'unknown-rule', 1)) {
+            $fakeState.diagnosticRuleVersion = $badRule
+            Expect-TestFailure 'WB_INVALID_STATE' { Save-WbState $s $fakeState }
+        }
+        $fakeState.diagnosticRuleVersion = $null
+        Assert-WbState $fakeState
         $fakeState | Add-Member NoteProperty FaceDiagToken 'never-write'
         Expect-TestFailure 'WB_INVALID_STATE' { Save-WbState $s $fakeState }
         Assert-Test (![IO.File]::Exists($s.StatePath)) 'An invalid state file was written'
@@ -435,12 +672,63 @@ try {
             $body.Contains('--log-driver=none') -and $body.Contains('--read-only --cap-drop=ALL') -and
             $body.Contains('--host 127.0.0.1') -and $body.Contains('flock -x -w 20 9') -and $body.Contains('docker container stop -t 10')) 'Container isolation or remote fencing is incomplete'
         Assert-Test (@($script:WbModelPins | Where-Object { $body.Contains($_) }).Count -eq 5) 'A model or manifest pin is missing'
-        $gitExe = (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source
-        $bash = Join-Path (Split-Path (Split-Path $gitExe)) 'bin\bash.exe'
-        if ([IO.File]::Exists($bash)) {
-            $syntax = Invoke-WbCapture $bash @('-n') -InputLine $body
-            Assert-Test (!$syntax.Code) 'Remote shell failed bash -n'
+        Assert-Test ($body.Contains('readonly diagnostic_rule=' + "'" + $script:PoseRule + "'") -and
+            $body.Contains('case "$diagnostic_rule" in') -and $body.Contains('*) fail DIAGNOSTIC_VERSION_CONFLICT ;;') -and
+            $body.Contains('--diagnostic-rule-version "$diagnostic_rule"')) 'Launch does not pin and validate the explicit diagnostic rule'
+        $legacy = New-WbState $s.Config
+        $legacy.PSObject.Properties.Remove('diagnosticRuleVersion')
+        $oldBridgeArgs = @(Get-WbBridgeArguments $s $legacy)
+        Assert-Test ($oldBridgeArgs -cnotcontains '--diagnostic-rule-version') 'A missing historical rule silently injected the new rule'
+    }
+
+    $gitExe = (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source
+    $bash = Join-Path (Split-Path (Split-Path $gitExe)) 'bin\bash.exe'
+    if ([IO.File]::Exists($bash)) {
+        Test-Case 'all six remote shell actions parse and check_existing enforces exact new and historical Cmd' {
+            $settings = Get-TestSettings shell-rules
+            $legacyCmd = '["python","-B","-m","tools.p2_d4_diagnostics.diag_server","--host","127.0.0.1","--port","8879"]'
+            $phase2Cmd = $legacyCmd.Substring(0, $legacyCmd.Length - 1) + ',"--diagnostic-rule-version","' + $script:PoseRule + '"]'
+            foreach ($isLegacy in @($false, $true)) {
+                $state = New-WbState $settings.Config
+                if ($isLegacy) {
+                    $state.frozenDiagCommit = $script:LegacyCommit
+                    $state.PSObject.Properties.Remove('diagnosticRuleVersion')
+                }
+                Save-WbState $settings $state
+                foreach ($action in @('preflight', 'prepare', 'launch', 'observe', 'retire', 'verify')) {
+                    $body = Get-WbRemoteScript $action $state
+                    Assert-Test ($body -cnotmatch '[^\x00-\x7F]' -and !$body.Contains([string][char]13)) "$action script is not ASCII/LF (legacy=$isLegacy)"
+                    $result = Invoke-WbCapture $bash @('-n') -InputLine $body
+                    Assert-Test (!$result.Code) "$action rejected by bash -n (legacy=$isLegacy)"
+                }
+                $prefix = $body.Substring(0, $body.IndexOf('set -euo pipefail', [StringComparison]::Ordinal))
+                $check = [regex]::Match($body, '(?ms)^check_existing\(\) \{.*?^\}$').Value
+                Assert-Test (!!$check) 'The real check_existing function could not be exercised'
+                # Execute the real shell function with controlled Docker inspect metadata.
+                # This test must never call the actual Docker CLI or the cloud.
+                $shell = @'
+set -euo pipefail
+launch_pending=1
+fail() { printf 'WB_ERROR %s\n' "$1"; exit 1; }
+cid_by_name() { printf '%064d' 0; }
+docker() { printf '/%s|%s|%s|host|%s' "$name" "$run" "$image" "$inspect_cmd"; }
+'@
+                foreach ($cmd in @($legacyCmd, $phase2Cmd)) {
+                    $mockInspect = "inspect_cmd='$cmd'"
+                    $probe = @($prefix, $shell, $mockInspect, $check, 'check_existing') -join [char]10
+                    $result = Invoke-WbCapture $bash @('-s') -InputLine $probe
+                    $expectedMatch = $isLegacy -eq ($cmd -ceq $legacyCmd)
+                    if ($expectedMatch) {
+                        Assert-Test (!$result.Code) "Matching owned container Cmd was rejected (legacy=$isLegacy)"
+                    } else {
+                        Assert-Test ($result.Code -eq 1 -and $result.Text -ceq 'WB_ERROR REMOTE_CONTAINER_NOT_OWNED') "A container with a mismatched Cmd was accepted or not classified (legacy=$isLegacy)"
+                    }
+                }
+            }
         }
+    } else {
+        $script:TestSkipped++
+        Write-Host '[SKIP] Git for Windows bash.exe not found; generated shell syntax/command matrix not run'
     }
 } finally {
     # Fixtures are known files, in a directory created exclusively for the tests.
@@ -449,6 +737,6 @@ try {
     }
     if (![IO.Directory]::GetFileSystemEntries($script:TestRoot).Length) { [IO.Directory]::Delete($script:TestRoot) }
 }
-Write-Host ("Offline Windows orchestration: {0} passed, {1} failed (PowerShell {2})" -f $script:TestPassed, $script:TestFailed, $PSVersionTable.PSVersion)
+Write-Host ("Offline Windows orchestration: {0} passed, {1} failed, {2} skipped (PowerShell {3})" -f $script:TestPassed, $script:TestFailed, $script:TestSkipped, $PSVersionTable.PSVersion)
 if ($script:TestFailed) { exit 1 }
 exit 0
