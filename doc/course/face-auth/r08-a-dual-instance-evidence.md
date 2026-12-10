@@ -124,3 +124,104 @@ node scripts/ops/verify-r07a3-linux-ingress.mjs
 E1 实测 A `r08-37066edfa3ce4d7ba870c65374c7be25-A`（PID `13736`、HTTP `2257`），B 同前缀 `-B`（PID `42340`、HTTP `2258`），共享 H2 TCP `2178`、推理替身 HTTP `2181`，均绑定回环。两池 `max=12`；4 个并发读取/节点时，三次轮询 `active/pending=0/0`、`idle/total` 分别为 `1/1 → 2/2 → 3/3`。这是有界并发读取时刻的快照，看不到的峰值不作断言，不能作为 4 路 T2 或真实 MySQL 池压通过。描述性时序：预置未登记账号 N=2，P50/max `20/20 ms`；不存在账号 N=2，`17/18 ms`。两者都为冻结合同 `401 FACE_AUTH_FAILED`；样本量不足以作侧信道结论。
 
 过程保留：Node 首跑因测试把 R08 显式写出的 `proxy_next_upstream off` 与 A3 从 server 继承的相同行为作逐字比较（12 通过/1 失败）；调整比对有效指令后通过，并核实 Harness 的签名输出是小写十六进制。Maven 首跑 135 通过/1 失败：合成客户端漏传 Harness 的一次性操作 ID，首次 POST 返回 400；补齐测试端的独立 UUID，未改生产逻辑或放宽断言。R08 专用 MySQL、Azure/Nginx 原生套接字、目标组合容量、正式模型及故障回执维持 `NOT_RUN`。
+
+## 7. R08-A2 实机验收（2026-12-10，E2 PASS）
+
+> 本节为 R08-A2 获准实机验收追加记录；上述 §1–§6（A1 离线准备与准入基线）逐字保留未改。本次验收为无真人、无摄像头隔离验证（使用 320×240 程序生成无脸 JPEG 与隔离合成账号），**不自行提升正式 CP 或 Gate 状态**；正式口径仍维持 **13/28 PASS（46.4%）**、`CP-40/42/43` `IN_PROGRESS`、`CP-33/34` `BLOCKED`、`CP-44` `NOT_STARTED`、G2 `PASS` / G0/G1/G3 `BLOCKED` / G4/G5 `NOT_STARTED`，待小 g 远端独立复核裁定。
+
+### 7.1 冻结提交演进、离线复核与仓外回执总账
+
+A2 仅在同分支 `personal/walker/face-auth/r08-a-dual-instance`（派生自 A1 结项基线 `de844bcfb53b741aa3d81f71bd9dc1472aedb7e2`）落地测试/驱动层编排与恢复工具，未触碰任何生产业务源码、迁移 SQL、正式模型/阈值或受保护分支：
+
+- `f64e8b7893c1c22262e0fde34e1c2729570d14be`（R08-A2.1 离线编排冻结）：补齐阶段 A 运行级持久化恢复日志 `FaceR08StageARecovery`（`%LOCALAPPDATA%\yixun\r08-stage-a-recovery\face_d2_app_r08-stage-a.json`）、节点共享配置摘要 `sharedConfigDigest`（保留旧 D2 `configDigest` 与无 `nodeId` `READY` 不变）、已知长度 HTML `413` 零派发恢复分支与主备 `502` 停机单节点恢复分支、专库初始化/观察模块 `r08-mysql.mjs`、Azure 远端代理 `r08-remote-agent.py` 与阶段 B 编排 `r08-stage-b.mjs`。离线复核全绿：Maven `139/0/0/0`（E1，6 个测试/控制类仅位于 `target/test-classes`）、`r08a.test.mjs` `17/0/0`、`test_r08_remote_agent.py` `36/0/1`（Windows 跳过 Linux 内核 inotify）、`linux-a3.test.mjs` `19/0/0`、`verify-r08a-dual-instance.mjs` 默认离线 PASS 且无授权 `--run-r08-a2` 退出 1（`R08A2_AUTHORIZATION_REQUIRED`）。
+- 阶段 B 实机过程中仅对测试驱动/恢复适配层做了 4 次最小修补（均未改 Nginx 策略、生产代码或测试断言门槛），每轮均保留失败回执并重新冻结推送：
+  1. `d1daac92d5deaa039d509908b7f32ec5f6369598`：`r08-remote-agent.py` `preflight()` 改用 `formal_view()` 返回正式容器 `image` 字段（修复 `R08A2_EDGE_PREFLIGHT_IDENTITY`）。
+  2. `a5f881a6efbc021fff6f57c09fe8c8838a517f34`：`r08-stage-b.mjs` 优先使用 `JAVA_HOME\bin\java.exe` 直启子 JVM，避免 Windows Oracle `javapath` shim 派生二级进程导致 PID 不一致（修复 `R08A2_JVM_READY_IDENTITY`）。
+  3. `db0479e914040c9362be8bb19e4e13e0141cf2f5`：`r08-remote-agent.py` 增加轻量只读 `access-log` RPC，`r08-stage-b.mjs` 将 `access(trace)` 轮询窗由 8 s 扩至 30 s 并在已知长度 `413` 响应到达时及早关闭写半边（修复 `LENGTH_413` 因 `lingering_close` 延迟落盘导致的 `R07A2_R08_EDGE_TRACE_MISSING`）。
+  4. `7b6b237bcd2bcf54f488c4d22766f557003cf6b3`（阶段 B 最终冻结基线）：`dual-recovery.mjs` 在 `reconcileProxyReject` 中同时接受 Nginx `log_format escape=json` 对未选上游输出的原生空串哨兵 `""` 与 `"-"`（仍严格要求 `upstream` / `upstreamStatus` / `upstreamTime` 三字段完全一致，拒绝任何混用或非空上游值，Chunked 仍严格拒绝走零派发）；同步补充 `r08a.test.mjs` 断言并复跑离线全套回归（`r08a.test.mjs` `17/0/0`、`test_r08_remote_agent.py` `36/0/1`、`verify-r08a-dual-instance.mjs` E0 PASS、`linux-a3.test.mjs` `19/0/0`）。
+
+所有仓外回执均保存在 `D:\tmp\yixun-r08-a2\`，历史失败回执完整保留未删：
+
+| 回执文件 | 冻结基线 | 结论 / 失败码 | 清理错误 | 恢复态 | SHA-256 |
+| --- | --- | --- | --- | --- | --- |
+| `init-r08-db-b4741f4234538d6a.json`（1,838 B） | `f64e8b78` | **PASS（E2）** | `[]` | — | `cd639a54b62f3c7e80b4ecaa766e515ca7ef7d193cb6b7617657d6a7a95c3a75` |
+| `run-stage-a-ccf11d5ae1bfd353.json`（5,589 B） | `f64e8b78` | **PASS（E2）** | `[]` | `COMPLETED` | `ff57aa14628b2d72759b2aebd29a23e9ed0519be3c509a82fae64f0c53d83057` |
+| `run-stage-b-ac1fa7fdd4bdcc84.json`（1,931 B） | `f64e8b78` | FAIL `R08A2_EDGE_PREFLIGHT_IDENTITY` | `[]` | `EMPTY` | `5bd9c25727bd266f81eb4c05494cd3a352f7ecc388f26d5c162c48fd3e86380d` |
+| `run-stage-b-7cf94157465565be.json`（5,730 B） | `d1daac92` | FAIL `R08A2_JVM_READY_IDENTITY` | `[]` | `EMPTY` | `1d9dc839ad2ce8fdc090457aa871d870d22a5c134b74516a4eececc0ae21159f` |
+| `run-stage-b-72d3db2f169368d2.json`（43,855 B） | `a5f881a6` | FAIL `R07A2_R08_EDGE_TRACE_MISSING` | `[]` | `UNKNOWN` → SOP 核实结单 `RECONCILED` | `8bc767995abd1617c04597df81485756012808e21ec32517744236e89f08c3f8` |
+| `run-stage-b-0ff8db2ef16f4f30.json`（386 B） | `db0479e9` | FAIL `R08_D2_PRESTART_IDENTITY`（前次被会话压缩强停遗留陈旧 `mysqld.pid` 41988；核实进程已退出且 13328 空闲后移回收站） | `[]` | `RECONCILED` | `77f9f239c35961878c1e1270c5a76d70800d6a9515390f0217f46a42d1c392db` |
+| `run-stage-b-9457d6d4c56234c6.json`（43,837 B） | `db0479e9` | FAIL `R08_RECOVERY_PROXY_REJECT_UNVERIFIED` | `[]` | `UNKNOWN` → SOP 核实结单 `RECONCILED` | `8f04e5269d4da1f7ce19a5ef76ac7c4210ea8f328ffdcaeff6af5472604448a4` |
+| `run-stage-b-dcffc398dea0b2db.json`（67,549 B） | `7b6b237b` | **PASS（E2）** | `[]` | `RECONCILED` | `8962cf7170b92a4b4ce991a922fb7dd188e138ad218a6b1fd6612839dea49845` |
+
+### 7.2 专库初始化（`--init-r08-db`）
+
+- 复用隔离 `mysqld 8.4.8`（`127.0.0.1:13328`，`UUID=da6700e2-f388-11f1-8000-080058000005`，`datadir=D:\tmp\yixun-d2-mysql84\data\`，`REPEATABLE-READ`，`+00:00`，`max_connections=151`），独立生成并 DPAPI 加密 R08 专库凭据（`%LOCALAPPDATA%\yixun\r08-local-secrets\mysql-r08-creds.dpapi.json`，与 D2 凭据互异）。
+- 创建并验证 `face_d2_app_r08`（`utf8mb4_unicode_ci`）、三类隔离账号 `face_d2_r08_mig` / `face_d2_r08`（仅转义目标库四项 DML + 全局 `USAGE`）/ `face_d2_r08_obs`（仅全局 `PROCESS` + 目标库 `SELECT`）、冻结 9 张 InnoDB 表、`uk_face_template_active_user`、强化 `CHECK`（`ENFORCED=YES`）与 `GLOBAL_JWT_CUTOFF`（`READY`，正值 `1796880388000`）。
+- 全程首尾核对原 D2 `face_d2_app` 摘要保持 `7a466703566da242acb30ec93347b722839e0ae2679743720f279bd6321cca77`（存量 1 条已撤销模板载荷全 NULL，15 条撤销记录，`unchanged=true`），未触碰系统 MySQL `3306`、P1 `13308` 或团队共享库。
+
+### 7.3 阶段 A：双 OS JVM + 真实 MySQL 8.4.8 12 项一致性矩阵（`--run-stage-a`）
+
+- 运行窗口：`2026-12-10T05:26:55.273Z` → `05:28:26.966Z`，冻结基线 `f64e8b78`，`FaceR08DualInstanceMySql84IT` 退出码 `0`（`tests=1, failures=0, errors=0, skipped=0`，内含 §2 全部 12 项跨节点矩阵 `01`–`12`）。
+- 双独立 OS JVM 实测绑定：
+  - 节点 A：`r08-bd9102f54ba94768bef4119c10fd9b52-A`（`instanceId=cb778e69-...`，PID `5216`，端口 `3271`）
+  - 节点 B：`r08-bd9102f54ba94768bef4119c10fd9b52-B`（`instanceId=99b2ebd0-...`，PID `19936`，端口 `3273`）
+  - 共享主库 `127.0.0.1:13328/face_d2_app_r08`、共享合成推理屏障替身 `127.0.0.1:3240`、共享 `configDigest=2ac60524...` 与 `sharedConfigDigest=93546084...`、`DURABLE_DB_REQUIRED`、`redis=false`、`replica=false`。
+- 只读观测账号采样与 Hikari 快照（明确标注 `BOUNDED_READ_SNAPSHOTS_NOT_FOUR_T2_LOAD`，不冒充 4 路并发 T2 写压测）：
+  - MySQL 观测：`before`（`appSessions=0, active=0, innodbTransactions=0, lockWaits=0, globalDeadlocks=0`）→ `bounded-reads`（每节点 4 个并发 GET，`appSessions=4, active=0, innodbTransactions=1, lockWaits=0, globalDeadlocks=0`）→ `after`（`appSessions=6, active=0, innodbTransactions=0, lockWaits=0, globalDeadlocks=0`）→ 停机净核（`verifiedZeroTransactions=true, verifiedZeroAppSessions=true`）。
+  - Hikari（两节点 `max=12`）：`before` A=`1`/B=`2` → `bounded-reads` A=`2`/B=`2`（`active=0, pending=0`）→ `after` A=`3`/B=`3`（`active=0, pending=0`）。
+  - 描述性登录时序（小样本，不作无侧信道结论）：预置未登记合成账号 `n=2, p50=24 ms, max=31 ms`；不存在账号 `n=2, p50=23 ms, max=25 ms`，均返回统一 `401 FACE_AUTH_FAILED`。
+- 阶段 A 固定恢复日志 `face_d2_app_r08-stage-a.json` 在双 JVM 退出且真库零会话/零事务后清理当轮合成夹具并落盘 `COMPLETED`（`currentPhase="DONE"`）。
+
+### 7.4 阶段 B：Linux Nginx（方案 A 原生 UDS）+ 双 JVM + 真库 + Azure 正式推理实机验收（`--run-stage-b`）
+
+- 运行窗口：`2026-12-10T10:42:34.648Z` → `10:48:30.401Z`，冻结基线 `7b6b237bcd2bcf54f488c4d22766f557003cf6b3`，`result=PASS`、`evidenceLevel=E2`、`recoveryStatus=RECONCILED`、`cleanupErrors=[]`（共 75 条结构化记录）。
+- **拓扑与宿主资源**：
+  - Azure `yixun-face-auth`（`amd64`, `uid=1000, gid=1000`，strict Ed25519 over Tailscale `100.105.79.96:22`, `publicFallback=false`）：启动前 `MemAvailable=3,386,568,704 B`（≥ 2304 MiB）、`DiskFree=19,152,326,656 B`（≥ 4 GiB）、**`SwapTotal=0 B`**、`18443/8870` 空闲。
+  - **方案 A 原生反向 StreamLocal 实测通过（未启用方案 B 中继）**：Windows OpenSSH `-R /tmp/yixun-r08a-dcffc398dea0b2db/upstreams/u1.sock:127.0.0.1:1199` 与 `u2.sock:127.0.0.1:12210`（目录 `0700`，socket 均为 `0600 1000:1000`），由 `--user 1000:1000` 的固定 Nginx 容器只读挂载 `/run/r08a/upstreams:ro`；前向隧道 `127.0.0.1:4044 → Azure 127.0.0.1:18443`；正式推理隧道 `127.0.0.1:18870 → Azure 127.0.0.1:8870`（探针 `[401, 404, 200, 200]`，`readOnlyProbeTransportRetries=0`）。
+  - 固定镜像核验一致：`nginx@sha256:0616b208...`（容器原生 `nginx -t` 全通过，2 workers，只读根文件系统，`capDrop=ALL`，`no-new-privileges:true`，`memoryMax=256 MiB / swapMax=0 / cpu=1.0 / pidsMax=128`）、`python@sha256:807598ca...`（`memoryMax=64 MiB / swapMax=0 / cpu=0.25 / pidsMax=32`）、正式推理容器 `yixun-face-auth-p2-c`（`sha256:54d47d0d...`，5 项模型及 manifest 资产前后核对一致）。
+  - 双本地 Java JVM（正常 Spring Profile，独立 DPAPI 专库 `face_d2_app_r08`）：节点 A `r08b-dcffc398dea0b2db-A`（PID `2752`, 端口 `1199`）与节点 B `r08b-dcffc398dea0b2db-B`（PID `24756`, 端口 `12210`），均 `hikariMaxPoolSize=12`、`DURABLE_DB_REQUIRED`、`redisEnabled=false`、共享 `configDigest=672c4dc7...` 与 `sharedConfigDigest=00652fcb...`、`r02-bundle-v1 / r02-bgr112-sface-minifas80-v1 / r02-policy-v1`、`D2-HARNESS-V1` 签名证明全通过。
+- **TLS、双活分流、真实模型拒绝、限流超限与故障恢复实测矩阵**：
+  - **严格 TLS**：`TLSv1.2` 与 `TLSv1.3` 通过；过期证书 `CERT_HAS_EXPIRED`、错误 SAN `ERR_TLS_CERT_ALTNAME_INVALID`、未知 CA `UNABLE_TO_VERIFY_LEAF_SIGNATURE` 均被拒绝。
+  - **认证、RBAC、路由与方法边界**：普通账号 `r08b_viewer` 与管理员 `r08b_admin` 均 200 登录；管理员 `roleRestricted=true` 且 `reauth` 被拒 `403 FACE_FORBIDDEN`；共享 JWT 在两节点 `/api/auth/me` 均 200；`/api/persons` 200、`/api/approvals/pending` 403、匿名 `/api/persons` 401；5 个内部/诊断路由全部在 Nginx 侧 404（零派发）；`GET /api/auth/face/login` 在 Nginx 侧 405 + `Allow: POST`（零派发）。
+  - **真实 Azure 正式模型推理（320×240 程序无脸 JPEG）**：`ENROLL` 3/6/8 帧与 `LOGIN` 3/6/8 帧（其中 6 帧为 Chunked 流式上传）共 6 次真实推理全部返回 `422 NO_FACE`，双节点均匀分流（`u1.sock=3, u2.sock=3`），挑战全部由 `ISSUED` 原子转 `CONSUMED` 且无模板落库；两次 3 帧重复提交均被控制器返回 `409 CHALLENGE_INVALID`（`u1.sock=1, u2.sock=1`）且未再次触发推理。
+  - **超限 413 与双轨恢复**：
+    - `LENGTH_413`（已知长度 `3,145,729 B`）：Nginx 侧 `413` 零派发（`u1=0, u2=0`，客户端 `330 ms`，Nginx `requestTime=1738 ms`），核实挑战仍 `ISSUED`、无模板后经 `EDGE_ZERO_DISPATCH` 恢复结单 `RECONCILED`。
+    - `CHUNKED_413`（流式 `3,145,729 B`）：`413`（客户端 `4800 ms`，Nginx `4640 ms`，上游 `u2.sock` `4540 ms`，1 次受界派发），不走零派发，经 `u2.sock` 节点签名 `FINISHED` 证明（`SINGLE_SIGNED_FINISHED`）+ 只读核对挑战仍 `ISSUED` 与无模板后结单 `RECONCILED`；两项 413 均未触发 Python 推理。
+  - **推理隧道断开 503 与密码业务独立**：停 `18870` 隧道后，`PYTHON_TUNNEL_503` 返回 `503 FACE_SERVICE_UNAVAILABLE`（`u2.sock`, `485 ms`），挑战已 `CONSUMED`，仅触发 1 次私有调用，经 `SINGLE_SIGNED_FINISHED` 恢复结单；故障期间原会话登出 200、密码重登 200、本人状态查 200、幂等撤销 200、再登出 200 全通过；恢复隧道后 4 项探针 `[401, 404, 200, 200]` 通过。
+  - **主备切换与写不重放（`ACTIVE_BACKUP`）**：优雅停机主节点 A（PID `2752` 退出、端口释放、活跃事务 `0`）后切换 `active-backup`；`GET /api/health`（`2648 ms`）与 `HEAD /api/health`（`2651 ms`）均按预期故障转移（`upstream="u1.sock, u2.sock"`, `upstreamStatus="502, 200"`）；`POST /api/me/face/reauth` 返回 `502`（`2346 ms`）且绝不向 `u2.sock` 重放（`u1=1, u2=0`），经 `SINGLE_502_STOPPED_OWNER` 核实节点 A 退出且活跃事务为 0 后结单 `RECONCILED`；随后经存活节点 B 独立直连完成持久化登出（200 → 旧 JWT 401）。
+- **分组耗时、双节点签名计时与不落盘观测**：
+  - `STAGE_B_TOTALS`（端到端 / Nginx `requestTime` / Nginx `upstreamTime` 及分流计数）：
+    - `business`（n=30）：客户端 P50/P95/max `495/2648/2651 ms`，Nginx 请求 `1003/2359/2396 ms`，上游 `227/2121/2162 ms`（`u1=14, u2=12`）。
+    - `model_no_face`（n=6）：客户端 `743/873/873 ms`，Nginx 请求 `1397/1530/1530 ms`，上游 `380/512/512 ms`（`u1=3, u2=3`）。
+    - `controller_reject`（n=2）：客户端 `549/554/554 ms`，Nginx 请求 `1199/1202/1202 ms`，上游 `179/189/189 ms`（`u1=1, u2=1`）。
+    - `edge_413`（n=1）：客户端 `330 ms`，Nginx 请求 `1738 ms`，上游 `n=0`（`u1=0, u2=0`）。
+    - `chunked_413`（n=1）：客户端 `4800 ms`，Nginx 请求 `4640 ms`，上游 `4540 ms`（`u1=0, u2=1`）。
+    - `inference_unavailable`（n=1）：客户端 `485 ms`，Nginx 请求 `1150 ms`，上游 `181 ms`（`u1=0, u2=1`）。
+    - `edge_primary_502`（n=1）：客户端 `2346 ms`，Nginx 请求 `3010 ms`，上游 `2110 ms`（`u1=1, u2=0`）。
+  - 双节点签名 `/_d2/timing-summary`（超时预算 `5000 ms`，全部 `droppedCount=0, timeoutCount=0`）、连接池与 Servlet 落盘：
+    - 节点 A：`sampleCount=3`（ENROLL 1 / LOGIN 2），P50 `201 ms` / P95 `326 ms` / max `326 ms`；Hikari `active=0, idle=2, pending=0, total=2, max=12`；Servlet `spills=0`。
+    - 节点 B：`sampleCount=4`（ENROLL 3 / LOGIN 1，含 1 次断隧道失败调用），P50 `176 ms` / P95 `311 ms` / max `311 ms`；Hikari `active=0, idle=2, pending=0, total=2, max=12`；Servlet `spills=0`。
+  - Linux 容器与推理隐私净核：
+    - 三阶段（`TLS_EXPIRED` / `ACTIVE_ACTIVE` / `ACTIVE_BACKUP`）`inotify` 轮询 `2,366` / `35,214` / `5,234` 次，`fileEvents=0, peakFiles=0, finalFiles=0, maxUsedBytes=0`；`runtimeWritableLayerDelta=0`（仅白名单挂载占位项）；`swapZero=true`；Nginx 内存峰值 `8.44 MiB`（限额 256 MiB）、观测器峰值 `38.3 MiB`（限额 64 MiB）、`oomKills=0`、`errorLog=""`。
+    - 正式推理容器 `yixun-face-auth-p2-c`：`docker diff=0, tmpEntries=0, logLines=126, logHits=0`，并已恢复 `exited`（`sameContainer=true, assetCount=5, port8870Free=true`）。
+  - **收尾零残留复核**：Azure 宿主 `foreignBefore == foreignAfter`（容器/网络/卷/镜像/监听 5 项计数与 SHA-256 逐一相等），零 `r08a`/`r07a` 残留；本机 `8080/8766/8879/10093/13308/13328/18870/18443` 端口监听均为 `0`，无残留 `java.exe`/`ssh.exe`，D2 MySQL 优雅退出（`activeSessions=0, innodbTransactions=0`）。
+
+### 7.5 过程异常与真实 SOP 恢复实录
+
+阶段 B 两次触发真实持久化 `UNKNOWN` 锁（`run-stage-b-72d3db2f169368d2.json` 的 `operationId=7498a857-a401-4d27-9550-b1a233682068` 与 `run-stage-b-9457d6d4c56234c6.json` 的 `operationId=9cb24481-8cc8-4c12-a0bf-15cd9878a501`），均严格按 §4 SOP 处置（未删文件、未绕锁、未重放）：先确认两台旧 JVM PID 全部退出，再借只读观测账号直连 `face_d2_app_r08` 核实 `transactions=0, appSessions=0, templateCount=0, activeTemplateCount=0, d2.unchanged=true`，通过 `openDualRecovery().reconcile(...)` 走双节点停机零事务分支原子迁移为 `RECONCILED` 后才启动下一冻结基线复跑。
+
+### 7.6 诚实 `NOT_RUN` 边界与检查点对账
+
+- **本轮明确 `NOT_RUN`（不得宣称已覆盖）**：
+  1. 4 路并发 T2 写峰值的真实 MySQL 连接池压测（阶段 A 池采样仅代表 4 路有界并发 GET 读时刻快照）；
+  2. 正式模型下的有效模板登记/更新/登录成功路径、异人拒识矩阵与正式模型内部真实屏障竞态（阶段 B 全程无真人、无有效模板，仅测无脸 `422 NO_FACE`、拒绝/超限/断隧道与主备故障）；
+  3. 两台异地独立宿主上的双 Java 实例与生产吞吐压测、以及若未来启用只读从库时的安全读强制走主库实测；
+  4. 正式前端 Vue 页面真机联调（`CP-41`）、浏览器侧对象生命周期与内存不落盘、宿主 binlog/备份/转储审计及授权志愿者样本治理（`CP-04/11/12/32/43`）；
+  5. 两人团队联合故障演练与全套目标故障矩阵（`CP-44`）。
+- **检查点增量证据汇总（提交小 g 独立裁定，不自判 PASS）**：
+  - `CP-42`（主要收口目标）：已完成阶段 A（真实 MySQL 8.4.8 专库 `face_d2_app_r08`、Redis 关闭、双独立 OS JVM 12 项一致性矩阵 + 只读观测）与阶段 B（Azure Linux Nginx 1.30.8 方案 A 原生 UDS 双活/主备串联双本地 JVM + 真库 + 正式推理），连同 P1 41/41 真库证据构成完整 E2 双实例一致性证据包（仍如实标注同机双 JVM 拓扑与有界读快照边界）。
+  - `CP-33`：补齐专库 12 项跨节点竞态/更新/撤销/停用/限频矩阵与目标代理下统一无脸失败/重放拒接证据；剩余边界为正式模型成功路径下内部竞态与防枚举大样本边界。
+  - `CP-40`：首次完成目标 Linux Nginx 容器 → 方案 A UDS → 双本地 Java → 独立 MySQL 8.4.8 → Azure 正式 Python 推理的真实串联、严格 TLS、已知长度/Chunked 413 区分与安全头实测；仍缺正式前端真机联调与真库材料草稿上传。
+  - `CP-34`：补齐双 Java 节点经目标 Linux 代理在推理隧道断开时返回 503、挑战已消费、单次调用、密码登录/状态/幂等撤销/登出独立可用、以及真实 `UNKNOWN → RECONCILED` 持久化恢复闭环证据；仍缺有效模板在推理故障时的本人撤销复核及全项依赖矩阵对账。
+  - `CP-43`：同轮实测 Linux Nginx 三阶段 `inotify=0 / runtimeWritableLayerDelta=0 / swapZero=true`、双 Java Servlet `spills=0`、正式 Python 容器 `diff=0 / tmpEntries=0 / logHits=0`；仍缺浏览器端、成功推理、宿主转储与样本保留治理。
+  - `CP-44`：补齐目标 Linux Nginx 主备 `GET`/`HEAD` 自动切备、`POST` `502` 不重放与 `SINGLE_502_STOPPED_OWNER` 恢复、断隧道密码回退及存活性节点持久化登出证据；仍缺正式前端故障回退与两人团队联合演练。
