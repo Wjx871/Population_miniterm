@@ -225,3 +225,20 @@ A2 仅在同分支 `personal/walker/face-auth/r08-a-dual-instance`（派生自 A
   - `CP-34`：补齐双 Java 节点经目标 Linux 代理在推理隧道断开时返回 503、挑战已消费、单次调用、密码登录/状态/幂等撤销/登出独立可用、以及真实 `UNKNOWN → RECONCILED` 持久化恢复闭环证据；仍缺有效模板在推理故障时的本人撤销复核及全项依赖矩阵对账。
   - `CP-43`：同轮实测 Linux Nginx 三阶段 `inotify=0 / runtimeWritableLayerDelta=0 / swapZero=true`、双 Java Servlet `spills=0`、正式 Python 容器 `diff=0 / tmpEntries=0 / logHits=0`；仍缺浏览器端、成功推理、宿主转储与样本保留治理。
   - `CP-44`：补齐目标 Linux Nginx 主备 `GET`/`HEAD` 自动切备、`POST` `502` 不重放与 `SINGLE_502_STOPPED_OWNER` 恢复、断隧道密码回退及存活性节点持久化登出证据；仍缺正式前端故障回退与两人团队联合演练。
+
+## 8. 小 g 最终裁定与 R08-A 结项冻结（2026-12-10）
+
+- **远端独立复核结论**：小 g 已完成 R08-A2（`personal/walker/face-auth/r08-a-dual-instance` @ `0cd81e1a565be41c8fde5f6bde995098026a6204`）远端独立复核，裁定 **R08-A2 `PASS`**，**R08-A 正式结项**。
+- **新增正式检查点裁定**：
+  - **`CP-42`**：`IN_PROGRESS` → **`PASS`**（认可专库 `face_d2_app_r08` 双 OS JVM 12 项一致性矩阵、无 Redis、目标 Linux Nginx 1.30.8 方案 A 原生 UDS 双活/主备串联与 P1 41/41 真实 MySQL 组合证据）。
+  - **`CP-34`**：`BLOCKED` → **`PASS`**（认可 R06 / P1 / D2 / R07 / R08 组合证据；P1 已在真实 MySQL 8.4 中验证有效模板遇推理故障保持不变，以及故障期间本人撤销与敏感载荷清除，不要求重新开展真人登记）。
+  - **`CP-44`**：`NOT_STARTED` → **`IN_PROGRESS`**（认可目标代理与真实依赖故障隔离、断隧道 `503` / 密码回退 / 持久化恢复与主备切备增量证据；两人真人联合演练仍待后续授权，暂不宣称 `PASS`）。
+  - `CP-40`、`CP-43` 维持 `IN_PROGRESS`；`CP-33` 维持 `BLOCKED`；其余检查点与 Gate 状态不变。
+- **裁定后最新正式状态**：
+  - **正式通过数**：**`15 / 28 PASS（53.6%）`**
+    - `PASS`（15）：`CP-00` / `01` / `02` / `03`、`CP-10` / `13`、`CP-20` / `21` / `22` / `23` / `24`、`CP-30` / `31` / `34`、`CP-42`
+    - `IN_PROGRESS`（3）：`CP-40`、`CP-43`、`CP-44`
+    - `BLOCKED`（5）：`CP-04`、`CP-11`、`CP-12`、`CP-32`、`CP-33`
+    - `NOT_STARTED`（5）：`CP-41`、`CP-50`、`CP-51`、`CP-52`、`CP-53`
+  - **阶段门禁（G0–G5）**：`G2 = PASS`；`G0 / G1 / G3 = BLOCKED`；`G4 / G5 = NOT_STARTED`。
+- **分支冻结与后续**：本提交合入后冻结 `personal/walker/face-auth/r08-a-dual-instance`，不再追加新功能或测试代码；保留全部历史证据、前置失败回执及原状态记录。后续 `R08-B` 安全验收收口（`CP-33` / `CP-43` / `CP-44`）将从本最终裁定提交派生独立分支 `personal/walker/face-auth/r08-b-security-closure` 推进。
