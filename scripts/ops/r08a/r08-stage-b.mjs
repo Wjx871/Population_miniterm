@@ -1,6 +1,7 @@
 /** Opt-in R08-A2 runner. Importing this module does not touch host state or connect. */
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { once } from 'node:events';
+import { existsSync } from 'node:fs';
 import { lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, writeFile } from 'node:fs/promises';
 import { request as httpRequest } from 'node:http';
 import { delimiter, basename, dirname, join, resolve, win32 } from 'node:path';
@@ -166,7 +167,8 @@ async function startNode({ dir, cp, nodeId, shared, runtime }) {
   await mkdir(dir);
   const proofKey = randomBytes(32).toString('base64url');
   runtime.secret(proofKey);
-  const processRun = launch('java.exe', [...JVM_FLAGS, '-cp', cp, PKG + '.IsolatedMySqlBusinessHarnessMain'], {
+  const javaBin = process.env.JAVA_HOME && join(process.env.JAVA_HOME, 'bin', 'java.exe');
+  const processRun = launch(javaBin && existsSync(javaBin) ? javaBin : 'java.exe', [...JVM_FLAGS, '-cp', cp, PKG + '.IsolatedMySqlBusinessHarnessMain'], {
     cwd: dir, env: { ...stripRuntimeEnv(), R07A_HARNESS_RUN_DIR: dir.replaceAll('\\', '/') }, stdio: ['pipe', 'pipe', 'pipe'],
   });
   const { child, done } = processRun;
