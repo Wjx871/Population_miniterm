@@ -25,7 +25,7 @@ const failure = (status, errorCode) => ({ status, data: { errorCode } });
 const success = (data = null) => ({ status: 200, data });
 
 function instrument({ mixedReady, ambiguousAbort, delayedPost, badPeerSignature, secondFinished, midStageReplacement,
-  badRelease, slowUserWindow = false } = {}) {
+  badRelease, badRetryAfter = false, slowUserWindow = false } = {}) {
   const events = [];
   const challenges = new Map();
   const templates = new Map();
@@ -107,7 +107,11 @@ function instrument({ mixedReady, ambiguousAbort, delayedPost, badPeerSignature,
       assert.ok(challenge);
       const bucket = bank('ATTEMPT_USER/' + challenge.username);
       if (windowSample % 3 !== 0) events.push('window-write');
-      if (bucket.count >= 5) { bucket.locked = true; result = failure(429, 'RATE_LIMITED'); }
+      if (bucket.count >= 5) {
+        bucket.locked = true;
+        result = failure(429, 'RATE_LIMITED');
+        result.data.retryAfterSeconds = badRetryAfter ? 59 : 60;
+      }
       else {
         count('ATTEMPT_USER/' + challenge.username); count('ATTEMPT_IP');
         if (challenge.status === 'CONSUMED') { result = failure(409, 'CHALLENGE_INVALID'); publicFailures++; }
@@ -307,6 +311,7 @@ test('authorized driver runs all 14 stages with injected I/O, including signed d
     assert.deepEqual(w.attempts.map((a) => a.status), [422, 422, 422, 422, 422, 429]);
     assert.equal(w.beforeSixth.attemptCount, 5);
     assert.equal(w.afterSixth.locked, true);
+    assert.equal(w.attempts[5].retryAfterSeconds, 60);
   }
   const n = f.events.indexOf('window-sample-1');
   assert.deepEqual(f.events.slice(n, n + 10), ['window-sample-1', ...Array(5).fill('window-write'),
@@ -317,6 +322,14 @@ test('authorized driver runs all 14 stages with injected I/O, including signed d
   assert.equal(cancel.data.association, 'EXCLUSIVE_POST_DELTA_SIGNED_FINISHED_PEER_UNKNOWN_AND_DB');
   assert.deepEqual(f.events.slice(-10), ['edge-close-3', 'jvm-6', 'jvm-5', 'synthetic', 'azure-stop',
     'fixtures-B', 'fixtures-A', 'db-stop', 'scratch', 'release']);
+});
+
+test('a 429 with disagreeing Retry-After fields keeps the pending operation unknown', async () => {
+  const f = instrument({ badRetryAfter: true });
+  const result = await run(f);
+  assert.equal(result.failureCode, 'R08B2_RATE_LIMIT_RESPONSE');
+  assert.equal(f.recovery.status(), 'UNKNOWN');
+  assert.ok(result.cleanupErrors.includes('R08B2_PROXY_RECOVERY_REQUIRED'));
 });
 
 test('slow client cannot claim a missing limit after the database window elapsed', async () => {

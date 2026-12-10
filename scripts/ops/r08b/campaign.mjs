@@ -26,6 +26,7 @@ const endpoints = ['FAPI-06', 'FAPI-07'];
 const layers = ['client', 'nginxRequest', 'nginxUpstream'];
 const topLevelKeys = ['code', 'data', 'message', 'timestamp'];
 const failureKeys = ['errorCode'];
+const rateLimitKeys = ['errorCode', 'retryAfterSeconds'];
 const challengeKeys = ['action', 'capturePolicy', 'challengeId', 'expiresAt', 'expiresIn', 'purpose'];
 const controlKeys = ['expiresIn', 'token', 'tokenType', 'user'];
 const groupsByTrack = { A: A_GROUPS, B: B_GROUPS };
@@ -55,6 +56,23 @@ function keyShape(value, allowed) {
 }
 
 const exactKeys = (shape, expected) => shape.otherKeys === 0 && shape.keys.length === expected.length;
+
+// RATE_LIMITED is the only FaceError variant that carries a retry delay in both
+// the JSON body and HTTP header. Other error fingerprints remain one-key bodies.
+export function verifyRateLimitedResponse(result) {
+  const code = 'R08B2_RATE_LIMIT_RESPONSE';
+  const body = result?.body;
+  const seconds = body?.data?.retryAfterSeconds;
+  requireB2(matches(result, limited) && exactKeys(keyShape(body, topLevelKeys), topLevelKeys)
+    && body.code === 429 && typeof body.message === 'string' && count(body.timestamp)
+    && exactKeys(keyShape(body.data, rateLimitKeys), rateLimitKeys)
+    && body.data.errorCode === limited[1] && Number.isSafeInteger(seconds) && seconds > 0, code);
+  let wait;
+  try { wait = retryAfterMs(result.retryAfter); } catch { requireB2(false, code); }
+  requireB2(wait / 1000 === seconds, code);
+  return wait;
+}
+
 const expectedLogin = (track, group) => track === 'A' ? visual : group === 'ACTIVE_MATCH' ? success : deny;
 const emptyActionTally = () => ({ TURN_LEFT: 0, TURN_RIGHT: 0 });
 
@@ -311,9 +329,9 @@ export async function runCampaign(adapter, { windows = createRateWindows(), reco
     const label = subject(track, group);
     const refs = pair('ATTEMPT', label);
     if (expected === limited) {
+      const wait = verifyRateLimitedResponse(result);
       const [ip, user] = refs;
       requireB2(windows.snapshot(ip).count < 20 && windows.snapshot(user).count === 5, 'R08B2_USER_LIMIT_ATTRIBUTION');
-      const wait = retryAfterMs(result.retryAfter);
       requireB2(wait >= 60_000 && result.userBucketVerified === true, 'R08B2_USER_LIMIT_ATTRIBUTION');
       windows.observe(refs, { status: 429, limitedBy: user, retryAfterMs: wait });
     } else windows.observe(refs, { status: result.status });

@@ -7,7 +7,7 @@ import { createOfflineRecoveryModel, RECOVERY_SCHEMA } from '../r08a/dual-recove
 import { VERSIONS } from '../r08a/r08-config.mjs';
 import { main } from '../verify-r08b-security-closure.mjs';
 import { createRateWindows, retryAfterMs, verifyUserWindow } from './rate-windows.mjs';
-import { A_GROUPS, B_GROUPS, PHASES, createTimingSamples, runCampaign } from './campaign.mjs';
+import { A_GROUPS, B_GROUPS, PHASES, createTimingSamples, runCampaign, verifyRateLimitedResponse } from './campaign.mjs';
 import { ANALYZE, createSyntheticInference, syntheticJpeg } from './synthetic-inference.mjs';
 import { verifyAcceptedAbort, verifyIncompleteUpload } from './cancel-boundary.mjs';
 import { readWindowsDumpAudit } from './windows-dump-audit.mjs';
@@ -60,10 +60,22 @@ function timingResponse(status, durationMs, traceId, data, errorCode = null) {
   return { status, durationMs, traceId, errorCode, body: { code: status, message: 'fixture', timestamp: 1, data } };
 }
 
+test('429 requires the exact Java FaceError shape and a matching Retry-After header', () => {
+  const response = (data, retryAfter = '60') => ({ ...timingResponse(429, 15, 'a'.repeat(32), data, 'RATE_LIMITED'), retryAfter });
+  const valid = { errorCode: 'RATE_LIMITED', retryAfterSeconds: 60 };
+  assert.equal(verifyRateLimitedResponse(response(valid)), 60_000);
+  for (const bad of [response({ errorCode: 'RATE_LIMITED' }), response(valid, '61'), response(valid, '0'),
+    { ...response(valid), retryAfter: undefined }, response({ ...valid, retryAfterSeconds: '60' }),
+    response({ ...valid, retryAfterSeconds: 0 }), response({ ...valid, unexpected: true }),
+    response({ ...valid, errorCode: 'NO_FACE' })]) {
+    assert.throws(() => verifyRateLimitedResponse(bad), { code: 'R08B2_RATE_LIMIT_RESPONSE' });
+  }
+});
+
 const successfulLoginData = { token: 'fixture-only-token', tokenType: 'Bearer', expiresIn: 3600, user: {} };
 
 function scenario(clock, { rateKeyChanged = false, failAt, failChallenge = false, wrongAbort = false,
-  wrongAudit = false, unprovenControl = false, unprovenLogout = false } = {}) {
+  wrongAudit = false, unprovenControl = false, unprovenLogout = false, rateLimitBodySeconds = 60 } = {}) {
   const submitted = [];
   const issued = new Map();
   const hit = new Map();
@@ -99,7 +111,9 @@ function scenario(clock, { rateKeyChanged = false, failAt, failChallenge = false
       if (phase === 'A-W3') {
         const count = hit.get(group) ?? 0;
         hit.set(group, count + 1);
-        if (count === 5) return { status: 429, errorCode: 'RATE_LIMITED', retryAfter: '60', userBucketVerified: true };
+        if (count === 5) return { ...respond('FAPI-07', 429, 15,
+          { errorCode: 'RATE_LIMITED', retryAfterSeconds: rateLimitBodySeconds }, 'RATE_LIMITED'),
+        retryAfter: '60', userBucketVerified: true };
       }
       issued.set(challenge, 'CONSUMED');
       if (sealed) return { status: 503, errorCode: 'FACE_SERVICE_UNAVAILABLE' };
@@ -200,7 +214,8 @@ test('changed key on restart, unexpected reply, and false cancellation claim sto
   for (const [options, code] of [[{ rateKeyChanged: true }, 'R08B2_RATE_KEY_CHANGED'],
     [{ failAt: 'B-W1' }, 'R08B2_TIMING_ANOMALY'], [{ failAt: 'B-W1', failChallenge: true }, 'R08B2_TIMING_ANOMALY'],
     [{ wrongAbort: true }, 'R08B2_INCOMPLETE_UPLOAD_UNVERIFIED'], [{ wrongAudit: true }, 'R08B2_FAILURE_AUDIT'],
-    [{ unprovenControl: true }, 'R08B2_UNEXPECTED_RESPONSE'], [{ unprovenLogout: true }, 'R08B2_TIMING_ANOMALY']]) {
+    [{ unprovenControl: true }, 'R08B2_UNEXPECTED_RESPONSE'], [{ unprovenLogout: true }, 'R08B2_TIMING_ANOMALY'],
+    [{ rateLimitBodySeconds: 61 }, 'R08B2_RATE_LIMIT_RESPONSE']]) {
     const clock = virtualClock();
     const { adapter, submitted } = scenario(clock, options);
     const receipts = [];
@@ -225,11 +240,11 @@ test('changed key on restart, unexpected reply, and false cancellation claim sto
 
 test('timing uses nearest rank, excludes non-contract replies, and cannot replace an anomaly', () => {
   const stats = createTimingSamples();
-  const add = (group, round, status, durationMs, errorCode = null) => {
+  const add = (group, round, status, durationMs, errorCode = null, extraData = {}) => {
     const endpoint = 'FAPI-07';
     const traceId = round.toString(16).padStart(32, '0');
     const result = status === null ? { transportError: 'TIMEOUT', durationMs }
-      : timingResponse(status, durationMs, traceId, errorCode ? { errorCode } : successfulLoginData, errorCode);
+      : timingResponse(status, durationMs, traceId, errorCode ? { errorCode, ...extraData } : successfulLoginData, errorCode);
     return stats.add({ track: 'B', group, round, endpoint, result, challengeStatus: 'CONSUMED',
       session: { logoutStatus: 200, staleJwtStatus: 401 },
       nginx: { traceId, endpoint, status, requestTimeMs: durationMs + 1, upstreamTimeMs: durationMs + 2 } });
@@ -238,6 +253,7 @@ test('timing uses nearest rank, excludes non-contract replies, and cannot replac
   assert.equal(add('ACTIVE_NONMATCH', 1, 429, 300, 'RATE_LIMITED'), false);
   assert.equal(add('ACTIVE_NONMATCH', 2, null, 6_000), false);
   assert.equal(add('ACTIVE_NONMATCH', 3, 401, 11, 'FACE_AUTH_FAILED'), true);
+  assert.equal(add('ACTIVE_NONMATCH', 4, 401, 11, 'FACE_AUTH_FAILED', { retryAfterSeconds: 60 }), false);
   assert.throws(() => add('ACTIVE_NONMATCH', 1, 401, 12, 'FACE_AUTH_FAILED'), { code: 'R08B2_TIMING_SAMPLE_REPLAY' });
   const out = stats.summary();
   const b = out.tracks['33-B'];
@@ -245,7 +261,8 @@ test('timing uses nearest rank, excludes non-contract replies, and cannot replac
   assert.deepEqual(b.positiveControl['FAPI-07'].nginxRequest, { n: 10, minMs: 2, p50Ms: 6, p95Ms: 11, maxMs: 11 });
   assert.deepEqual(b.positiveControl['FAPI-07'].nginxUpstream, { n: 10, minMs: 3, p50Ms: 7, p95Ms: 12, maxMs: 12 });
   assert.equal(b.rejectionGroups.ACTIVE_NONMATCH['FAPI-07'].client.n, 1);
-  assert.deepEqual(out.anomalies.map((a) => [a.status, a.transportError]), [[429, null], [null, 'TIMEOUT']]);
+  assert.deepEqual(out.anomalies.map((a) => [a.status, a.transportError]), [[429, null], [null, 'TIMEOUT'], [401, null]]);
+  assert.deepEqual(out.anomalies.at(-1).reason, ['RESPONSE_CONTRACT']);
 });
 
 function upload(identity, { count = 3, extra, frame } = {}) {

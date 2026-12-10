@@ -9,7 +9,7 @@ import { prepareDualRecovery, RECOVERY_SCHEMA } from '../r08a/dual-recovery.mjs'
 import { assertResourceBudget, assertSharedInstanceConfig, INFERENCE_IMAGE_ID, renderR08Config,
   UPSTREAMS, validateAccessLog, VERSIONS } from '../r08a/r08-config.mjs';
 import * as mysql from '../r08a/r08-mysql.mjs';
-import { A_GROUPS, B_GROUPS, PHASES, runCampaign } from './campaign.mjs';
+import { A_GROUPS, B_GROUPS, PHASES, runCampaign, verifyRateLimitedResponse } from './campaign.mjs';
 import { findNewPost, verifyAcceptedAbort, verifyIncompleteUpload } from './cancel-boundary.mjs';
 import { requireB2, verifyUserWindow } from './rate-windows.mjs';
 import { createSyntheticInference, syntheticJpeg } from './synthetic-inference.mjs';
@@ -37,7 +37,7 @@ const must = (ok, name) => requireB2(ok, `R08B2_${name}`);
 const positive = (v) => Number.isSafeInteger(v) && v >= 0;
 const topKeys = ['code', 'data', 'message', 'timestamp'];
 const dataKeys = ['action', 'canEnroll', 'canRevoke', 'canUpdate', 'capturePolicy', 'challengeId', 'code', 'errorCode',
-  'expiresAt', 'expiresIn', 'faceServiceAvailable', 'purpose', 'status', 'token', 'tokenType', 'user'];
+  'expiresAt', 'expiresIn', 'faceServiceAvailable', 'purpose', 'retryAfterSeconds', 'status', 'token', 'tokenType', 'user'];
 const checkHttp = (r, status, code) => must(r?.status === status && r.value?.code === status
   && (!code || r.value?.data?.errorCode === code), 'UNEXPECTED_HTTP');
 
@@ -440,8 +440,9 @@ async function buildAdapter({ ops, runtime, scopeAll, db, dbConfig, recovery, re
       must((reply.status === 422 && summary.errorCode === NO_FACE) || (reply.status === 429 && summary.errorCode === 'RATE_LIMITED'),
         'DEFERRED_UPSTREAM_RESPONSE');
       must(eq(summary.topKeys, ['code', 'data', 'message', 'timestamp'])
-        && eq(summary.dataKeys, ['errorCode'])
-        && Object.keys(reply.value).length === 4 && Object.keys(data).length === 1, 'DEFERRED_RESPONSE_SHAPE');
+        && Object.keys(reply.value).length === 4, 'DEFERRED_RESPONSE_SHAPE');
+      if (reply.status === 429) deferred.at(-1).retryAfterSeconds = verifyRateLimitedResponse(summary) / 1000;
+      else must(eq(Object.keys(data), ['errorCode']), 'DEFERRED_RESPONSE_SHAPE');
       recovery.bindTrace(op, traceId);
       recovery.complete(op, { status: reply.status, value: reply.value });
       deferred.at(-1).settled = true;
@@ -459,6 +460,7 @@ async function buildAdapter({ ops, runtime, scopeAll, db, dbConfig, recovery, re
     if (op) recovery.bindTrace(op, traceId);
     if (status !== undefined) checkHttp(reply, status, code);
     validateHttpOrigin(path, reply);
+    if (reply.status === 429 && (path.startsWith(FACE) || path.startsWith(SELF))) verifyRateLimitedResponse(summary);
     if (op) {
       if (FINAL.has(reply.status)) recovery.complete(op, { status: reply.status, value: reply.value });
       else if (reply.status === 503 && fault && data?.errorCode === UNAVAILABLE) await reconcile(op, obs, fault);
@@ -685,8 +687,8 @@ async function buildAdapter({ ops, runtime, scopeAll, db, dbConfig, recovery, re
       }
     } catch (error) { primary ??= error; }
     runtime.record('USER_WINDOW', { group, ...marks, batchVerified, attempts: deferred.map(
-      ({ status, errorCode, durationMs, challengeStatus, settled, dispatchedAtUtc, respondedAtUtc }, i) => ({
-        attempt: i + 1, status, errorCode, durationMs, challengeStatus, settled, dispatchedAtUtc, respondedAtUtc,
+      ({ status, errorCode, durationMs, challengeStatus, settled, dispatchedAtUtc, respondedAtUtc, retryAfterSeconds }, i) => ({
+        attempt: i + 1, status, errorCode, durationMs, challengeStatus, settled, dispatchedAtUtc, respondedAtUtc, retryAfterSeconds,
         dbBefore: i === 0 ? marks.beforeFirst : i === 5 ? marks.beforeSixth : null,
         dbAfter: i === 4 ? marks.beforeSixth : i === 5 ? marks.afterSixth : null,
       })), failureCode: primary ? safeCode(primary) : null });
