@@ -181,7 +181,7 @@ class SyntheticHandler(http.server.BaseHTTPRequestHandler):
         pass
 
     def setup(self):
-        self.request.settimeout(16)
+        self.request.settimeout(45)
         super().setup()
 
     def reply(self, status, content=b'', content_type='application/json', extra=(), large=False):

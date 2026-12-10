@@ -449,13 +449,13 @@ async function sweepDual(ctx, check, primaryDown = false) {
       for (const stream of streams) stream.req.end(body.subarray(200 * 1024));
       const responses = await Promise.all(streams.map((stream) => stream.response));
       await cancel;
-      assert.equal((await slow.response).status, 504);
+      assert.equal((await slow.response).status, 504, 'CONCURRENT_SLOW_EXPECTED_504');
       for (let i = 0; i < streams.length; i++) {
-        assert.equal(responses[i].status, 200);
+        assert.equal(responses[i].status, 200, 'CONCURRENT_STREAM_EXPECTED_200');
         await ctx.assertDispatch({ id: streams[i].id }, 1, 0, body);
       }
       await ctx.assertDispatch({ id: slow.id }, 1, 0, Buffer.from('ok'));
-      assert.equal((await ctx.request()).status, 200);
+      assert.equal((await ctx.request()).status, 200, 'CONCURRENT_RECOVERY_EXPECTED_200');
       return { streams: streams.length, acceptedBytesEach: body.length, before, during, after: await memory() };
     } finally {
       for (const stream of [...streams, slow]) stream.req.destroy();
