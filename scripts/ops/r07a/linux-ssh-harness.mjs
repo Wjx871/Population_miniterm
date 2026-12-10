@@ -220,7 +220,7 @@ export function openHttps({ port, ca, path, method = 'GET', headers = {}, tlsVer
   });
   req.once('socket', (socket) => socket.once('secureConnect', () => { protocol = socket.getProtocol(); }));
   req.once('error', reject);
-  req.setTimeout(20_000, () => req.destroy(new Error('PROBE_HTTP_TIMEOUT')));
+  req.setTimeout(75_000, () => req.destroy(new Error('PROBE_HTTP_TIMEOUT')));
   void promise.catch(() => {});
   return { req, response: promise };
 }

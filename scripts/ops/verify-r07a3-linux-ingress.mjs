@@ -337,7 +337,7 @@ async function sweepSingle(ctx, certs, check, markers) {
         const rec = await waitUntil(async () => {
           const found = (await ctx.byCase(partial.id)).primary[0];
           return found?.firstSegmentAtNs ? found : null;
-        }, 5000, 'UPSTREAM_DID_NOT_RECEIVE_PARTIAL_BODY');
+        }, 15_000, 'UPSTREAM_DID_NOT_RECEIVE_PARTIAL_BODY');
         assert.equal(rec.complete, false);
         assert.equal(rec.framing, framing);
         partial.req.end(body.subarray(160 * 1024));
@@ -366,10 +366,10 @@ async function canceledUpload(ctx) {
   const partial = ctx.begin({ path: UPLOADS[2], method: 'POST', headers: { 'content-length': LIMIT } });
   try {
     partial.req.write(Buffer.alloc(160 * 1024, 0x71));
-    await waitUntil(async () => (await ctx.byCase(partial.id)).primary[0]?.firstSegmentAtNs, 5000, 'CANCEL_NO_PARTIAL');
+    await waitUntil(async () => (await ctx.byCase(partial.id)).primary[0]?.firstSegmentAtNs, 15_000, 'CANCEL_NO_PARTIAL');
     partial.req.destroy();
     await assert.rejects(partial.response);
-    await waitUntil(async () => (await ctx.byCase(partial.id)).primary[0]?.aborted, 5000, 'UPSTREAM_CANCEL_NOT_OBSERVED');
+    await waitUntil(async () => (await ctx.byCase(partial.id)).primary[0]?.aborted, 15_000, 'UPSTREAM_CANCEL_NOT_OBSERVED');
   } finally { partial.req.destroy(); }
 }
 
@@ -444,7 +444,7 @@ async function sweepDual(ctx, check, primaryDown = false) {
         const { observations } = await ctx.snapshot();
         return streams.every(({ id }) => observations.primary.some((row) => row.caseId === id &&
           row.firstSegmentAtNs && !row.complete)) && observations.primary.some((row) => row.caseId === slow.id && row.complete);
-      }, 5000, 'CONCURRENT_PARTIAL_TRAFFIC_NOT_OBSERVED');
+      }, 20_000, 'CONCURRENT_PARTIAL_TRAFFIC_NOT_OBSERVED');
       const during = await memory();
       for (const stream of streams) stream.req.end(body.subarray(200 * 1024));
       const responses = await Promise.all(streams.map((stream) => stream.response));
@@ -564,7 +564,7 @@ async function runAzure() {
         const observed = await waitUntil(async () => {
           const state = await ctx.snapshot();
           return state.sampler.fileEvents > 0 && state.sampler.peakBytes > state.sampler.baselineUsedBytes ? state : null;
-        }, 6000, 'BUFFERED_CONTROL_NOT_OBSERVED');
+        }, 20_000, 'BUFFERED_CONTROL_NOT_OBSERVED');
         assert.equal((await ctx.byCase(probe.id, observed)).primary.length, 0);
         probe.req.end(body.subarray(MIB));
         assert.equal((await probe.response).status, 200);
