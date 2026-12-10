@@ -1253,7 +1253,7 @@ def stop_container(path, state, role, identity):
     view = inspect_docker('container', identity, view_fields)
     need(view['status'] in ('running', 'exited', 'created'), 'CONTAINER_STOP_STATE')
     if view['status'] == 'running':
-        need(docker('CONTAINER_STOP', 'container', 'stop', '--time', '4', identity).strip() == identity.encode(),
+        need(docker('CONTAINER_STOP', 'container', 'stop', '--timeout', '4', identity).strip() == identity.encode(),
              'CONTAINER_STOP_RECEIPT')
         check_ownership(path, state, role, identity)
         wait_until(lambda: inspect_docker('container', identity, view_fields) == {'status':'exited','pid':0},

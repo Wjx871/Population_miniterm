@@ -356,7 +356,7 @@ class MockedLinuxDriverTests(unittest.TestCase):
         with patch.object(agent, 'check_ownership') as owned, patch.object(agent, 'inspect_docker', side_effect=views) as inspect, \
              patch.object(agent, 'docker', return_value=self.CONTAINER_ID.encode()) as docker, patch.object(agent.time, 'sleep'):
             agent.stop_container(path, self.keys(), 'nginx', self.CONTAINER_ID)
-            docker.assert_called_once_with('CONTAINER_STOP', 'container', 'stop', '--time', '4', self.CONTAINER_ID)
+            docker.assert_called_once_with('CONTAINER_STOP', 'container', 'stop', '--timeout', '4', self.CONTAINER_ID)
             self.assertEqual(owned.call_count, 2)
             self.assertEqual(inspect.call_count, 4)
         for status in ('exited', 'created'):
@@ -372,7 +372,19 @@ class MockedLinuxDriverTests(unittest.TestCase):
              patch.object(agent.time, 'sleep'), patch.object(agent.time, 'monotonic', side_effect=[0, 0, 3]):
             with self.assertRaisesRegex(agent.Blocked, 'CONTAINER_STOP_VERIFY'):
                 agent.stop_container(path, self.keys(), 'nginx', self.CONTAINER_ID)
-            docker.assert_called_once_with('CONTAINER_STOP', 'container', 'stop', '--time', '4', self.CONTAINER_ID)
+            docker.assert_called_once_with('CONTAINER_STOP', 'container', 'stop', '--timeout', '4', self.CONTAINER_ID)
+
+    def test_container_stop_rejects_stdout_other_than_exact_container_id(self):
+        path = Path('/tmp/yixun-r07a3-' + self.RUN_ID)
+        warning = b'Flag --time has been deprecated, use --timeout instead\n'
+        for stdout in (b'c' * 64 + b'\n', warning + self.CONTAINER_ID.encode() + b'\n'):
+            with self.subTest(stdout=stdout), patch.object(agent, 'check_ownership'), \
+                 patch.object(agent, 'inspect_docker', return_value={'status':'running', 'pid':120}) as inspect, \
+                 patch.object(agent, 'docker', return_value=stdout) as docker:
+                with self.assertRaisesRegex(agent.Blocked, '^CONTAINER_STOP_RECEIPT$'):
+                    agent.stop_container(path, self.keys(), 'nginx', self.CONTAINER_ID)
+                docker.assert_called_once_with('CONTAINER_STOP', 'container', 'stop', '--timeout', '4', self.CONTAINER_ID)
+                self.assertEqual(inspect.call_count, 1)
 
     def test_container_main_handles_sigterm_with_clean_exit(self):
         for args in (['watcher'], ['upstream', 'primary'], ['upstream', 'secondary']):
