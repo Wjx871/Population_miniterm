@@ -585,14 +585,15 @@ def port_listeners(port):
 
 
 def listener_receipt():
-    result = external('HOST_LISTENER_INVENTORY', ['ss', '-H', '-l', '-t', '-u', '-n'])
+    result = external('HOST_LISTENER_INVENTORY', ['ss', '-H', '-l', '-t', '-n'])
     endpoints = []
     for line in result.decode('ascii').splitlines():
         fields = line.split()
-        need(len(fields) >= 6 and fields[0] in ('tcp','udp'), 'HOST_LISTENER_INVENTORY_SHAPE')
-        endpoints.append((fields[0], fields[4]))
-    # Queues and diagnostic process details are irrelevant and may vary. The
-    # digest proves parity of all TCP/UDP listening endpoints without exporting
+        need(len(fields) >= 5 and fields[0] == 'LISTEN', 'HOST_LISTENER_INVENTORY_SHAPE')
+        endpoints.append(('tcp', fields[3]))
+    # Queues and diagnostic process details are irrelevant and may vary; UDP
+    # UNCONN sockets include ephemeral host client probes (Tailscale/DNS/NTP).
+    # The digest proves parity of all TCP listening endpoints without exporting
     # their interface addresses or associated commands.
     return {'count':len(endpoints), 'sha256':sha256(encoded(sorted(endpoints)))}
 
@@ -1215,7 +1216,7 @@ def container_runtime(path, state, role):
                daemonLog=quiet_log(identity, 'daemon'))
     need(obj['erofs'], 'CONTAINER_EROFS')
     if role == 'nginx':
-        process = docker('NGINX_PROCESSES', 'top', identity, '-eo', 'comm,args').decode('utf-8').splitlines()[1:]
+        process = docker('NGINX_PROCESSES', 'top', identity, '-eo', 'pid,comm,args').decode('utf-8').splitlines()[1:]
         workers = sum('nginx: worker process' in line for line in process)
         need(len(process) == workers + 1 and workers == state['workers'], 'NGINX_WORKER_COUNT')
         version = docker('NGINX_VERSION', 'exec', identity, '/bin/sh', '-c', 'nginx -V 2>&1').decode('utf-8')

@@ -491,12 +491,13 @@ class MockedLinuxDriverTests(unittest.TestCase):
         projected = agent.daemon_projection(agent.encoded(declaration))
         self.assertEqual(projected, {'present':True,'liveRestore':True,'logDriver':'json-file',
                                     'logOptions':{'max-size':'256k','max-file':'2'},'otherLogOptionCount':1})
-        original = b'tcp LISTEN 0 4096 192.0.2.9:22 0.0.0.0:*\nudp UNCONN 0 0 127.0.0.1:53 0.0.0.0:*\n'
+        original = b'LISTEN 0 4096 192.0.2.9:22 0.0.0.0:*\nLISTEN 0 4096 127.0.0.53%lo:53 0.0.0.0:*\n'
         for inventory, predicate in ((original, self.assertEqual),
                 (original.replace(b'0 4096', b'12 512'), self.assertEqual),
                 (original.replace(b'192.0.2.9:22', b'192.0.2.9:443'), self.assertNotEqual)):
-            with patch.object(agent, 'external', return_value=original):
+            with patch.object(agent, 'external', return_value=original) as ext_base:
                 baseline = agent.listener_receipt()
+            ext_base.assert_called_once_with('HOST_LISTENER_INVENTORY', ['ss', '-H', '-l', '-t', '-n'])
             with patch.object(agent, 'external', return_value=inventory):
                 now = agent.listener_receipt()
             self.assertEqual(now['count'], 2)
