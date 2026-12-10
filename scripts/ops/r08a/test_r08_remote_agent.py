@@ -201,9 +201,11 @@ def test_preflight_enforces_both_memory_measurements_and_cached_pins(monkeypatch
                   swap={'procTotalBytes': 0}, pythonImage={'reference': lib.PYTHON})
     monkeypatch.setattr(lib, 'preflight', lambda: driver.copy())
     monkeypatch.setattr(lib, 'image_identity', lambda ref: {'reference': ref})
+    monkeypatch.setattr(agent, 'formal_view', lambda: {'id': 'f' * 64, 'status': 'exited', 'image': agent.FORMAL_IMAGE, 'pid': 0})
     monkeypatch.setattr(agent, 'external_inventory', lambda: {})
     card = agent.preflight()
     assert card['availableMemoryBytes'] == 2304 * agent.MIB and card['images']['nginx']['reference'] == lib.NGINX
+    assert card['formal']['image'] == agent.FORMAL_IMAGE and card['formal']['status'] == 'exited'
     for key in ('memAvailableBytes', 'freeAvailableBytes'):
         with monkeypatch.context() as patch:
             patch.setitem(driver, key, 2304 * agent.MIB - 1)

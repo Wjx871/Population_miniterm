@@ -160,7 +160,7 @@ def preflight():
     return {'host': host['host'], 'arch': host['arch'], 'uid': host['uid'], 'gid': host['gid'],
             'availableMemoryBytes': min(host['memAvailableBytes'], host['freeAvailableBytes']),
             'availableDiskBytes': host['diskAvailableBytes'], 'swapTotalBytes': 0,
-            'portFree': host['portFree'], 'formal': host['formal'],
+            'portFree': host['portFree'], 'formal': formal_view(),
             'images': {'nginx': lib.image_identity(lib.NGINX), 'python': host['pythonImage']},
             'foreign': external_inventory()}
 
