@@ -290,7 +290,6 @@ export async function runCampaign(adapter, { windows = createRateWindows(), reco
     return result.challenge;
   }
   async function submit(track, group, challengeRef, expected, { round, inWindowReplay = false } = {}) {
-    const label = subject(track, group);
     const result = await observe(() => adapter.login({ track, group, challenge: challengeRef, inWindowReplay }))
       ?? { transportError: 'UNKNOWN' };
     if (round !== undefined) {
@@ -305,7 +304,11 @@ export async function runCampaign(adapter, { windows = createRateWindows(), reco
       }
       await timingReceipt({ track, group, round, endpoint: 'FAPI-07', result, challengeStatus, session });
     }
+    return acceptSubmission(track, group, result, expected);
+  }
+  function acceptSubmission(track, group, result, expected) {
     assertResult(result, expected);
+    const label = subject(track, group);
     const refs = pair('ATTEMPT', label);
     if (expected === limited) {
       const [ip, user] = refs;
@@ -364,8 +367,15 @@ export async function runCampaign(adapter, { windows = createRateWindows(), reco
     done(); await rest();
     await enter('A-W3');
     for (const group of ['UNKNOWN', 'NOT_ENROLLED']) {
-      for (let sample = 0; sample < 5; sample++) await attempt('A', group, visual);
-      await expectChallenge(await attempt('A', group, limited), 'ISSUED');
+      const challenges = [];
+      for (let sample = 0; sample < 6; sample++) challenges.push(await challenge('A', group));
+      const results = await adapter.userWindow({ group, challenges });
+      requireB2(Array.isArray(results) && results.length === 6, 'R08B2_A_W3_WINDOW_RECEIPT');
+      for (const [index, result] of results.entries()) {
+        const last = index === 5;
+        requireB2(result.challengeStatus === (last ? 'ISSUED' : 'CONSUMED'), 'R08B2_CHALLENGE_STATE');
+        acceptSubmission('A', group, result, last ? limited : visual);
+      }
     }
     await attempt('A', 'REVOKED', visual); // A 429 here would refute the USER-only attribution.
     done(); await rest();

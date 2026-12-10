@@ -705,6 +705,36 @@ export function r08bRateScopeKey(key, scope, subject) {
     .update(scope, 'ascii').update('\0', 'ascii').update(subject, 'utf8').digest('hex');
 }
 
+/** Read the fixture's USER and fixed loopback IP buckets at one database UTC clock/snapshot. */
+export async function observeR08B2Attempt(db, { keyMaterial, username } = {}) {
+  const run = scopedObserver(db);
+  const key = rateMaterial(keyMaterial);
+  let userDigest;
+  let ipDigest;
+  try {
+    userDigest = r08bRateScopeKey(key, 'LOGIN_ATTEMPT_USER', username);
+    ipDigest = r08bRateScopeKey(key, 'LOGIN_ATTEMPT_IP', host);
+  } finally {
+    key.fill(0);
+  }
+  const bucket = (alias) => 'COALESCE(' + alias + '.attempt_count,0),'
+    + 'COALESCE(' + alias + '.locked_until>clock.db_now,0),'
+    + 'COALESCE(GREATEST(0,TIMESTAMPDIFF(MICROSECOND,clock.db_now,' + alias + '.window_ends_at) DIV 1000),0)';
+  // Use the same UTC_TIMESTAMP(3) as the production MySQL mapper, including for missing/expired buckets.
+  const rows = await run("SELECT CONCAT(LEFT(DATE_FORMAT(clock.db_now,'%Y-%m-%dT%H:%i:%s.%f'),23),'Z'),"
+    + bucket('user_bucket') + ',' + bucket('ip_bucket') + ' FROM (SELECT UTC_TIMESTAMP(3) AS db_now) AS clock'
+    + ' LEFT JOIN face_rate_limit AS user_bucket ON user_bucket.scope_key=UNHEX(' + quote(userDigest) + ')'
+    + ' LEFT JOIN face_rate_limit AS ip_bucket ON ip_bucket.scope_key=UNHEX(' + quote(ipDigest) + ');');
+  const [dbNow, ...values] = rows[0]?.split('\t') ?? [];
+  const time = Date.parse(dbNow);
+  requireValue(rows.length === 1 && values.length === 6 && Number.isFinite(time)
+    && new Date(time).toISOString() === dbNow && values.every(parsedInteger)
+    && ['0', '1'].includes(values[1]) && ['0', '1'].includes(values[4]), 'R08B2_RATE_ATTEMPT_OBSERVATION_SHAPE');
+  const [attemptCount, locked, remainingWindowMs, ipAttemptCount, ipLocked, ipRemainingWindowMs] = values.map(Number);
+  return { dbNow, attemptCount, locked: locked === 1, remainingWindowMs,
+    ipAttemptCount, ipLocked: ipLocked === 1, ipRemainingWindowMs };
+}
+
 /** Return only counts. The digest uses the Java service's byte sequence, not a prefix scan. */
 export async function observeR08B2Rate(db, { keyMaterial, usernames = [], includeSelf = false, includeTableTotal = false } = {}) {
   const run = scopedObserver(db);

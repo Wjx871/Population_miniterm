@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { r08bRateScopeKey } from '../r08a/r08-mysql.mjs';
+import { observeR08B2Attempt, r08bRateScopeKey } from '../r08a/r08-mysql.mjs';
 
 test('R08-B reads full production-compatible bucket keys and refuses non-fixture subjects', () => {
   const fixture = Buffer.from(Array.from({ length: 32 }, (_, i) => i));
@@ -17,4 +17,11 @@ test('R08-B reads full production-compatible bucket keys and refuses non-fixture
     assert.throws(() => r08bRateScopeKey(fixture, scope, value), { code: 'R08B2_RATE_SUBJECT_SCOPE' });
   }
   fixture.fill(0);
+});
+
+test('R08-B attempt snapshots require the registered isolated database handle', async () => {
+  const forged = { mysql() { assert.fail('a caller-supplied database client was used'); } };
+  await assert.rejects(observeR08B2Attempt(forged, {
+    keyMaterial: Buffer.alloc(32, 1).toString('base64'), username: 'r08b_a_0123456789abcdef_unknown',
+  }), { code: 'R08_DATABASE_HANDLE_REQUIRED' });
 });

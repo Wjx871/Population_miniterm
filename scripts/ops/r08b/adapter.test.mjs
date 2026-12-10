@@ -24,7 +24,8 @@ const captureKeys = { action: 'TURN_LEFT', expiresIn: 120, capturePolicy };
 const failure = (status, errorCode) => ({ status, data: { errorCode } });
 const success = (data = null) => ({ status: 200, data });
 
-function instrument({ mixedReady, ambiguousAbort, delayedPost, badPeerSignature, secondFinished, midStageReplacement, badRelease } = {}) {
+function instrument({ mixedReady, ambiguousAbort, delayedPost, badPeerSignature, secondFinished, midStageReplacement,
+  badRelease, slowUserWindow = false } = {}) {
   const events = [];
   const challenges = new Map();
   const templates = new Map();
@@ -46,6 +47,7 @@ function instrument({ mixedReady, ambiguousAbort, delayedPost, badPeerSignature,
   let report;
   let acceptedAbortSent = false;
   let active = [];
+  let windowSample = 0;
   const windows = createRateWindows({ nowMs: () => now, sleepMs: async (ms) => { now += ms; } });
   const bank = (name) => {
     const p = rate.get(name);
@@ -104,6 +106,7 @@ function instrument({ mixedReady, ambiguousAbort, delayedPost, badPeerSignature,
     } else if (path === FACE + 'login') {
       assert.ok(challenge);
       const bucket = bank('ATTEMPT_USER/' + challenge.username);
+      if (windowSample % 3 !== 0) events.push('window-write');
       if (bucket.count >= 5) { bucket.locked = true; result = failure(429, 'RATE_LIMITED'); }
       else {
         count('ATTEMPT_USER/' + challenge.username); count('ATTEMPT_IP');
@@ -120,6 +123,7 @@ function instrument({ mixedReady, ambiguousAbort, delayedPost, badPeerSignature,
     } else assert.fail(path);
     if (headers['X-D1-Operation-Id']) node.operations.add(headers['X-D1-Operation-Id']);
     const traceId = log(method, result.status, nodeIndex);
+    if (slowUserWindow && windowSample % 3 !== 0 && path === FACE + 'login') now += 15_500;
     return { status: result.status, durationMs: 10, headers: { 'x-trace-id': traceId, 'cache-control': 'no-store', 'retry-after': '60' },
       value: { code: result.status, data: result.data, message: 'fixture', timestamp: Date.now() } };
   }
@@ -134,7 +138,7 @@ function instrument({ mixedReady, ambiguousAbort, delayedPost, badPeerSignature,
       if (action === 'dump_audit') return { observed: fields?.hostOnly === true ? 'host' : 'nginx' };
       if (action === 'start') { assert.equal(fields.mode, 'active-active'); assert.equal(fields.workerProcesses, 2);
         return { started: true, nativeConfigTest: true, workers: 2, mode: 'active-active', hostPort: 18443 }; }
-      if (action === 'access-log') return { accessLog };
+      if (action === 'access-log') { events.push('access-log'); return { accessLog }; }
       if (action === 'snapshot') return { ...storage, accessLog };
       if (action === 'stop') return { ...storage, accessLog, stopped: true, portReleased: true,
         stopReceipt: { status: 'exited', pid: 0, timeoutSeconds: 4 } };
@@ -188,6 +192,14 @@ function instrument({ mixedReady, ambiguousAbort, delayedPost, badPeerSignature,
       events.push('fixtures-' + fixture.track);
     },
     async observeR08B2Challenge(_db, challenge) { return { status: challenges.get(challenge).status, unexpired: true }; },
+    async observeR08B2Attempt(_db, { username }) {
+      events.push('window-sample-' + (++windowSample));
+      const u = bank('ATTEMPT_USER/' + username);
+      const ip = bank('ATTEMPT_IP');
+      const current = (b) => b.count ? b.start + 60_000 - now : 0;
+      return { dbNow: new Date(Date.parse(timestamp) + now).toISOString(), attemptCount: u.count, locked: u.locked,
+        remainingWindowMs: current(u), ipAttemptCount: ip.count, ipLocked: ip.locked, ipRemainingWindowMs: current(ip) };
+    },
     async beginR08B2Audit() { return publicFailures; },
     async observeR08B2Audit(_db, start) { const count = publicFailures - start;
       return { count, publicPath: count, nullUser: count, sensitiveFields: 0, unexpectedEvents: 0,
@@ -288,12 +300,37 @@ test('authorized driver runs all 14 stages with injected I/O, including signed d
   assert.equal(f.report.evidenceLevel, 'E1');
   assert.equal(f.report.liveRun, 'NOT_RUN');
   assert.equal(f.report.statistics.complete, true);
+  const windows = f.report.records.filter((x) => x.name === 'USER_WINDOW').map((x) => x.data);
+  assert.equal(windows.length, 2);
+  for (const w of windows) {
+    assert.equal(w.batchVerified, true);
+    assert.deepEqual(w.attempts.map((a) => a.status), [422, 422, 422, 422, 422, 429]);
+    assert.equal(w.beforeSixth.attemptCount, 5);
+    assert.equal(w.afterSixth.locked, true);
+  }
+  const n = f.events.indexOf('window-sample-1');
+  assert.deepEqual(f.events.slice(n, n + 10), ['window-sample-1', ...Array(5).fill('window-write'),
+    'window-sample-2', 'window-write', 'window-sample-3', 'access-log']);
   assert.deepEqual(f.events.filter((v) => v.startsWith('sync-')), ['sync-exited', 'sync-running']);
   const cancel = f.report.records.find((row) => row.name === 'ACCEPTED_ABORT');
   assert.equal(cancel.data.upstream, UPSTREAMS[1]);
   assert.equal(cancel.data.association, 'EXCLUSIVE_POST_DELTA_SIGNED_FINISHED_PEER_UNKNOWN_AND_DB');
   assert.deepEqual(f.events.slice(-10), ['edge-close-3', 'jvm-6', 'jvm-5', 'synthetic', 'azure-stop',
     'fixtures-B', 'fixtures-A', 'db-stop', 'scratch', 'release']);
+});
+
+test('slow client cannot claim a missing limit after the database window elapsed', async () => {
+  const f = instrument({ slowUserWindow: true });
+  const result = await run(f);
+  assert.equal(result.failureCode, 'R08B2_A_W3_WINDOW_PRECONDITION');
+  assert.equal(result.result, 'FAIL');
+  assert.equal(f.recovery.status(), 'RECONCILED');
+  assert.deepEqual(result.cleanupErrors, []);
+  const w = f.report.records.find((x) => x.name === 'USER_WINDOW').data;
+  assert.equal(w.batchVerified, true);
+  assert.equal(w.attempts.length, 5);
+  assert.ok(w.beforeSixth.attemptCount < 5);
+  assert.equal(w.afterSixth, null);
 });
 
 test('real adapter fails closed on mixed JVM switches or unreported formal identity drift', async () => {

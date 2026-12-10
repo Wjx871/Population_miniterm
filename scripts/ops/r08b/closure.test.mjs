@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { createOfflineRecoveryModel, RECOVERY_SCHEMA } from '../r08a/dual-recovery.mjs';
 import { VERSIONS } from '../r08a/r08-config.mjs';
 import { main } from '../verify-r08b-security-closure.mjs';
-import { createRateWindows, retryAfterMs } from './rate-windows.mjs';
+import { createRateWindows, retryAfterMs, verifyUserWindow } from './rate-windows.mjs';
 import { A_GROUPS, B_GROUPS, PHASES, createTimingSamples, runCampaign } from './campaign.mjs';
 import { ANALYZE, createSyntheticInference, syntheticJpeg } from './synthetic-inference.mjs';
 import { verifyAcceptedAbort, verifyIncompleteUpload } from './cancel-boundary.mjs';
@@ -37,6 +37,23 @@ test('late buckets set the natural deadline; a user 429 never increments user or
   assert.equal((await windows.wait('cooldown')).resumeAt, 128_800);
   assert.throws(() => retryAfterMs('1.5'), { code: 'R08B2_RETRY_AFTER_REQUIRED' });
   assert.equal(windows.snapshot(user).count, 0);
+});
+
+test('the database clock distinguishes a slow sixth probe from an in-window missing user limit', () => {
+  const clock = virtualClock();
+  const start = Date.parse('2026-01-01T00:00:00.000Z');
+  const sample = (fields = {}) => ({ dbNow: new Date(start + clock.now()).toISOString(), attemptCount: 5,
+    locked: false, remainingWindowMs: 240, ipAttemptCount: 5, ipLocked: false, ...fields });
+  const before = sample();
+  clock.advance(200);
+  assert.doesNotThrow(() => verifyUserWindow(before, sample({ locked: true, remainingWindowMs: 40 }), 429, 'RATE_LIMITED'));
+  assert.throws(() => verifyUserWindow(before, sample({ locked: true, ipAttemptCount: 6 }), 429, 'RATE_LIMITED'),
+    { code: 'R08B2_USER_LIMIT_ATTRIBUTION' });
+  assert.throws(() => verifyUserWindow(before, sample({ remainingWindowMs: 40 }), 422, 'NO_FACE'),
+    { code: 'R08B2_PRODUCTION_USER_RATE_LIMIT_MISSING' });
+  clock.advance(40);
+  assert.throws(() => verifyUserWindow(before, sample({ attemptCount: 1, remainingWindowMs: 60_000 }), 422, 'NO_FACE'),
+    { code: 'R08B2_A_W3_WINDOW_EXPIRED' });
 });
 
 function timingResponse(status, durationMs, traceId, data, errorCode = null) {
@@ -89,6 +106,18 @@ function scenario(clock, { rateKeyChanged = false, failAt, failChallenge = false
       if (track === 'A') return respond('FAPI-07', 422, 15, { errorCode: 'NO_FACE' }, 'NO_FACE');
       return group === 'ACTIVE_MATCH' ? respond('FAPI-07', 200, 10, successfulLoginData)
         : respond('FAPI-07', 401, 15, { errorCode: 'FACE_AUTH_FAILED' }, 'FACE_AUTH_FAILED');
+    },
+    async userWindow({ group, challenges }) {
+      assert.equal(phase, 'A-W3');
+      assert.equal(new Set(challenges).size, 6);
+      assert.ok(challenges.every((challenge) => issued.get(challenge) === 'ISSUED'));
+      assert.ok(!submitted.some((row) => row.phase === phase && row.group === group));
+      const results = [];
+      for (const challenge of challenges) {
+        const attempt = await this.login({ track: 'A', group, challenge });
+        results.push({ ...attempt, challengeStatus: issued.get(challenge) });
+      }
+      return results;
     },
     async logout(response) { assert.equal(response.body.data.token, successfulLoginData.token);
       return { status: 200, ...(unprovenLogout ? { transportError: 'UNKNOWN' } : {}) }; },

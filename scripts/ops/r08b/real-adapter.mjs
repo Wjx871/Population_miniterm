@@ -11,7 +11,7 @@ import { assertResourceBudget, assertSharedInstanceConfig, INFERENCE_IMAGE_ID, r
 import * as mysql from '../r08a/r08-mysql.mjs';
 import { A_GROUPS, B_GROUPS, PHASES, runCampaign } from './campaign.mjs';
 import { findNewPost, verifyAcceptedAbort, verifyIncompleteUpload } from './cancel-boundary.mjs';
-import { requireB2 } from './rate-windows.mjs';
+import { requireB2, verifyUserWindow } from './rate-windows.mjs';
 import { createSyntheticInference, syntheticJpeg } from './synthetic-inference.mjs';
 import { readWindowsDumpAudit } from './windows-dump-audit.mjs';
 
@@ -387,7 +387,22 @@ async function buildAdapter({ ops, runtime, scopeAll, db, dbConfig, recovery, re
     recovery.reconcile(op, { targetSchema: RECOVERY_SCHEMA, accessLog, readOnlyStateVerified: true, dbStateVerified: true });
     must(recovery.status() === 'RECONCILED', 'RECOVERY_MISSING');
   }
-  async function send(path, { jwt, json, form, write = false, status, code, fault, classify } = {}) {
+  function validateHttpOrigin(path, reply) {
+    const data = reply.value?.data;
+    must(!path.startsWith(FACE) && !path.startsWith(SELF) || reply.headers['cache-control'] === 'no-store', 'CACHE_POLICY');
+    must(reply.status < 400 || (!Object.hasOwn(data ?? {}, 'token') && !Object.hasOwn(reply.value ?? {}, 'token')), 'JWT_ON_FAILURE');
+  }
+  function logReceipt(path, writeMethod, summary, row) {
+    must(row.method === writeMethod && row.status === summary.status && UPSTREAMS.includes(row.upstream)
+      && /^\d+(?:\.\d+)?$/u.test(row.upstreamTime) && Number(row.upstreamStatus) === summary.status, 'HTTP_LOG_MISMATCH');
+    const measured = { ...rowTiming(row), endpoint: path === FACE + 'challenge' ? 'FAPI-06' : 'FAPI-07' };
+    observations.set(summary.traceId, measured);
+    runtime.record('HTTPS', { phase, status: summary.status, endpoint: Object.hasOwn(STEPS, path) ? STEPS[path] : 'READ',
+      durationMs: summary.durationMs, ...rowTiming(row), topKeys: summary.topKeys, dataKeys: summary.dataKeys });
+  }
+  async function send(path, { jwt, json, form, write = false, status, code, fault, classify, deferred } = {}) {
+    must(deferred === undefined || (phase === 'A-W3' && current.kind === 'A' && path === FACE + 'login'
+      && write === true && form && !jwt && Array.isArray(deferred)), 'DEFERRED_LOG_SCOPE');
     await ensureOwners();
     const body = form?.body ?? (json === undefined ? undefined : Buffer.from(JSON.stringify(json)));
     const headers = jwt ? { authorization: 'Bearer ' + jwt } : {};
@@ -396,6 +411,7 @@ async function buildAdapter({ ops, runtime, scopeAll, db, dbConfig, recovery, re
     const writeMethod = write ? 'POST' : method(form, json);
     const op = write ? operation(path) : null;
     if (op) headers['X-D1-Operation-Id'] = op;
+    const dispatchedAtUtc = deferred ? new Date().toISOString() : null;
     let reply;
     try { reply = await ops.probeHttps(current.front, { path, method: writeMethod, headers, body }); }
     catch (error) {
@@ -407,7 +423,30 @@ async function buildAdapter({ ops, runtime, scopeAll, db, dbConfig, recovery, re
     runtime.secret(data?.challengeId);
     const traceId = reply.headers['x-trace-id'];
     const summary = { status: reply.status, errorCode: data?.errorCode ?? null, durationMs: reply.durationMs, traceId,
-      body: reply.value, data, retryAfter: reply.headers['retry-after'] };
+      body: reply.value, data, retryAfter: reply.headers['retry-after'],
+      topKeys: responseKeys(reply.value, topKeys), dataKeys: responseKeys(data, dataKeys) };
+    if (deferred) {
+      // A definitive, scoped Java response over the already verified TLS listener
+      // can settle this single operation. Uncertain or malformed replies keep UNKNOWN.
+      deferred.push({ status: summary.status, dispatchedAtUtc, respondedAtUtc: new Date().toISOString(),
+        errorCode: summary.errorCode === NO_FACE || summary.errorCode === 'RATE_LIMITED'
+        ? summary.errorCode : null, durationMs: summary.durationMs, traceId,
+      topKeys: summary.topKeys, dataKeys: summary.dataKeys, settled: false });
+      must(TRACE.test(traceId ?? '') && !observations.has(traceId)
+        && deferred.filter((row) => row.traceId === traceId).length === 1, 'DEFERRED_TRACE');
+      validateHttpOrigin(path, reply);
+      must(!Object.hasOwn(data ?? {}, 'token') && !Object.hasOwn(reply.value ?? {}, 'token')
+        && reply.status !== 200, 'PRODUCTION_UNEXPECTED_JWT');
+      must((reply.status === 422 && summary.errorCode === NO_FACE) || (reply.status === 429 && summary.errorCode === 'RATE_LIMITED'),
+        'DEFERRED_UPSTREAM_RESPONSE');
+      must(eq(summary.topKeys, ['code', 'data', 'message', 'timestamp'])
+        && eq(summary.dataKeys, ['errorCode'])
+        && Object.keys(reply.value).length === 4 && Object.keys(data).length === 1, 'DEFERRED_RESPONSE_SHAPE');
+      recovery.bindTrace(op, traceId);
+      recovery.complete(op, { status: reply.status, value: reply.value });
+      deferred.at(-1).settled = true;
+      return summary;
+    }
     let obs;
     try {
       obs = await lookup(traceId);
@@ -419,17 +458,13 @@ async function buildAdapter({ ops, runtime, scopeAll, db, dbConfig, recovery, re
     }
     if (op) recovery.bindTrace(op, traceId);
     if (status !== undefined) checkHttp(reply, status, code);
-    must(!path.startsWith(FACE) && !path.startsWith(SELF) || reply.headers['cache-control'] === 'no-store', 'CACHE_POLICY');
-    must(reply.status < 400 || (!Object.hasOwn(data ?? {}, 'token') && !Object.hasOwn(reply.value ?? {}, 'token')), 'JWT_ON_FAILURE');
+    validateHttpOrigin(path, reply);
     if (op) {
       if (FINAL.has(reply.status)) recovery.complete(op, { status: reply.status, value: reply.value });
       else if (reply.status === 503 && fault && data?.errorCode === UNAVAILABLE) await reconcile(op, obs, fault);
       // For unexpected upstream/transport outcomes, preserve UNKNOWN for operator investigation.
     }
-    const measured = { ...rowTiming(obs.row), endpoint: path === FACE + 'challenge' ? 'FAPI-06' : 'FAPI-07' };
-    observations.set(traceId, measured);
-    runtime.record('HTTPS', { phase, status: reply.status, endpoint: Object.hasOwn(STEPS, path) ? STEPS[path] : 'READ',
-      durationMs: reply.durationMs, ...rowTiming(obs.row), topKeys: responseKeys(reply.value, topKeys), dataKeys: responseKeys(data, dataKeys) });
+    logReceipt(path, writeMethod, summary, obs.row);
     return summary;
   }
   const acct = (track, group) => fixtures.get(track).credentials(group);
@@ -460,7 +495,7 @@ async function buildAdapter({ ops, runtime, scopeAll, db, dbConfig, recovery, re
     must(data?.purpose === purpose && /^[A-Za-z0-9_-]{43}$/u.test(data.challengeId) && ['TURN_LEFT', 'TURN_RIGHT'].includes(data.action)
       && data.expiresAt > Date.now() && data.capturePolicy?.maxRequestBytes === 3_145_728
       && data.capturePolicy.maxFrameBytes === 204_800 && data.capturePolicy.maxFrames === 8, 'CHALLENGE_CONTRACT');
-    return { ...r, challenge: Object.freeze({ id: data.challengeId, group }), captureAction: data.action };
+    return { ...r, challenge: Object.freeze({ id: data.challengeId, group, expiresAt: data.expiresAt }), captureAction: data.action };
   }
   const state = (user) => ops.observeR08(db, { username: user });
   async function knownFault(user, idOfChallenge) {
@@ -584,19 +619,9 @@ async function buildAdapter({ ops, runtime, scopeAll, db, dbConfig, recovery, re
   async function login({ track, group, challenge, inWindowReplay }) {
     const user = username(track, group);
     const afault = phase === 'A-W2' && formal.status === 'exited';
-    const before = phase === 'A-W3' ? await rate([user]) : null;
     const upload = frameForm(ops, challenge.id, user, track === 'B' ? (group === 'ACTIVE_NONMATCH' ? 'B' : 'A') : undefined);
     const r = await send(FACE + 'login', { write: true, form: upload, classify: true,
       fault: afault ? await knownFault(user, challenge.id) : undefined });
-    if (r.status === 429 && before) {
-      const after = await rate([user]);
-      const ip = before.byScope.LOGIN_ATTEMPT_IP;
-      const bucket = before.byScope.LOGIN_ATTEMPT_USER;
-      const next = after.byScope.LOGIN_ATTEMPT_USER;
-      r.userBucketVerified = ip.attempts < 20 && ip.locked === 0 && eq(ip, after.byScope.LOGIN_ATTEMPT_IP)
-        && bucket.attempts === 5 && next.attempts === 5 && bucket.locked === 0 && next.locked === 1;
-      runtime.record('USER_THROTTLE', { group, before: before.byScope, after: after.byScope });
-    }
     if ([200, 401, 409, 422, 429, 503].includes(r.status)) {
       const observed = await ops.observeR08B2Challenge(db, challenge.id);
       r.challengeStatus = observed.status;
@@ -604,6 +629,69 @@ async function buildAdapter({ ops, runtime, scopeAll, db, dbConfig, recovery, re
       if (inWindowReplay) must(observed.unexpired === true, 'CHALLENGE_REPLAY_EXPIRED');
     }
     return r;
+  }
+  async function userWindow({ group, challenges }) {
+    must(phase === 'A-W3' && current.kind === 'A' && ['UNKNOWN', 'NOT_ENROLLED'].includes(group)
+      && challenges.length === 6 && new Set(challenges.map(({ id }) => id)).size === 6
+      && challenges.every((c) => c.group === group), 'A_W3_WINDOW_SCOPE');
+    const user = username('A', group);
+    const sample = () => ops.observeR08B2Attempt(db, { keyMaterial: sharedSecrets.rateLimitKey, username: user });
+    const marks = { beforeFirst: null, beforeSixth: null, afterSixth: null };
+    const deferred = [];
+    const completed = [];
+    let primary;
+    let batchVerified = false;
+    try {
+      marks.beforeFirst = await sample();
+      must(!marks.beforeFirst.locked && marks.beforeFirst.remainingWindowMs === 0, 'A_W3_PRIOR_WINDOW_OPEN');
+      for (const [index, challenge] of challenges.entries()) {
+        if (index === 5) {
+          marks.beforeSixth = await sample();
+          must(marks.beforeSixth.remainingWindowMs > 0 && marks.beforeSixth.attemptCount === 5
+            && !marks.beforeSixth.locked, 'A_W3_WINDOW_PRECONDITION');
+        }
+        must(Date.now() < challenge.expiresAt, 'A_W3_CHALLENGE_EXPIRED');
+        const reply = await send(FACE + 'login', { write: true, form: frameForm(ops, challenge.id, user), deferred });
+        completed.push(reply);
+        if (index === 5) {
+          marks.afterSixth = await sample();
+          verifyUserWindow(marks.beforeSixth, marks.afterSixth, reply.status, reply.errorCode);
+          reply.userBucketVerified = true;
+        } else must(reply.status === 422 && reply.errorCode === NO_FACE, 'A_W3_EARLY_LIMIT');
+      }
+    } catch (error) { primary = error; }
+    try {
+      const settled = deferred.filter((item) => item.settled);
+      if (settled.length) {
+        await ensureOwners();
+        let matched;
+        await ops.until(async () => {
+          const logged = rows(await rawAccess());
+          matched = settled.map(({ traceId }) => logged.filter((row) => row.traceId === traceId));
+          must(matched.every((found) => found.length <= 1), 'DUPLICATE_TRACE');
+          return matched.every((found) => found.length === 1);
+        }, 10_000, 'R08B2_DEFERRED_LOG_MISSING');
+        for (const [i, item] of settled.entries()) logReceipt(FACE + 'login', 'POST', item, matched[i][0]);
+        // Responses are serial; the single durable marker never represents multiple writes.
+        for (const [i, item] of settled.entries()) {
+          const dbChallenge = await ops.observeR08B2Challenge(db, challenges[i].id);
+          const expected = item.status === 429 ? 'ISSUED' : 'CONSUMED';
+          item.challengeStatus = dbChallenge.status;
+          must(dbChallenge.status === expected && (item.status !== 429 || dbChallenge.unexpired === true),
+            'A_W3_CHALLENGE_STATE');
+          completed[i].challengeStatus = dbChallenge.status;
+        }
+        batchVerified = true;
+      }
+    } catch (error) { primary ??= error; }
+    runtime.record('USER_WINDOW', { group, ...marks, batchVerified, attempts: deferred.map(
+      ({ status, errorCode, durationMs, challengeStatus, settled, dispatchedAtUtc, respondedAtUtc }, i) => ({
+        attempt: i + 1, status, errorCode, durationMs, challengeStatus, settled, dispatchedAtUtc, respondedAtUtc,
+        dbBefore: i === 0 ? marks.beforeFirst : i === 5 ? marks.beforeSixth : null,
+        dbAfter: i === 4 ? marks.beforeSixth : i === 5 ? marks.afterSixth : null,
+      })), failureCode: primary ? safeCode(primary) : null });
+    if (primary) throw primary;
+    return completed;
   }
   async function slowLogin(challenge) {
     const user = username('B', challenge.group);
@@ -704,7 +792,7 @@ async function buildAdapter({ ops, runtime, scopeAll, db, dbConfig, recovery, re
       return outcome;
     } finally { acceptance = undefined; slow = false; form.body.fill(0); }
   }
-  return { enter: onEnter, prepare: prepareTrack, checks, login,
+  return { enter: onEnter, prepare: prepareTrack, checks, login, userWindow,
     async challenge({ track, group }) {
       const r = await send(FACE + 'challenge', { write: true, classify: true, json: { username: username(track, group) } });
       return r.status === 200 ? checkedChallenge(r, 'LOGIN', group) : r;

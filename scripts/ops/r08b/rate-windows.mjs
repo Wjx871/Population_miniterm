@@ -6,6 +6,21 @@ export const WINDOW_MS = 60_000;
 export const COOLDOWN_MS = 60_000;
 export const SAFETY_MARGIN_MS = 2_000;
 export const requireB2 = (ok, code) => { if (!ok) throw Object.assign(new Error(code), { code }); };
+
+export function verifyUserWindow(before, after, status, errorCode) {
+  const elapsed = Date.parse(after?.dbNow ?? '') - Date.parse(before?.dbNow ?? '');
+  requireB2(Number.isFinite(elapsed) && elapsed >= 0, 'R08B2_A_W3_DATABASE_CLOCK');
+  requireB2(before.attemptCount === 5 && !before.locked && before.remainingWindowMs > 0
+    && before.ipAttemptCount < LIMITS.LOGIN_ATTEMPT_IP && !before.ipLocked,
+  'R08B2_A_W3_WINDOW_PRECONDITION');
+  if (status === 422 && errorCode === 'NO_FACE') {
+    // The actual database reservation happened between these two database observations.
+    requireB2(elapsed >= before.remainingWindowMs, 'R08B2_PRODUCTION_USER_RATE_LIMIT_MISSING');
+    throw Object.assign(new Error('R08B2_A_W3_WINDOW_EXPIRED'), { code: 'R08B2_A_W3_WINDOW_EXPIRED' });
+  }
+  requireB2(status === 429 && errorCode === 'RATE_LIMITED' && after.attemptCount === 5 && after.locked
+    && before.ipAttemptCount === after.ipAttemptCount && !after.ipLocked, 'R08B2_USER_LIMIT_ATTRIBUTION');
+}
 const bucketKey = ({ scope, subject }) => {
   requireB2(Object.hasOwn(LIMITS, scope) && typeof subject === 'string' && /^[a-zA-Z0-9_.:-]{1,64}$/u.test(subject),
     'R08B2_INVALID_BUCKET');
