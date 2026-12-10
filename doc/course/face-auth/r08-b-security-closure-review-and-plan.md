@@ -244,3 +244,59 @@ R08-B2.2 当前仍为 **`NOT_RUN / PENDING_WALKER_AUTHORIZATION`**。正式进�
 | **张蕊（前端主责）** | `CP-41`、`CP-43`（前端侧）、`CP-44`（两人演练） | 1. 基于冻结交付分支 [`p2-d3-backend-handoff`](p2-d-backend-handoff.md)（`5ef2a86c`）与 `face-mock` 完成正式 Vue 页面开发及 M01–M14 对账；<br>2. 实现 [`frontend/src/api/request.js`](../../../frontend/src/api/request.js) 公开/受保护路由 401 精确分流（`FAPI-07` `401 FACE_AUTH_FAILED` 不清已有密码会话）；<br>3. 接入仓库可复用采集核心 [`frontend/src/modules/face-capture/index.js`](../../../frontend/src/modules/face-capture/index.js)，严格读取服务端 `capturePolicy`，落实取消/过期/切后台/卸载时的相机 `track`、Worker、Canvas、ObjectURL 释放与零持久存储；<br>4. 与 walker 书面共同确认接口 `v1.1` 采集语义草案是否冻结，以及正式页面的“结果未确认”锁、刷新核对和密码回退交互。 | 正式 Vue 页面在 `face-mock` 通过 M01–M14；DevTools 核实零外联、零持久原图残留；具备参与 R07-B/CP-44 两人联合演练条件。 |
 | **walker（后端主责）** | `CP-33`、`CP-40`、`CP-43`、`CP-44`、`CP-04/11/12/32/50` | 1. 结合小 g 对本修订方案（R08-B1.1）的复核结论，择机授权 §5.1 最小测试层补齐（`T1–T4`）及 §5.2 R08-B2 实机补验；<br>2. 协调客户端引导资产（MediaPipe `0.10.35` + `face_landmarker.task`）课程网络自托管/分发准入审批；<br>3. 若推进真实多主体评测与正式模型动态向量不落盘观察（`CP-04/11/12/32/43/50`），按 [`p2-b-sample-governance-plan.md`](p2-b-sample-governance-plan.md) 落实校方/伦理/志愿者知情同意及合规部署路径；<br>4. 配合张蕊在隔离 HTTPS 环境完成 `CP-40`、`CP-41`、`CP-43`（含浏览器）与 `CP-44` 两人演练。 | 获批后逐步推进；每项补验均须经独立复核与小 g 裁定，不自行跳级。 |
 | **赵书亚 / 王家兴（团队共享与总集成，非当前阻塞项）** | `CP-43`（目标库运维）、`CP-44`（路由协调）、`CP-52`、`CP-53` | 1. 仅在最终合入团队共享库/共享分支阶段：与赵书亚复核 `V4_022_face_auth_core.sql` 迁移占号与共享库执行授权，并落地 §3.3 SOP-43-A（`ROW` binlog / 备份 / 撤销重放）与 §3.4 SOP-43-B（密钥退役）团队责任分工；<br>2. 与知识库组核对最终 Nginx 共用路由、端口及迁移编号零冲突；<br>3. 由王家兴确认最终个人集成分支合并窗口、清洁部署复现验收与团队联合演示安排。 | 未经 walker 明确授权，任何 Agent 仍严禁写入 `main`、团队基线、共享集成分支或团队共享库。 |
+
+---
+
+## 7. R08-B2.2 冻结实机验收记录（2026-12-10，未通过）
+
+本节追加实机执行结果，保留上文送审时的状态与计划。执行分支 `personal/walker/face-auth/r08-b-security-closure`，执行基线 `4455db052dc76f78cff14a11f2ff9a2bbea5f940`。本轮正式 CP 仍为 **15/28 PASS**，既有 Gate 裁定不变。
+
+### 7.1 唯一执行、预检与脱敏回执
+
+- 只读预检通过：本地 HEAD 与授权远端一致，暂存区空，工作区仅有三项既有保留项；八条受保护分支与任务单给定值一致；指定八端口零监听。D2 与 R08 代理恢复标记为 `RECONCILED`，R08 阶段 A 标记为 `COMPLETED`。
+- 经固定 Ed25519 主机指纹校验的 Tailscale SSH 可达；目标正式容器初始为 `exited`（退出码 0、重启 0），固定镜像一致，8870/18443 空闲；`MemAvailable=3,370,568 KiB`，`SwapTotal=0`。
+- 只执行一次 `node scripts/ops/verify-r08b-security-closure.mjs --run-r08-b2`；CLI 退出 **1**，`result=FAIL`、`evidenceLevel=LIVE_NOT_PASSED`、`failureCode=R08B2_UNEXPECTED_RESPONSE`、`cleanupErrors=[]`。授权变量均在 `finally` 中清除，无重跑。
+- 运行时间 `2026-12-10T12:46:43.640Z` 至 `2026-12-10T12:59:21.514Z`。仓外原始回执文件名 `r08b2-aae74ce2c2536928.json`，**109,929 B**，SHA-256 `fdea2614a7530c6bdf781f3b1c7dd06631574ece57765926f9a39c98a4e5e1fe`，与 CLI 一致。只归档本脱敏摘要；JWT、Bearer 值、私钥、凭据字段值和图像格式扫描 0 命中。
+- MySQL 8.4.8：只使用 `face_d2_app_r08`；九张 InnoDB 表、活动模板唯一索引、挑战 CHECK 与 UTC 撤销水位 `READY` 已核验。两 JVM 经独立 `D2-HARNESS-V1` 证明，主库耐久撤销模式 `DURABLE_DB_REQUIRED`、Redis 关闭、Hikari 池各 12 槽。通过双 UDS 访问正式模型线，未启用摄像头或使用真人样本。
+
+### 7.2 逐阶段结果与首个失败点
+
+| 阶段 | 状态 | 实测结果或未运行原因 |
+| --- | --- | --- |
+| A-Pre | PASS | 正式模型线、隔离数据与双 JVM 身份准入通过。 |
+| A-W1 | PASS | 12 次挑战签发 `200`，12 次无脸提交 `422 NO_FACE`；6 次仍在有效期内的已消费挑战重放均 `409 CHALLENGE_INVALID`。 |
+| A-W2 | PASS | 10 次挑战签发 `200`；6 次正式模型 `422 NO_FACE`，正式容器停机期 3 次 `503 FACE_SERVICE_UNAVAILABLE`，恢复后 1 次 `422 NO_FACE`。CP-44-1 对照见下。 |
+| A-W3 | FAIL | 第一组 `UNKNOWN` 的 6 次挑战均 `200`。前 5 次提交通过视觉拒绝断言，第 6 次实测 HTTP `422`，预期 `429 RATE_LIMITED`。未取得 `Retry-After`、限频归因或被限挑战保持 `ISSUED` 的证据，立即中止。第二组与第三账号 IP 反证未运行。 |
+| A-W4 | NOT_RUN | 未进入自然解封验证。 |
+| S2 | NOT_RUN | 未进入双节点同步关闭态（44-2）。 |
+| B-Pre | NOT_RUN | 未启动合成替身或建立本阶段夹具。 |
+| B-W0 | NOT_RUN | 未运行 8 组预热。 |
+| B-W1 | NOT_RUN | 未采样。 |
+| B-W2 | NOT_RUN | 未采样。 |
+| B-W3 | NOT_RUN | 未采样。 |
+| B-W4 | NOT_RUN | 未采样。 |
+| B-W5 | NOT_RUN | 未采样。 |
+| B-W6 | NOT_RUN | 未执行慢替身超时与两类取消（44-3）。 |
+
+失败回执以 `CAMPAIGN.COMPLETE/STOP` 还原阶段状态。CP-33 的 33-A 正式样本 18 个（两种随机动作各 9 个），窗口末等待分别约 62,002 和 62,004 ms；这两次等待证明了**窗间**调度，不能证明 A-W3 六次请求都落在同一个数据库自然窗口。早停前未录到最终公共失败审计汇总。33-B 无 8 组 × 10 次样本、无分层时序统计、无正向合成登录登出证据；不以空统计或既有离线数据补位。
+
+定位：[campaign.mjs:365](../../../scripts/ops/r08b/campaign.mjs#L365) 假定同组串行提交的第六次仍在同一 60 秒 USER 窗口；[real-adapter.mjs:390](../../../scripts/ops/r08b/real-adapter.mjs#L390) 与 [real-adapter.mjs:584](../../../scripts/ops/r08b/real-adapter.mjs#L584) 的身份、远端日志与库观测开销未计入单条 HTTPS 耗时；[FaceRateLimitService.java:95](../../../src/main/java/com/wjx871/population/faceauth/ratelimit/FaceRateLimitService.java#L95) 按数据库时间判窗，过期会重开桶。**窗内超时是待验证假设**：回执没有逐次数据库时钟、桶期限和尝试数，无法证明第六次实际仍在原窗口，也不能据此判定正式限频缺陷。最小建议是先在测试适配器记录逐次脱敏桶计数、数据库时钟、窗尾余量及实际错误码，客户端控时测试覆盖慢探针跨窗，再由复核方决定如何缩短窗内执行路径；不更改生产阈值、重试或清空桶。本轮未改执行工具。
+
+### 7.3 CP-43 / CP-44 实测范围
+
+- **CP-43 转储**：两台 JVM 回执均为 `jvmHeapDumpDisabled=true`。Nginx master 和两 worker、Python Uvicorn 的 core 软/硬上限均 `unlimited`，`Dumpable=UNAVAILABLE`；宿主 `core_pattern` 管道指向 Apport，服务 active，`suid_dumpable=2`；两个转储目录在观察点均为 0 条目。Windows 只读观测：一个 pagefile，分配 12,800 MiB、当时使用 78 MiB；WER LocalDumps 存在，12 个应用项，未识别顶层 DumpType。零观察条目不等于无转储风险；目标环境仍需评估和硬化。
+- **CP-43 存储**：两次正式 Python 审计均 `docker diff=0`、`/tmp=0`、敏感日志命中 0。早停走清场路径，回执无 `STAGE_STORAGE`；本轮没有可用的 Linux Nginx `inotify`、运行期可写层增量或 Java Servlet spills 最终采样，不将资源已清空当作不落盘证明。超时、两类取消、浏览器保留与备份/密钥 SOP 未验证。
+- **CP-44-1**：正式容器受控停启，SSH 隧道 PID 前后相同；停机期间 3 次面部路径 `503`，密码登录、当前会话、允许的 RBAC、本人状态、幂等撤销、登出通过，越权审批返回 `403`，登出后旧 JWT 探针被拒；恢复四探针 `[401,404,200,200]`，正式模型恢复无脸 `422`。本人撤销对象原为 `NOT_ENROLLED`，没有有效模板撤销的新增证据。**44-2 / 44-3：NOT_RUN**。恢复标记已回到 `RECONCILED`，没有遗留待确认写入；不把这一结果当成 44-3 的已受理取消恢复证据。
+
+### 7.4 清场复核
+
+| 项目 | 实测结果 |
+| --- | --- |
+| 1. Azure 正式容器 | 独立只读复核：`Exited (0)`、PID 0、重启 0、8870 无监听。5/5 固定资产大小/权限/SHA-256 一致；`docker diff=0`，运行期 `/tmp=0` 和脱敏日志 0 命中见两次正式审计，停机后复扫日志格式仍 0 命中。 |
+| 2. Azure 隔离资源 | 回执 `cleanupErrors=[]`，`foreignAfter==foreignBefore`（容器、网络、卷、镜像、监听摘要逐项一致）；独立复测 R08 标签容器、网络、卷、UDS 运行目录均 0，18443 释放、Swap 0；未关停或改配 VM。 |
+| 3. 本机进程与端口 | 收尾后 13 个已观察的归属 PID 均不存在；八个指定端口加动态 3336/4910/9816 均零监听。两 JVM、SSH 隧道及隔离 MySQL 已退出；合成替身未启动。 |
+| 4. 数据库与恢复 | 原 D2 摘要不变；R08 当轮夹具按归属清场，`ACTIVE=0`，停库前会话与 InnoDB 事务均 0；未清理限频表。两份业务恢复标记 `RECONCILED`，阶段 A 标记 `COMPLETED`。 |
+| 5. 证书与仓外回执 | 活动锁与 scratch（含仓外临时证书工作目录）均已释放；原始回执完整保留，字节数、散列及脱敏扫描见 §7.1。 |
+| 6. Git 与保护路径 | 归档前保护路径和暂存区无差异；既有本地保留项仍在。本轮只追加本节，八条受保护远端分支不在写入范围；发布后另行核对远端引用。 |
+
+待小 g 独立核查 A-W3 首个失败、限频窗口假设与测试工具最小调整；不在本次未通过回执基础上放行 CP/Gate，也不自动补跑。
