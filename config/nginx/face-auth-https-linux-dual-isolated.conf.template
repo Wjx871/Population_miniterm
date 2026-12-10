@@ -1,0 +1,207 @@
+# R07-A3 isolated Linux container; use only with its dedicated network and mounts.
+worker_processes @@WORKER_PROCESSES@@;
+pid /run/r07a3/runtime/nginx.pid;
+
+# Request-related error messages can contain the raw request line.
+# Keep only emergency diagnostics; use the allowlisted access log for requests.
+error_log /run/r07a3/logs/error.log emerg;
+
+events {
+    worker_connections 256;
+}
+
+http {
+    map $request_method $logged_method {
+        default OTHER;
+        GET GET;
+        HEAD HEAD;
+        POST POST;
+        PUT PUT;
+        PATCH PATCH;
+        DELETE DELETE;
+        OPTIONS OPTIONS;
+    }
+
+    log_format isolated escape=json '{"time":"$time_iso8601","method":"$logged_method",'
+        '"status":$status,"requestTime":$request_time,"traceId":"$request_id",'
+        '"upstream":"$upstream_addr","upstreamStatus":"$upstream_status",'
+        '"upstreamTime":"$upstream_response_time"}';
+    access_log /run/r07a3/logs/access.log isolated;
+    server_tokens off;
+
+    # nginx also initializes the paths for unused upstream modules at startup.
+    client_body_temp_path /run/r07a3/temp/client;
+    proxy_temp_path /run/r07a3/temp/proxy;
+    fastcgi_temp_path /run/r07a3/temp/fastcgi;
+    uwsgi_temp_path /run/r07a3/temp/uwsgi;
+    scgi_temp_path /run/r07a3/temp/scgi;
+
+    upstream face_backend {
+        server @@UPSTREAM_1@@ max_fails=0;
+        server @@UPSTREAM_2@@ max_fails=0 backup;
+    }
+
+    server {
+        listen 0.0.0.0:@@HTTPS_PORT@@ ssl;
+        server_name localhost;
+        ssl_certificate /etc/r07a3/tls/server.crt;
+        ssl_certificate_key /etc/r07a3/tls/server.key;
+        ssl_protocols TLSv1.2 TLSv1.3;
+
+        merge_slashes on;
+        client_max_body_size 10m;
+        client_header_timeout 15s;
+        client_body_timeout 30s;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header Forwarded "";
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Trace-Id $request_id;
+        proxy_hide_header X-Trace-Id;
+        proxy_hide_header Cache-Control;
+        proxy_ignore_headers X-Accel-Redirect X-Accel-Buffering;
+        proxy_redirect off;
+        proxy_connect_timeout 2s;
+        proxy_send_timeout 60s;
+        proxy_read_timeout 95s;
+        proxy_next_upstream off;
+
+        set $face_allow "";
+        add_header Allow $face_allow always;
+        add_header Cache-Control "no-store" always;
+        add_header X-Trace-Id $request_id always;
+
+        # Linux exact locations match the normalized path and reject case variants.
+        # An explicit upstream URI sends the same canonical path even when the
+        # inbound spelling was normalized.
+        # The face read timeout is 10s between upstream reads. It leaves room
+        # for Java around its 1.5s inference connect and 5s read budgets.
+        location = /api/me/face/status {
+            if ($uri !~ ^/api/me/face/status$) { return 404; }
+            if ($request_method !~ ^(?:GET|HEAD)$) {
+                set $face_allow "GET, HEAD";
+                return 405;
+            }
+            proxy_request_buffering off;
+            proxy_buffering off;
+            proxy_send_timeout 12s;
+            proxy_read_timeout 10s;
+            proxy_pass http://face_backend/api/me/face/status;
+        }
+
+        location = /api/me/face/reauth {
+            if ($uri !~ ^/api/me/face/reauth$) { return 404; }
+            if ($request_method != POST) {
+                set $face_allow POST;
+                return 405;
+            }
+            proxy_request_buffering off;
+            proxy_buffering off;
+            proxy_send_timeout 12s;
+            proxy_read_timeout 10s;
+            proxy_pass http://face_backend/api/me/face/reauth;
+        }
+
+        location = /api/me/face/enroll {
+            if ($uri !~ ^/api/me/face/enroll$) { return 404; }
+            if ($request_method != POST) {
+                set $face_allow POST;
+                return 405;
+            }
+            client_max_body_size 3m;
+            client_body_buffer_size 3m;
+            proxy_request_buffering off;
+            proxy_buffering off;
+            proxy_send_timeout 12s;
+            proxy_read_timeout 10s;
+            proxy_pass http://face_backend/api/me/face/enroll;
+        }
+
+        location = /api/me/face/template/update {
+            if ($uri !~ ^/api/me/face/template/update$) { return 404; }
+            if ($request_method != POST) {
+                set $face_allow POST;
+                return 405;
+            }
+            client_max_body_size 3m;
+            client_body_buffer_size 3m;
+            proxy_request_buffering off;
+            proxy_buffering off;
+            proxy_send_timeout 12s;
+            proxy_read_timeout 10s;
+            proxy_pass http://face_backend/api/me/face/template/update;
+        }
+
+        location = /api/me/face/revoke {
+            if ($uri !~ ^/api/me/face/revoke$) { return 404; }
+            if ($request_method != POST) {
+                set $face_allow POST;
+                return 405;
+            }
+            proxy_request_buffering off;
+            proxy_buffering off;
+            proxy_send_timeout 12s;
+            proxy_read_timeout 10s;
+            proxy_pass http://face_backend/api/me/face/revoke;
+        }
+
+        location = /api/auth/face/challenge {
+            if ($uri !~ ^/api/auth/face/challenge$) { return 404; }
+            if ($request_method != POST) {
+                set $face_allow POST;
+                return 405;
+            }
+            proxy_request_buffering off;
+            proxy_buffering off;
+            proxy_send_timeout 12s;
+            proxy_read_timeout 10s;
+            proxy_pass http://face_backend/api/auth/face/challenge;
+        }
+
+        location = /api/auth/face/login {
+            if ($uri !~ ^/api/auth/face/login$) { return 404; }
+            if ($request_method != POST) {
+                set $face_allow POST;
+                return 405;
+            }
+            client_max_body_size 3m;
+            client_body_buffer_size 3m;
+            proxy_request_buffering off;
+            proxy_buffering off;
+            proxy_send_timeout 12s;
+            proxy_read_timeout 10s;
+            proxy_pass http://face_backend/api/auth/face/login;
+        }
+
+        # Prevent variants from falling back to the general 10 MiB policy.
+        location ~* "^/api(?:;[^/]*)?/(?:me|auth)(?:;[^/]*)?/face(?:[;/]|$)" {
+            return 404;
+        }
+
+        location ~* "^(?:/api(?:;[^/]*)?)?/(?:internal|diag(?:nostics?)?|actuator)(?:[;/]|$)" {
+            return 404;
+        }
+
+        location /api/ {
+            if ($uri !~ ^/api/) { return 404; }
+            # A named redirect preserves the original method and request body.
+            error_page 418 = @api_mutation;
+            if ($request_method !~ ^(?:GET|HEAD)$) { return 418; }
+            proxy_pass http://face_backend;
+            proxy_next_upstream error timeout invalid_header http_502 http_503 http_504;
+            proxy_next_upstream_tries 2;
+            proxy_next_upstream_timeout 5s;
+        }
+
+        location @api_mutation {
+            proxy_pass http://face_backend;
+        }
+
+        location / {
+            return 404;
+        }
+    }
+}
