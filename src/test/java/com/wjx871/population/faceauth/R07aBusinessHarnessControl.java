@@ -8,6 +8,7 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.ObjectReader;
+import com.zaxxer.hikari.HikariDataSource;
 import jakarta.servlet.MultipartConfigElement;
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -97,11 +98,35 @@ final class R07aBusinessHarnessControl implements AutoCloseable {
     }
 
     void serveReadOnly(BufferedReader input, PrintStream output) throws IOException {
+        serveReadOnly(input, output, null);
+    }
+
+    void serveReadOnly(BufferedReader input, PrintStream output, HikariDataSource primary) throws IOException {
+        serveReadOnly(input, output, this, primary);
+    }
+
+    static void servePoolOnly(BufferedReader input, PrintStream output, HikariDataSource primary) throws IOException {
+        serveReadOnly(input, output, null, primary);
+    }
+
+    private static void serveReadOnly(BufferedReader input, PrintStream output,
+            R07aBusinessHarnessControl spills, HikariDataSource primary) throws IOException {
         serve(input, output, READ_ONLY_COMMANDS, command -> {
             if (!command.isObject() || !command.path("op").isTextual()) return REJECTED_CONTROL;
-            if (!"spills".equals(command.path("op").textValue())) return UNKNOWN_CONTROL;
-            return command.size() == 1 ? spills() : REJECTED_CONTROL;
+            return switch (command.path("op").textValue()) {
+                case "spills" -> spills == null ? UNKNOWN_CONTROL : command.size() == 1 ? spills.spills() : REJECTED_CONTROL;
+                case "pool" -> primary == null ? UNKNOWN_CONTROL : command.size() == 1 ? pool(primary) : REJECTED_CONTROL;
+                default -> UNKNOWN_CONTROL;
+            };
         });
+    }
+
+    private static Map<String, ?> pool(HikariDataSource primary) {
+        var metrics = primary.getHikariPoolMXBean();
+        if (metrics == null) return REJECTED_CONTROL;
+        return Map.of("ok", true, "active", metrics.getActiveConnections(), "idle", metrics.getIdleConnections(),
+                "pending", metrics.getThreadsAwaitingConnection(), "total", metrics.getTotalConnections(),
+                "max", primary.getMaximumPoolSize());
     }
 
     private static void serve(BufferedReader input, PrintStream output, ObjectReader reader,

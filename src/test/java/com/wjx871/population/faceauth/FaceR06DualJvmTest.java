@@ -63,7 +63,7 @@ import org.springframework.jdbc.datasource.init.ScriptUtils;
 
 /** Real servlet HTTP in two application processes; H2 and a synthetic inference endpoint are test fixtures. */
 class FaceR06DualJvmTest {
-    private static final String LOOPBACK = "127.0.0.1";
+    static final String LOOPBACK = "127.0.0.1";
     private static final String DURABLE_MODE = "DURABLE_DB_REQUIRED";
     private static final String CHALLENGE = "/api/auth/face/challenge";
     private static final String FACE_LOGIN = "/api/auth/face/login";
@@ -72,12 +72,12 @@ class FaceR06DualJvmTest {
     private static final String MODEL = "r06-fixture-model";
     private static final String PREPROCESS = "r06-fixture-preprocess";
     private static final String POLICY = "r06-fixture-policy";
-    private static final String NODE_ID = "(?:r06|p1)-[0-9a-f]{32}-[AB]";
+    private static final String NODE_ID = "(?:r06|p1|r08)-[0-9a-f]{32}-[AB]";
     private static final Pattern DB_URL = Pattern.compile(
             "jdbc:h2:tcp://127\\.0\\.0\\.1:([1-9][0-9]{0,4})/mem:r06_[0-9a-f]{32};IFEXISTS=TRUE");
     private static final Pattern HTTP_ORIGIN = Pattern.compile("http://127\\.0\\.0\\.1:[1-9][0-9]{0,4}");
-    private static final ObjectMapper JSON = new ObjectMapper();
-    private static final HttpClient HTTP = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3))
+    static final ObjectMapper JSON = new ObjectMapper();
+    static final HttpClient HTTP = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3))
             .proxy(ProxySelector.of(null)).version(HttpClient.Version.HTTP_1_1).build();
 
     @Test
@@ -241,7 +241,7 @@ class FaceR06DualJvmTest {
         }, pool);
     }
 
-    private static String challengeState(JdbcTemplate db, String id) throws Exception {
+    static String challengeState(JdbcTemplate db, String id) throws Exception {
         byte[] digest = MessageDigest.getInstance("SHA-256").digest(id.getBytes(StandardCharsets.UTF_8));
         return db.queryForObject("SELECT status FROM face_challenge WHERE challenge_id_hash=?", String.class, digest);
     }
@@ -251,7 +251,7 @@ class FaceR06DualJvmTest {
                 Integer.class, user.id());
     }
 
-    private static void assertHealthy(Node node) throws Exception {
+    static void assertHealthy(Node node) throws Exception {
         var health = expect(node.get("/api/health", null), 200);
         assertEquals("UP", health.path("database").asText());
         assertEquals("DISABLED", health.path("redisStatus").asText());
@@ -259,37 +259,37 @@ class FaceR06DualJvmTest {
         assertEquals("DB_PRIMARY_UP", health.path("revocationStoreStatus").asText());
     }
 
-    private static String issue(Node node, String username) throws Exception {
+    static String issue(Node node, String username) throws Exception {
         return challengeId(expect(node.postJson(CHALLENGE, null, Map.of("username", username)), 200));
     }
 
-    private static String challengeId(JsonNode data) {
+    static String challengeId(JsonNode data) {
         String id = data.path("challengeId").asText();
         assertTrue(id.matches("[A-Za-z0-9_-]{43}"), "fixture challenge ID is present in its expected format");
         return id;
     }
 
-    private static String token(Reply reply) {
+    static String token(Reply reply) {
         String jwt = expect(reply, 200).path("token").asText();
         assertTrue(jwt.split("\\.", -1).length == 3 && jwt.length() > 30, "fixture JWT is present");
         return jwt;
     }
 
-    private static JsonNode expect(Reply reply, int expected) {
+    static JsonNode expect(Reply reply, int expected) {
         assertEquals(expected, reply.status, reply.node + " " + reply.path + " HTTP status"
                 + " (face error: " + reply.safeErrorCode() + ")");
         assertEquals(expected, reply.body.path("code").asInt());
         return reply.body.path("data");
     }
 
-    private static JsonNode expectError(Reply reply, int expected, String code) {
+    static JsonNode expectError(Reply reply, int expected, String code) {
         var data = expect(reply, expected);
         assertEquals(code, reply.safeErrorCode());
         assertFalse(data.has("token") || data.has("user"), "failure must not include a JWT or user");
         return data;
     }
 
-    private static String secret() {
+    static String secret() {
         byte[] bytes = new byte[32];
         new SecureRandom().nextBytes(bytes);
         return Base64.getEncoder().encodeToString(bytes);
@@ -314,7 +314,7 @@ class FaceR06DualJvmTest {
         @Override public String toString() { return "ScenarioUser[redacted]"; }
     }
 
-    private record NodeDatabase(String url, String username, String password,
+    record NodeDatabase(String url, String username, String password,
                                 FaceP1MySql84TestDb.Settings mysqlSettings) {
         NodeDatabase(String url, String username, String password) {
             this(url, username, password, null);
@@ -327,7 +327,7 @@ class FaceR06DualJvmTest {
         @Override public String toString() { return "NodeDatabase[redacted]"; }
     }
 
-    private record Reply(String node, String path, int status, String retryAfter, JsonNode body) {
+    record Reply(String node, String path, int status, String retryAfter, JsonNode body) {
         String safeErrorCode() {
             String code = body.path("data").path("errorCode").asText("<none>");
             return code.matches("[A-Z_]{2,40}") ? code : "<none>";
@@ -340,7 +340,7 @@ class FaceR06DualJvmTest {
      * Use an isolated H2 class loader because H2 reads h2.bindAddress once at class initialization;
      * the main test loader may have started a different H2 fixture earlier in a full test run.
      */
-    private static final class SharedH2 implements AutoCloseable {
+    static final class SharedH2 implements AutoCloseable {
         private final String name;
         private URLClassLoader loader;
         private Class<?> driverType;
@@ -389,6 +389,8 @@ class FaceR06DualJvmTest {
 
         String url() { return "jdbc:h2:tcp://" + LOOPBACK + ":" + port + "/mem:" + name + ";IFEXISTS=TRUE"; }
 
+        int port() { return port; }
+
         JdbcTemplate db() { return new JdbcTemplate(new SingleConnectionDataSource(client, true)); }
 
         @Override public void close() throws Exception {
@@ -432,12 +434,12 @@ class FaceR06DualJvmTest {
         return match.matches() && tcpPort(match.group(1)) != 0;
     }
 
-    private static int tcpPort(String number) {
+    static int tcpPort(String number) {
         int port = Integer.parseInt(number);
         return port > 0 && port <= 65535 ? port : 0;
     }
 
-    private static final class Node implements AutoCloseable {
+    static class Node implements AutoCloseable {
         private static final Pattern READY = Pattern.compile("DUAL_JVM_READY (" + NODE_ID + ") ([0-9]+) (\\d+)");
         private static final Pattern FAILED = Pattern.compile("DUAL_JVM_STARTUP_FAILED [A-Za-z0-9. ]{1,220}");
         private final String id;
@@ -449,21 +451,10 @@ class FaceR06DualJvmTest {
         Node(String id) { this.id = id; }
 
         void start(NodeDatabase database, int inferencePort, FixtureKeys keys) throws IOException {
-            String executable = System.getProperty("os.name").startsWith("Windows") ? "java.exe" : "java";
-            var java = Path.of(System.getProperty("java.home"), "bin", executable);
-            String classpath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
-            var builder = new ProcessBuilder(java.toString(), "-Djdk.httpclient.disableRetryConnect=true",
-                    "-Xmx384m", "-cp", classpath, NodeMain.class.getName(), id, database.url(),
-                    Integer.toString(inferencePort), Path.of("target").toAbsolutePath().toString()).redirectErrorStream(true);
-            // Untrusted inherited Spring config, DB/Redis settings and Java option injection have no place here.
-            builder.environment().keySet().removeIf(name -> !List.of("SYSTEMROOT", "WINDIR", "TEMP", "TMP")
-                    .contains(name.toUpperCase(Locale.ROOT)));
+            var builder = child(NodeMain.class, false, id, database.url(), Integer.toString(inferencePort),
+                    Path.of("target").toAbsolutePath().toString());
             // Durable revocation auditing resolves the instance identity through S2TraceContext.
             builder.environment().put("INSTANCE_ID", id);
-            process = builder.start();
-            drain = new Thread(this::readMarkers, id + "-stdout");
-            drain.setDaemon(true);
-            drain.start();
             String databaseInput = String.join("\n", database.username(), database.password(), "");
             var mysql = database.mysqlSettings();
             if (mysql != null) {
@@ -471,7 +462,29 @@ class FaceR06DualJvmTest {
                         mysql.expectedDatadir() == null ? "" : mysql.expectedDatadir(), "");
             }
             String keyInput = String.join("\n", keys.jwt(), keys.template(), keys.rateLimit(), keys.inference(), "");
-            process.getOutputStream().write((databaseInput + keyInput).getBytes(StandardCharsets.UTF_8));
+            launch(builder, (databaseInput + keyInput + additionalStdin()).getBytes(StandardCharsets.UTF_8));
+        }
+
+        static ProcessBuilder child(Class<?> main, boolean mysqlOptIn, String... args) {
+            String executable = System.getProperty("os.name").startsWith("Windows") ? "java.exe" : "java";
+            var java = Path.of(System.getProperty("java.home"), "bin", executable);
+            String classpath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
+            var builder = new ProcessBuilder(java.toString(), "-Djdk.httpclient.disableRetryConnect=true",
+                    "-Xmx384m", "-cp", classpath, main.getName()).redirectErrorStream(true);
+            if (mysqlOptIn) builder.command().add(2, "-Dface.r08.mysql84.required=true");
+            builder.command().addAll(List.of(args));
+            // Untrusted inherited Spring configuration and Java option injection have no place here.
+            builder.environment().keySet().removeIf(name -> !List.of("SYSTEMROOT", "WINDIR", "TEMP", "TMP")
+                    .contains(name.toUpperCase(Locale.ROOT)));
+            return builder;
+        }
+
+        void launch(ProcessBuilder builder, byte[] input) throws IOException {
+            process = builder.start();
+            drain = new Thread(this::readMarkers, id + "-stdout");
+            drain.setDaemon(true);
+            drain.start();
+            process.getOutputStream().write(input);
             process.getOutputStream().flush();
         }
 
@@ -481,6 +494,27 @@ class FaceR06DualJvmTest {
         }
 
         long pid() { return process.pid(); }
+
+        int port() { return port; }
+
+        String id() { return id; }
+
+        String additionalStdin() { return ""; }
+
+        HttpRequest.Builder instrument(HttpRequest.Builder request, boolean writes) { return request; }
+
+        void additionalMarker(String line) { }
+
+        boolean alive() { return process.isAlive(); }
+
+        void publishPort(int port) { bound.complete(port); }
+
+        void startupFailed(String safeCode) { bound.completeExceptionally(new IllegalStateException(id + " " + safeCode)); }
+
+        void sendLine(String line) throws IOException {
+            process.getOutputStream().write((line + "\n").getBytes(StandardCharsets.UTF_8));
+            process.getOutputStream().flush();
+        }
 
         private void readMarkers() {
             try (var output = new BufferedReader(new InputStreamReader(process.getInputStream(),
@@ -493,6 +527,8 @@ class FaceR06DualJvmTest {
                         if (published != 0) bound.complete(published);
                     } else if (FAILED.matcher(line).matches()) {
                         bound.completeExceptionally(new IllegalStateException(id + " " + line));
+                    } else {
+                        additionalMarker(line);
                     }
                 }
             } catch (IOException ignored) {
@@ -532,7 +568,7 @@ class FaceR06DualJvmTest {
             if (jwt != null) request.header("Authorization", "Bearer " + jwt);
             if (body == null) request.GET();
             else request.header("Content-Type", contentType).POST(HttpRequest.BodyPublishers.ofByteArray(body));
-            var response = HTTP.send(request.build(), HttpResponse.BodyHandlers.ofByteArray());
+            var response = HTTP.send(instrument(request, body != null).build(), HttpResponse.BodyHandlers.ofByteArray());
             return new Reply(id, path, response.statusCode(), response.headers().firstValue("Retry-After").orElse(""),
                     JSON.readTree(response.body()));
         }
@@ -597,6 +633,10 @@ class FaceR06DualJvmTest {
                     driver = "org.h2.Driver";
                 }
                 var keys = new FixtureKeys(readKey(input), readKey(input), readKey(input), readKey(input));
+                if (id.startsWith("r08-")) {
+                    FaceR08DualInstanceConsistencyTest.runH2(input, id, database, keys, inferenceOrigin, args[3]);
+                    return;
+                }
                 var app = new SpringApplication(PopulationMinitermApplication.class);
                 app.addInitializers(context -> {
                     var env = context.getEnvironment();
@@ -606,30 +646,9 @@ class FaceR06DualJvmTest {
                             keys.rateLimit(), "face.auth.inference.token", keys.inference())));
                     verifyEnvironment(env, database, driver, inferenceOrigin);
                 });
-                try (var ctx = (ServletWebServerApplicationContext) app.run(
-                        "--spring.config.location=classpath:/application.properties", "--spring.main.banner-mode=off",
-                        "--logging.config=classpath:org/springframework/boot/logging/log4j2/log4j2.xml",
-                        "--logging.level.root=OFF",
-                        "--server.address=" + LOOPBACK, "--server.port=0", "--population.instance-id=" + id,
-                        "--spring.datasource.url=" + database.url(), "--spring.datasource.driver-class-name=" + driver,
-                        "--spring.datasource.username=" + database.username(), "--spring.sql.init.mode=never",
-                        "--population.datasource.replica.enabled=false", "--population.redis.enabled=false",
-                        "--population.rabbitmq.enabled=false", "--population.ai.precheck.enabled=false",
-                        "--population.ai.precheck.rabbit-enabled=false", "--population.scheduling.enabled=false",
-                        "--population.s2.remote.enabled=false", "--policy.python.enabled=false", "--policy.rag.enabled=false",
-                        "--export.dir=" + args[3], "--application.upload.dir=" + args[3],
-                        "--face.auth.enabled=true", "--face.auth.service-available=true",
-                        "--face.auth.consent-version=" + CONSENT, "--face.auth.template-key.version=r06-test-key",
-                        "--face.auth.inference.base-url=" + inferenceOrigin, "--face.auth.inference.read-timeout-ms=16000",
-                        "--face.auth.model-bundle-version=" + MODEL, "--face.auth.preprocess-version=" + PREPROCESS,
-                        "--face.auth.policy-version=" + POLICY, "--security.jwt.revocation.mode=" + DURABLE_MODE)) {
-                    var boundAddress = ((TomcatWebServer) ctx.getWebServer()).getTomcat().getConnector()
-                            .getProperty("address");
-                    if (!(boundAddress instanceof InetAddress ip) || !LOOPBACK.equals(ip.getHostAddress())
-                            || !id.equals(S2TraceContext.instanceId())
-                            || !id.equals(ctx.getEnvironment().getProperty("population.instance-id"))) {
-                        throw new IllegalStateException("test app listener or instance identity mismatch");
-                    }
+                try (var ctx = (ServletWebServerApplicationContext) app.run(appArgs(
+                        database, driver, id, inferenceOrigin, args[3], false))) {
+                    verifyNode(ctx, id);
                     System.out.printf("DUAL_JVM_READY %s %d %d%n", id, ProcessHandle.current().pid(),
                             ctx.getWebServer().getPort());
                     System.out.flush();
@@ -646,6 +665,52 @@ class FaceR06DualJvmTest {
             }
         }
 
+        static void addSecrets(ConfigurableEnvironment env, NodeDatabase database, FixtureKeys keys) {
+            env.getPropertySources().addFirst(new MapPropertySource("private-fixture-input", Map.of(
+                    "spring.datasource.password", database.password(), "security.jwt.secret", keys.jwt(),
+                    "face.auth.template-key.material", keys.template(), "face.auth.rate-limit.key",
+                    keys.rateLimit(), "face.auth.inference.token", keys.inference())));
+        }
+
+        static String[] appArgs(NodeDatabase database, String driver, String id, String inferenceOrigin,
+                                        String storage, boolean r08) {
+            var values = new java.util.ArrayList<>(List.of(
+                        "--spring.config.location=classpath:/application.properties", "--spring.main.banner-mode=off",
+                        "--logging.config=classpath:org/springframework/boot/logging/log4j2/log4j2.xml",
+                        "--logging.level.root=OFF",
+                        "--server.address=" + LOOPBACK, "--server.port=0", "--population.instance-id=" + id,
+                        "--spring.datasource.url=" + database.url(), "--spring.datasource.driver-class-name=" + driver,
+                        "--spring.datasource.username=" + database.username(), "--spring.sql.init.mode=never",
+                        "--population.datasource.replica.enabled=false", "--population.redis.enabled=false",
+                        "--population.rabbitmq.enabled=false", "--population.ai.precheck.enabled=false",
+                        "--population.ai.precheck.rabbit-enabled=false", "--population.scheduling.enabled=false",
+                        "--population.s2.remote.enabled=false", "--policy.python.enabled=false", "--policy.rag.enabled=false",
+                        "--export.dir=" + storage, "--application.upload.dir=" + storage,
+                        "--face.auth.enabled=true", "--face.auth.service-available=true",
+                        "--face.auth.consent-version=" + (r08 ? FaceR08DualInstanceConsistencyTest.CONSENT : CONSENT),
+                        "--face.auth.template-key.version=r06-test-key",
+                        "--face.auth.inference.base-url=" + inferenceOrigin, "--face.auth.inference.read-timeout-ms=16000",
+                        "--face.auth.model-bundle-version=" + (r08 ? IsolatedBusinessHarnessMain.MODEL : MODEL),
+                        "--face.auth.preprocess-version=" + (r08 ? IsolatedBusinessHarnessMain.PREPROCESS : PREPROCESS),
+                        "--face.auth.policy-version=" + (r08 ? IsolatedBusinessHarnessMain.POLICY : POLICY),
+                        "--security.jwt.revocation.mode=" + DURABLE_MODE));
+            if (r08) {
+                values.add("--spring.datasource.hikari.maximum-pool-size=" + FaceR08DualInstanceConsistencyTest.POOL_SIZE);
+                values.add("--spring.datasource.hikari.minimum-idle=0");
+            }
+            return values.toArray(String[]::new);
+        }
+
+        static void verifyNode(ServletWebServerApplicationContext ctx, String id) {
+            var boundAddress = ((TomcatWebServer) ctx.getWebServer()).getTomcat().getConnector()
+                    .getProperty("address");
+            if (!(boundAddress instanceof InetAddress ip) || !LOOPBACK.equals(ip.getHostAddress())
+                    || !id.equals(S2TraceContext.instanceId())
+                    || !id.equals(ctx.getEnvironment().getProperty("population.instance-id"))) {
+                throw new IllegalStateException("test app listener or instance identity mismatch");
+            }
+        }
+
         private static String readKey(BufferedReader input) throws IOException {
             String value = input.readLine();
             if (!isFixtureKey(value)) {
@@ -658,7 +723,7 @@ class FaceR06DualJvmTest {
             return value != null && value.matches("[A-Za-z0-9+/]{43}=");
         }
 
-        private static void verifyEnvironment(ConfigurableEnvironment env, NodeDatabase database, String driver,
+        static void verifyEnvironment(ConfigurableEnvironment env, NodeDatabase database, String driver,
                                               String inferenceOrigin) {
             if (!database.url().equals(env.getProperty("spring.datasource.url"))
                     || !driver.equals(env.getProperty("spring.datasource.driver-class-name"))
@@ -679,7 +744,7 @@ class FaceR06DualJvmTest {
         }
     }
 
-    private static final class InferenceFixture implements AutoCloseable {
+    static final class InferenceFixture implements AutoCloseable {
         private static final Pattern REQUEST_ID = Pattern.compile("name=\"requestId\"\\r\\n[^\\r\\n]+"
                 + "\\r\\n\\r\\n([0-9a-f-]{36})\\r\\n");
         private final AtomicInteger calls = new AtomicInteger();
@@ -689,16 +754,44 @@ class FaceR06DualJvmTest {
                 new Thread(task, "r06-synthetic-inference"));
         private final HttpServer http;
         private final int port;
+        private final boolean r08;
 
         InferenceFixture(String token) throws IOException {
+            this(token, false);
+        }
+
+        InferenceFixture(String token, boolean r08) throws IOException {
+            this.r08 = r08;
             http = HttpServer.create(new InetSocketAddress(InetAddress.getByName(LOOPBACK), 0), 0);
             port = http.getAddress().getPort();
             http.setExecutor(executor);
             http.createContext("/internal/v1/face/analyze", exchange -> analyze(exchange, token));
+            if (r08) {
+                http.createContext("/internal/v1/health", exchange -> probe(exchange, token, "UP"));
+                http.createContext("/internal/v1/ready", exchange -> probe(exchange, token, "READY"));
+            }
             http.start();
         }
 
         int port() { return port; }
+
+        int calls() { return calls.get(); }
+
+        int errors() { return errors.get(); }
+
+        private static void probe(HttpExchange exchange, String token, String status) throws IOException {
+            try (exchange) {
+                if (!"GET".equals(exchange.getRequestMethod())
+                        || !token.equals(exchange.getRequestHeaders().getFirst("X-Face-Internal-Token"))) {
+                    exchange.sendResponseHeaders(401, -1);
+                    return;
+                }
+                byte[] body = JSON.writeValueAsBytes(Map.of("status", status));
+                exchange.getResponseHeaders().set("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, body.length);
+                exchange.getResponseBody().write(body);
+            }
+        }
 
         Gate pauseNext() {
             var gate = new Gate();
@@ -731,8 +824,10 @@ class FaceR06DualJvmTest {
                 var vector = new float[128];
                 vector[0] = 1f;
                 byte[] reply = JSON.writeValueAsBytes(Map.of(
-                        "status", "PASS", "requestId", id.group(1), "modelVersion", MODEL,
-                        "preprocessVersion", PREPROCESS, "policyVersion", POLICY, "selectedFrameIndex", 0,
+                        "status", "PASS", "requestId", id.group(1),
+                        "modelVersion", r08 ? IsolatedBusinessHarnessMain.MODEL : MODEL,
+                        "preprocessVersion", r08 ? IsolatedBusinessHarnessMain.PREPROCESS : PREPROCESS,
+                        "policyVersion", r08 ? IsolatedBusinessHarnessMain.POLICY : POLICY, "selectedFrameIndex", 0,
                         "embedding", vector, "qualitySummary", Map.of("singleFace", true, "qualityGatePassed", true),
                         "livenessSummary", Map.of("activePassed", true, "passivePassed", true, "continuityPassed", true),
                         "elapsedMs", 1));
@@ -754,7 +849,7 @@ class FaceR06DualJvmTest {
             assertListenerClosed(port);
         }
 
-        private static final class Gate implements AutoCloseable {
+        static final class Gate implements AutoCloseable {
             private final CountDownLatch entered = new CountDownLatch(1);
             private final CountDownLatch release = new CountDownLatch(1);
             private String thread;
@@ -762,6 +857,8 @@ class FaceR06DualJvmTest {
             void awaitEntry() throws InterruptedException {
                 assertTrue(entered.await(8, TimeUnit.SECONDS), "synthetic inference reached its pause gate");
             }
+
+            void resume() { release.countDown(); }
 
             @Override public void close() { release.countDown(); }
         }

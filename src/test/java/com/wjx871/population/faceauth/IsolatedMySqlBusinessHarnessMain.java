@@ -18,6 +18,7 @@ import com.wjx871.population.faceauth.inference.FaceInferenceClient;
 import com.wjx871.population.faceauth.inference.FaceInferenceResult;
 import com.wjx871.population.faceauth.inference.HttpFaceInferenceClient;
 import com.wjx871.population.faceauth.ratelimit.FaceRateLimitService;
+import com.wjx871.population.s2.trace.S2TraceContext;
 import com.wjx871.population.security.DurableRevocationStore;
 import com.wjx871.population.security.RevocationProperties;
 import com.zaxxer.hikari.HikariDataSource;
@@ -61,6 +62,7 @@ import org.springframework.beans.factory.config.BeanPostProcessor;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.web.embedded.tomcat.TomcatWebServer;
 import org.springframework.boot.web.servlet.context.ServletWebServerApplicationContext;
+import org.springframework.core.env.Environment;
 import org.springframework.core.env.MapPropertySource;
 import org.springframework.core.env.StandardEnvironment;
 import org.springframework.web.context.support.StandardServletEnvironment;
@@ -69,12 +71,15 @@ import org.springframework.web.context.support.StandardServletEnvironment;
 public final class IsolatedMySqlBusinessHarnessMain {
     static final String PROFILE = "ISOLATED_MYSQL";
     static final String REVOCATION_MODE = "DURABLE_DB_REQUIRED";
+    static final String R08_SCHEMA = "face_d2_app_r08";
+    static final String R08_MYSQL_OPT_IN = "face.r08.mysql84.required";
     private static final int BOOTSTRAP_BYTES = 8 * 1024;
     private static final int READ_TIMEOUT_MS = 5000;
     private static final int CONNECT_TIMEOUT_MS = 1500;
     private static final Duration PROBE_DEADLINE = Duration.ofSeconds(2);
     private static final Pattern ORIGIN = Pattern.compile("http://127\\.0\\.0\\.1:([1-9][0-9]{0,4})");
     private static final Pattern IDENTIFIER = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._:-]{0,63}");
+    private static final Pattern NODE_ID = Pattern.compile("[A-Za-z0-9._-]{1,64}");
     private static final Pattern JSON_MEDIA_TYPE = Pattern.compile(
             "application/json(?:[ \\t]*;[ \\t]*charset[ \\t]*=[ \\t]*(?:utf-8|\"utf-8\"))?",
             Pattern.CASE_INSENSITIVE);
@@ -82,7 +87,9 @@ public final class IsolatedMySqlBusinessHarnessMain {
             "expectedServerUuid", "expectedDatadir", "inferenceBaseUrl", "inferenceToken", "modelBundleVersion",
             "preprocessVersion", "policyVersion", "proofKey");
     private static final Set<String> OPTIONAL = Set.of("businessPort", "hikariMaxPoolSize", "consentVersion",
-            "templateKeyVersion", "templateMasterKey", "templatePreviousKeys", "rateLimitKey", "jwtSecret");
+            "templateKeyVersion", "templateMasterKey", "templatePreviousKeys", "rateLimitKey", "jwtSecret", "nodeId");
+    private static final Set<String> R08_EXPLICIT_FIELDS = Set.of("nodeId", "consentVersion", "templateKeyVersion",
+            "templateMasterKey", "templatePreviousKeys", "rateLimitKey", "jwtSecret");
     private static final ObjectMapper JSON = new ObjectMapper(JsonFactory.builder()
             .streamReadConstraints(StreamReadConstraints.builder().maxNestingDepth(4)
                     .maxStringLength(BOOTSTRAP_BYTES).build())
@@ -100,6 +107,11 @@ public final class IsolatedMySqlBusinessHarnessMain {
         String stage = "CONFIG";
         try (var input = new BufferedInputStream(System.in)) {
             Config config = readConfig(input);
+            boolean r08OptIn = Boolean.getBoolean(R08_MYSQL_OPT_IN);
+            if (r08OptIn || R08_SCHEMA.equals(config.db().expectedSchema())) {
+                requireR08Database(r08OptIn, config.db());
+            }
+            configureNodeId(config.nodeId());
             stage = "DATABASE_PREFLIGHT";
             FaceP1MySql84TestDb.verifyD2(config.db());
             stage = "INFERENCE_PREFLIGHT";
@@ -129,12 +141,15 @@ public final class IsolatedMySqlBusinessHarnessMain {
                     fields.put("modelBundleVersion", config.modelBundleVersion());
                     fields.put("preprocessVersion", config.preprocessVersion());
                     fields.put("policyVersion", config.policyVersion());
+                    if (config.nodeId() != null) fields.put("nodeId", config.nodeId());
                     System.out.println(JSON.writeValueAsString(fields));
                     System.out.flush();
                     stage = "STDIN";
-                    if (r07 != null) {
-                        r07.serveReadOnly(new BufferedReader(new InputStreamReader(input, StandardCharsets.UTF_8)),
-                                System.out);
+                    if (r07 != null || config.nodeId() != null) {
+                        var reader = new BufferedReader(new InputStreamReader(input, StandardCharsets.UTF_8));
+                        var pool = config.nodeId() == null ? null : context.getBean("primaryDataSource", HikariDataSource.class);
+                        if (r07 != null) r07.serveReadOnly(reader, System.out, pool);
+                        else R07aBusinessHarnessControl.servePoolOnly(reader, System.out, pool);
                     } else {
                         while (input.read() != -1) {
                             // The operator holds the pipe open. EOF closes Spring/Tomcat/Hikari.
@@ -152,7 +167,8 @@ public final class IsolatedMySqlBusinessHarnessMain {
     record Config(FaceP1MySql84TestDb.D2Settings db, URI inferenceOrigin, String inferenceToken,
                   String modelBundleVersion, String preprocessVersion, String policyVersion, String proofKey,
                   int businessPort, int hikariMaxPoolSize, String consentVersion, String templateKeyVersion,
-                  String templateMasterKey, String templatePreviousKeys, String rateLimitKey, String jwtSecret) {
+                  String templateMasterKey, String templatePreviousKeys, String rateLimitKey, String jwtSecret,
+                  String nodeId) {
         @Override public String toString() { return "D2 Harness configuration"; }
     }
 
@@ -183,6 +199,9 @@ public final class IsolatedMySqlBusinessHarnessMain {
         var db = new FaceP1MySql84TestDb.D2Settings(requiredText(fields, "dbUrl"), requiredText(fields, "dbUsername"),
                 requiredText(fields, "dbPassword"), requiredText(fields, "expectedSchema"),
                 requiredText(fields, "expectedServerUuid"), requiredText(fields, "expectedDatadir"));
+        if (R08_SCHEMA.equals(db.expectedSchema()) && !names.containsAll(R08_EXPLICIT_FIELDS)) throw invalid();
+        String nodeId = fields.has("nodeId") ? requiredText(fields, "nodeId") : null;
+        if (nodeId != null && !NODE_ID.matcher(nodeId).matches()) throw invalid();
         int dbPort;
         try {
             dbPort = db.port();
@@ -214,7 +233,52 @@ public final class IsolatedMySqlBusinessHarnessMain {
         return new Config(db, origin, token, model, preprocess, policy, proof, businessPort,
                 integer(fields, "hikariMaxPoolSize", 10, 6, 32),
                 identifier(fields, "consentVersion", "face-consent-v0.2"), keyVersion, masterKey,
-                previousKeys(fields, keyVersion), rateKey, jwt);
+                previousKeys(fields, keyVersion), rateKey, jwt, nodeId);
+    }
+
+    static FaceP1MySql84TestDb.D2Settings requireR08Database(boolean required, FaceP1MySql84TestDb.D2Settings db) {
+        if (!required) throw new IllegalStateException("R08 MySQL requires -D" + R08_MYSQL_OPT_IN + "=true");
+        if (db == null || !R08_SCHEMA.equals(db.expectedSchema())) {
+            throw new IllegalStateException("R08 MySQL requires its dedicated face_d2_app_r08 schema");
+        }
+        db.port(); // Pure D2 coordinate validation; do not open a connection here.
+        return db;
+    }
+
+    /** Verify both parsed bootstraps before starting either R08 child. */
+    static void verifyR08Pair(Config a, Config b) {
+        if (a == null || b == null || !R08_SCHEMA.equals(a.db().expectedSchema())
+                || !a.db().equals(b.db()) || !a.inferenceOrigin().equals(b.inferenceOrigin())
+                || !a.inferenceToken().equals(b.inferenceToken())
+                || !a.modelBundleVersion().equals(b.modelBundleVersion())
+                || !a.preprocessVersion().equals(b.preprocessVersion())
+                || !a.policyVersion().equals(b.policyVersion()) || !a.consentVersion().equals(b.consentVersion())
+                || !a.templateKeyVersion().equals(b.templateKeyVersion()) || !a.templateMasterKey().equals(b.templateMasterKey())
+                || !a.templatePreviousKeys().equals(b.templatePreviousKeys()) || !a.rateLimitKey().equals(b.rateLimitKey())
+                || !a.jwtSecret().equals(b.jwtSecret()) || a.nodeId() == null || b.nodeId() == null
+                || a.nodeId().equals(b.nodeId()) || a.proofKey().equals(b.proofKey())
+                || (a.businessPort() != 0 && a.businessPort() == b.businessPort())) {
+            throw new IllegalStateException("R08 MySQL node bootstraps disagree or share a node identity");
+        }
+    }
+
+    static void configureNodeId(String nodeId) {
+        if (nodeId == null) return;
+        String property = System.getProperty("s2.instanceId");
+        String environment = System.getenv("INSTANCE_ID");
+        if (!NODE_ID.matcher(nodeId).matches() || (property != null && !property.equals(nodeId))
+                || (environment != null && !environment.equals(nodeId))) {
+            throw new IllegalStateException("Harness nodeId conflicts with JVM or environment identity");
+        }
+        // S2TraceContext captures the property once when its class first initializes.
+        System.setProperty("s2.instanceId", nodeId);
+    }
+
+    static void verifyNodeId(String nodeId, Environment environment) {
+        if (nodeId != null && (!nodeId.equals(S2TraceContext.instanceId())
+                || !nodeId.equals(environment.getProperty("population.instance-id")))) {
+            throw new IllegalStateException("Harness runtime nodeId differs from trace or Spring identity");
+        }
     }
 
     private static String requiredText(JsonNode object, String key) {
@@ -305,7 +369,7 @@ public final class IsolatedMySqlBusinessHarnessMain {
     }
 
     static Map<String, Object> settings(Config config) {
-        return Map.ofEntries(
+        var pinned = Map.<String, Object>ofEntries(
                 Map.entry("spring.config.location", "classpath:/application.properties"),
                 Map.entry("spring.main.banner-mode", "off"),
                 Map.entry("spring.main.allow-bean-definition-overriding", "false"),
@@ -355,6 +419,10 @@ public final class IsolatedMySqlBusinessHarnessMain {
                 Map.entry("face.auth.inference.token", config.inferenceToken()),
                 Map.entry("face.auth.inference.connect-timeout-ms", Integer.toString(CONNECT_TIMEOUT_MS)),
                 Map.entry("face.auth.inference.read-timeout-ms", Integer.toString(READ_TIMEOUT_MS)));
+        if (config.nodeId() == null) return pinned;
+        var withNodeId = new LinkedHashMap<>(pinned);
+        withNodeId.put("population.instance-id", config.nodeId());
+        return Map.copyOf(withNodeId);
     }
 
     private static SpringApplication application(Map<String, Object> pinned, HarnessInstance instance,
@@ -383,6 +451,7 @@ public final class IsolatedMySqlBusinessHarnessMain {
 
     private static int verifyRuntime(ServletWebServerApplicationContext context, Config config, InferenceTimings timings)
             throws SQLException {
+        verifyNodeId(config.nodeId(), context.getEnvironment());
         var server = (TomcatWebServer) context.getWebServer();
         var connector = server.getTomcat().getConnector();
         Object address = connector.getProperty("address");
