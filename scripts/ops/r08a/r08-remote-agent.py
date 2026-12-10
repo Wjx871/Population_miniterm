@@ -45,7 +45,7 @@ CONFIG_SHA256 = {
     ('active-backup', 1): '87d7a7746c31e70b6a5b8941ac13ae14e6b4774b51884d90b78a4f1678bad87a',
     ('active-backup', 2): 'c45055dcd0dfb248eb505af09f26020f8193e63cea39e48709c012abc83b9a0a',
 }
-ACTIONS = {'preflight', 'prepare-sockets', 'start', 'snapshot', 'stop', 'cleanup'}
+ACTIONS = {'preflight', 'prepare-sockets', 'start', 'snapshot', 'access-log', 'stop', 'cleanup'}
 
 
 class Blocked(Exception):
@@ -665,6 +665,13 @@ def no_temp_writes(sample):
             sample['maxUsedBytes'] == sample['baselineUsedBytes'])
 
 
+def access_log_only(path, state):
+    need(state['stage'] == 'running' and not state['removing'], 'R08_SNAPSHOT_STAGE')
+    identity = owned(path, state, 'nginx', state['owned']['nginx'])
+    raw = docker('R08_ACCESS_LOG_READ', 'exec', identity, '/bin/cat', LOGS + '/access.log', limit=LOG_LIMIT)
+    return {'accessLog': access_text(raw)}
+
+
 def snapshot(path, state):
     lib = support()
     need(state['stage'] == 'running' and not state['removing'], 'R08_SNAPSHOT_STAGE')
@@ -981,7 +988,7 @@ def rpc(action, run_id, params):
     with lib.locked_run(path):
         state = load_state(path)
         return {'start': lambda: start_run(path, state, params), 'snapshot': lambda: snapshot(path, state),
-                'stop': lambda: stop(path, state)}[action]()
+                'access-log': lambda: access_log_only(path, state), 'stop': lambda: stop(path, state)}[action]()
 
 
 def main(argv):

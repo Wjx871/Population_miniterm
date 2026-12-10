@@ -280,7 +280,7 @@ async function edgeControl(runtime, runId) {
   const loader = 'import sys;b=sys.stdin.buffer;read=lambda:b.read(int(b.readline(10)));r=read();s=read();' +
     'exec(compile(s,"<r08a>","exec"),{"__name__":"__main__","R07_SOURCE":r,"AGENT_SOURCE":s})';
   async function call(action, data = {}) {
-    invariant(['preflight', 'prepare-sockets', 'start', 'snapshot', 'stop', 'cleanup'].includes(action)
+    invariant(['preflight', 'prepare-sockets', 'start', 'snapshot', 'access-log', 'stop', 'cleanup'].includes(action)
       && /^[a-f0-9]{16}$/u.test(runId), 'REMOTE_AGENT_ACTION');
     const request = Buffer.from(JSON.stringify(data));
     invariant(request.length < 64 * 1024, 'REMOTE_AGENT_PAYLOAD');
@@ -426,8 +426,21 @@ async function probeHttps(front, { method, path, headers, body, chunked, tlsVers
       if (!req.destroyed) req.destroy();
     }
   } else {
-    req.end(body);
-    reply = await response;
+    const peerClosed = (error) => error?.code === 'EPIPE' || error?.code === 'ECONNRESET';
+    let received;
+    req.once('response', (res) => {
+      received = { status: res.statusCode, headers: res.headers, protocol: res.socket?.getProtocol?.() ?? null, body: Buffer.alloc(0) };
+    });
+    const outcome = response.catch((error) => {
+      if (received?.status === 413 && peerClosed(error)) return received;
+      throw error;
+    });
+    try {
+      req.end(body);
+      reply = await outcome;
+    } finally {
+      if (received?.status === 413 && !req.destroyed) req.destroy();
+    }
   }
   let value;
   if (/^application\/json(?:;|$)/iu.test(reply.headers['content-type'] ?? '')) {
@@ -537,12 +550,12 @@ async function stageB({ db, cp, scratch, recovery, runtime, runId }) {
   async function access(trace) {
     let result;
     await until(async () => {
-      const snapshot = await edge.call('snapshot');
+      const snapshot = await edge.call('access-log');
       const rows = checked(snapshot).filter((r) => r.traceId === trace);
       invariant(rows.length < 2, 'DUPLICATE_TRACE');
       if (rows.length === 1) result = { text: snapshot.accessLog, row: rows[0] };
       return result;
-    }, 8000, 'R08_EDGE_TRACE_MISSING');
+    }, 30_000, 'R08_EDGE_TRACE_MISSING');
     return result;
   }
   async function request(label, path, { step, method = 'GET', jwt, json, form, chunked = false, status = 200, code,
