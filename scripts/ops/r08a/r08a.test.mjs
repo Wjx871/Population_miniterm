@@ -237,13 +237,19 @@ test('known-length 413 settles only against one trace with unambiguous zero disp
   }
   for (const bad of [{ zeroDispatchVerified: false }, { dbStateVerified: false }, { targetSchema: 'face_d2_app' },
     { accessLog: `${accessLog}\n${accessLog}` }, { accessLog: logRow({ status: 413 }) },
-    { accessLog: logRow({ status: 413, upstream: '', upstreamStatus: '', upstreamTime: '' }) }]) {
+    { accessLog: logRow({ status: 413, upstream: '', upstreamStatus: '-', upstreamTime: '' }) }]) {
     assert.throws(() => store.reconcileProxyReject(op, { ...proof, ...bad }), /PROXY_REJECT_UNVERIFIED|OBSERVATION_REQUIRED/u);
     assert.equal(store.status(), 'UNKNOWN');
   }
   store.reconcileProxyReject(op, proof);
   assert.equal(store.status(), 'RECONCILED');
   assert.throws(() => store.reconcileProxyReject(op, proof), /OPERATION_MISMATCH/u);
+  // Real Nginx escape=json emits "" for all three unset upstream variables on known-length 413.
+  const op2 = begin(store, 'PROXIED_DUAL', nodes);
+  store.bindTrace(op2, TRACE);
+  const blankLog = logRow({ status: 413, upstream: '', upstreamStatus: '', upstreamTime: '' });
+  store.reconcileProxyReject(op2, { ...proof, accessLog: blankLog });
+  assert.equal(store.status(), 'RECONCILED');
 });
 
 test('a chunked 413 requires the dispatched node FINISHED; a primary transport 502 requires one stopped owner and zero transactions', () => {

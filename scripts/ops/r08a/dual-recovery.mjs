@@ -344,12 +344,15 @@ function createStateMachine(initial, write) {
       requireValue(evidence.targetSchema === RECOVERY_SCHEMA && evidence.readOnlyStateVerified === true
         && evidence.dbStateVerified === true && evidence.zeroDispatchVerified === true, 'OBSERVATION_REQUIRED');
       validateAccessLog(evidence.accessLog);
-      // The generic parser canonicalizes blank upstream strings for reporting. The zero-dispatch
-      // transition requires the actual edge sentinel in all three fields.
+      // Nginx log_format escape=json emits "" for unset $upstream_* variables when no upstream was
+      // selected, while non-JSON or normalized forms emit "-". Require all three raw fields to carry
+      // the exact same zero-dispatch sentinel with no mixed or populated upstream values.
       const rows = evidence.accessLog.split(/\r?\n/u).filter(Boolean).map((line) => JSON.parse(line))
         .filter((row) => row.traceId === marker.traceId);
+      const zeroSentinel = (row) => (row.upstream === '-' || row.upstream === '')
+        && row.upstreamStatus === row.upstream && row.upstreamTime === row.upstream;
       requireValue(rows.length === 1 && rows[0].method === 'POST' && rows[0].status === 413
-        && rows[0].upstream === '-' && rows[0].upstreamStatus === '-' && rows[0].upstreamTime === '-',
+        && zeroSentinel(rows[0]),
       'PROXY_REJECT_UNVERIFIED');
       settle();
     },
