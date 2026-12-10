@@ -1,9 +1,9 @@
 /** R08's isolated MySQL runtime. Importing this module performs no I/O. */
-import { createHash } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { lstat, readFile, realpath } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { assertOwnedListener, bound, command, dbPort, dbUuid, isFree, launch, ps, psQuote, until } from '../r07a/real-runtime.mjs';
-import { TARGET_SCHEMA } from './r08-config.mjs';
+import { TARGET_SCHEMA, VERSIONS } from './r08-config.mjs';
 
 export const R08_MYSQL = Object.freeze({
   schema: TARGET_SCHEMA, host: '127.0.0.1', port: dbPort, uuid: dbUuid,
@@ -559,7 +559,8 @@ function assertPreStageB(evidence) {
 
 async function bcryptStageB(javaClasspath, passwords, hashes = []) {
   requireValue(typeof javaClasspath === 'string' && javaClasspath.length > 0
-    && !/[\u0000-\u001f"]/u.test(javaClasspath), 'R08_STAGE_B_JAVA_CLASSPATH');
+    && !/[\u0000-\u001f"]/u.test(javaClasspath) && passwords.length >= 1 && passwords.length <= 7
+    && (hashes.length === 0 || hashes.length === passwords.length), 'R08_STAGE_B_JAVA_CLASSPATH');
   const exe = process.env.JAVA_HOME ? join(process.env.JAVA_HOME, 'bin', 'jshell.exe') : 'jshell.exe';
   // Use JShell's in-process executor; the default executor opens a local debugger connection.
   // The static snippet loads the existing Spring encoder from the approved test classpath.
@@ -589,8 +590,8 @@ async function bcryptStageB(javaClasspath, passwords, hashes = []) {
   hashes.forEach((hash, i) => { env['R08_BCRYPT_H' + i] = hash; });
   const result = await command(exe, ['--feedback', 'silent', '--execution', 'local', '-'],
     { env, input: source, timeout: 35000 });
-  const encoded = [...result.output.matchAll(/^R08_BCRYPT_([01])=(.*)\r?$/gmu)];
-  requireValue(result.code === 0 && encoded.length === 2 && encoded.every((row, i) => row[1] === String(i)
+  const encoded = [...result.output.matchAll(/^R08_BCRYPT_([0-6])=([^\r\n]*)\r?$/gmu)];
+  requireValue(result.code === 0 && encoded.length === passwords.length && encoded.every((row, i) => row[1] === String(i)
     && (hashes.length ? row[2] === 'true' : bcryptHash.test(row[2]))), 'R08_STAGE_B_BCRYPT_CHECK_FAILED');
   return encoded.map((row) => row[2]);
 }
@@ -636,4 +637,327 @@ export async function ensureStageBAccounts(db, { javaClasspath } = {}) {
     templates: after.templateCount, action: before.length ? 'VERIFIED' : 'CREATED' });
   return Object.freeze(Object.fromEntries(stageB.map(({ key, user }, i) =>
     [key, Object.freeze({ username: user, password: passwords[i] })])));
+}
+
+const fixtureGroups = Object.freeze({
+  A: Object.freeze(['UNKNOWN', 'NOT_ENROLLED', 'REVOKED', 'USER_DISABLED', 'ROLE_DISABLED', 'SYSTEM_ADMIN']),
+  B: Object.freeze(['ACTIVE_MATCH', 'ACTIVE_NONMATCH', 'UNKNOWN', 'NOT_ENROLLED', 'REVOKED', 'DISABLED_USER',
+    'DISABLED_ROLE', 'SYSTEM_ADMIN_LEGACY_ACTIVE']),
+});
+const fixtureRuns = new WeakMap();
+const auditStarts = new WeakMap();
+const roleViewer = 'QUERY_VIEWER';
+const roleAdmin = 'SYSTEM_ADMIN';
+const fixtureRoles = Object.freeze({ A: 'R08B_DISABLED_ROLE', B: 'R08B_SIM_DISABLED_ROLE' });
+const b2LoginScopes = Object.freeze(['LOGIN_CHALLENGE_IP', 'LOGIN_CHALLENGE_USER', 'LOGIN_ATTEMPT_IP', 'LOGIN_ATTEMPT_USER']);
+const b2SelfScopes = Object.freeze(['REAUTH_USER', 'REVOKE_USER']);
+const idString = (value) => typeof value === 'string' && /^[1-9][0-9]{0,18}$/u.test(value);
+const binaryEq = (field, value) => 'BINARY ' + field + '=' + quote(value);
+const sqlIn = (field, values) => field + ' IN (' + values.map(quote).join(',') + ')';
+const expectCount = (table, where, n) => '(SELECT COUNT(*) FROM ' + table + ' WHERE ' + where + ')=' + n;
+const usernameFor = (runId, track, group) => 'r08b_' + track.toLowerCase() + '_' + runId + '_' + group.toLowerCase();
+const validFixtureName = (value) => {
+  const parts = typeof value === 'string' && /^r08b_([ab])_([a-f0-9]{16})_([a-z_]+)$/u.exec(value);
+  return Boolean(parts && value.length <= 50 && fixtureGroups[parts[1].toUpperCase()].includes(parts[3].toUpperCase()));
+};
+const otherSessionsSql = "SELECT COUNT(*) FROM information_schema.processlist WHERE id<>CONNECTION_ID()"
+  + " AND command<>'Daemon' AND user NOT IN ('event_scheduler','system user')";
+const idlePredicate = '(' + otherSessionsSql + ')=0 AND (SELECT COUNT(*) FROM information_schema.innodb_trx'
+  + ' WHERE trx_mysql_thread_id<>CONNECTION_ID())=0';
+
+function scopedObserver(db) {
+  const { mysql, secrets } = stateFor(db);
+  return (sql) => mysql(observer, secrets.observerPassword, schema, sql);
+}
+
+export async function observeR08B2Challenge(db, challengeId) {
+  const run = scopedObserver(db);
+  const rows = await run('SELECT status,(expires_at>NOW(3)) FROM face_challenge WHERE challenge_id_hash=UNHEX('
+    + quote(hashR08ChallengeId(challengeId)) + ');');
+  if (rows.length === 0) return { status: null, unexpired: false };
+  const columns = rows[0].split('\t');
+  requireValue(rows.length === 1 && columns.length === 2 && ['ISSUED', 'CONSUMED', 'EXPIRED'].includes(columns[0])
+    && ['0', '1'].includes(columns[1]), 'R08B2_CHALLENGE_OBSERVATION_SHAPE');
+  return { status: columns[0], unexpired: columns[1] === '1' };
+}
+
+function rateMaterial(material) {
+  requireValue(typeof material === 'string' && /^[A-Za-z0-9+/]{43}=?$/u.test(material), 'R08B2_RATE_KEY_SHAPE');
+  const raw = Buffer.from(material, 'base64');
+  if (raw.length !== 32 || raw.toString('base64').slice(0, -1) !== material.slice(0, 43)) {
+    raw.fill(0);
+    requireValue(false, 'R08B2_RATE_KEY_SHAPE');
+  }
+  return raw;
+}
+
+const emptyRate = () => ({ count: 0, attempts: 0, locked: 0 });
+const addRate = (total, rate) => ({ count: total.count + rate.count, attempts: total.attempts + rate.attempts,
+  locked: total.locked + rate.locked });
+const rateProjection = 'COUNT(*),COALESCE(SUM(attempt_count),0),COALESCE(SUM(locked_until>NOW(3)),0)';
+
+/** Internal query material only. Do not write the result to a receipt, stdout or logs. */
+export function r08bRateScopeKey(key, scope, subject) {
+  requireValue(Buffer.isBuffer(key) && key.length === 32 && (b2LoginScopes.includes(scope)
+    ? (scope.endsWith('_IP') ? subject === host : validFixtureName(subject))
+    : b2SelfScopes.includes(scope) && idString(subject)), 'R08B2_RATE_SUBJECT_SCOPE');
+  return createHmac('sha256', key).update('face-auth/rate-limit/v1\0', 'ascii')
+    .update(scope, 'ascii').update('\0', 'ascii').update(subject, 'utf8').digest('hex');
+}
+
+/** Return only counts. The digest uses the Java service's byte sequence, not a prefix scan. */
+export async function observeR08B2Rate(db, { keyMaterial, usernames = [], includeSelf = false, includeTableTotal = false } = {}) {
+  const run = scopedObserver(db);
+  requireValue(Array.isArray(usernames) && usernames.length <= 14 && Array.from(usernames).every(validFixtureName)
+    && new Set(usernames).size === usernames.length && typeof includeSelf === 'boolean' && typeof includeTableTotal === 'boolean',
+  'R08B2_RATE_SUBJECT_SCOPE');
+  const subjects = new Map(b2LoginScopes.map((name) => [name, name.endsWith('_IP') ? [host] : usernames]));
+  const key = rateMaterial(keyMaterial);
+  try {
+    if (includeSelf) {
+      // The self-service paths use the decimal user ID; UNKNOWN has no corresponding self-service bucket.
+      const rows = usernames.length === 0 ? [] : await run('SELECT user_id FROM sys_user WHERE '
+        + sqlIn('BINARY username', usernames) + ';');
+      requireValue(rows.length <= usernames.length && rows.every(idString), 'R08B2_RATE_SUBJECT_SCOPE');
+      for (const name of b2SelfScopes) subjects.set(name, rows);
+    }
+    const selects = [];
+    for (const [name, values] of subjects) {
+      const digests = values.map((value) => r08bRateScopeKey(key, name, value));
+      if (digests.length > 0) selects.push('SELECT ' + quote(name) + ',' + rateProjection
+        + ' FROM face_rate_limit WHERE scope_key IN (' + digests.map((hex) => 'UNHEX(' + quote(hex) + ')').join(',') + ')');
+    }
+    if (includeTableTotal) selects.push("SELECT 'TABLE'," + rateProjection + ' FROM face_rate_limit');
+    // A single statement gives each aggregate the same NOW(3) and the same snapshot.
+    const rows = await run(selects.join(' UNION ALL ') + ';');
+    const byScope = Object.fromEntries([...subjects.keys()].map((name) => [name, emptyRate()]));
+    const expected = new Set([...subjects].filter(([, values]) => values.length).map(([name]) => name));
+    if (includeTableTotal) expected.add('TABLE');
+    let tableTotal;
+    for (const row of rows) {
+      const [name, ...values] = row.split('\t');
+      requireValue(expected.delete(name) && values.length === 3 && values.every(parsedInteger), 'R08B2_RATE_OBSERVATION_SHAPE');
+      const [count, attempts, locked] = values.map(Number);
+      requireValue(locked <= count && (name === 'TABLE' || count <= subjects.get(name).length), 'R08B2_RATE_OBSERVATION_SHAPE');
+      if (name === 'TABLE') tableTotal = { count, attempts, locked };
+      else byScope[name] = { count, attempts, locked };
+    }
+    requireValue(expected.size === 0, 'R08B2_RATE_OBSERVATION_SHAPE');
+    return { byScope, total: Object.values(byScope).reduce(addRate, emptyRate()), ...(includeTableTotal ? { tableTotal } : {}) };
+  } finally {
+    key.fill(0);
+  }
+}
+
+export async function beginR08B2Audit(db) {
+  const rows = await scopedObserver(db)('SELECT COALESCE(MAX(log_id),0) FROM operation_log;');
+  requireValue(rows.length === 1 && (rows[0] === '0' || idString(rows[0])), 'R08B2_AUDIT_BASELINE_SHAPE');
+  const token = Object.freeze({});
+  auditStarts.set(token, { db, max: rows[0] });
+  return token;
+}
+
+export async function observeR08B2Audit(db, baseline) {
+  const run = scopedObserver(db);
+  const since = auditStarts.get(baseline);
+  requireValue(since?.db === db, 'R08B2_AUDIT_BASELINE_REQUIRED');
+  const events = ['FACE_LOGIN_FAILED', 'FACE_RATE_LIMITED', 'FACE_SERVICE_ERROR'];
+  const loginPath = "BINARY request_path='/api/auth/face/login'";
+  const publicPath = '(' + loginPath + " AND BINARY request_method='POST')";
+  const conditions = ['user_id IS NULL', publicPath,
+    '(target_table IS NOT NULL OR target_id IS NOT NULL OR ip_address IS NOT NULL OR error_message IS NOT NULL'
+      + ' OR user_agent IS NOT NULL OR detail IS NOT NULL)', ...events.map((event) => binaryEq('operation_type', event))];
+  const rows = await run('SELECT COUNT(*),' + conditions.map((condition) => 'COALESCE(SUM(' + condition + '),0)').join(',')
+    + ' FROM operation_log WHERE log_id>' + since.max + " AND BINARY module_name='FACE_AUTH'"
+    + " AND BINARY operation_result='FAILED' AND (" + loginPath + " OR BINARY request_path='/api/auth/face/challenge'"
+    + " OR BINARY operation_type='FACE_LOGIN_FAILED');");
+  const columns = rows[0]?.split('\t');
+  requireValue(rows.length === 1 && columns?.length === 7 && columns.every(parsedInteger), 'R08B2_AUDIT_OBSERVATION_SHAPE');
+  const [count, nullUser, publicCount, sensitiveFields, ...counts] = columns.map(Number);
+  requireValue([nullUser, publicCount, sensitiveFields, counts.reduce((sum, n) => sum + n, 0)].every((n) => n <= count),
+    'R08B2_AUDIT_OBSERVATION_SHAPE');
+  return { count, nullUser, publicPath: publicCount, sensitiveFields,
+    byEvent: Object.fromEntries(events.map((name, i) => [name, counts[i]])),
+    unexpectedEvents: count - counts.reduce((sum, n) => sum + n, 0) };
+}
+
+const fixtureRoleDescription = 'R08B2 synthetic fixture role';
+const fixtureConsent = 'face-consent-v0.2';
+const noPayload = 'embedding_ciphertext IS NULL AND aes_nonce IS NULL AND aes_tag IS NULL';
+const emptyTrack = (names, role) => [
+  expectCount('sys_user', sqlIn('username', names), 0),
+  expectCount('sys_role', 'role_code=' + quote(role) + ' OR role_name=' + quote(role), 0),
+  expectCount('face_challenge', sqlIn('normalized_username', names), 0),
+].join(' AND ');
+
+function getFixture(db, fixture) {
+  stateFor(db);
+  const value = fixtureRuns.get(fixture);
+  requireValue(value?.db === db && !value.busy, 'R08B2_FIXTURE_OWNERSHIP_REQUIRED');
+  return value;
+}
+
+function fixtureLayout(track, role, finalized, group) {
+  const admin = group === 'SYSTEM_ADMIN' || finalized && group === 'SYSTEM_ADMIN_LEGACY_ACTIVE';
+  const special = group === 'ROLE_DISABLED' || group === 'DISABLED_ROLE';
+  return { role: admin ? roleAdmin : special ? role : roleViewer,
+    roleStatus: special && (track === 'A' || finalized) ? 'DISABLED' : 'ENABLED',
+    department: group === 'SYSTEM_ADMIN' ? 'SYSTEM' : 'QUERY',
+    status: group === 'USER_DISABLED' || finalized && group === 'DISABLED_USER' ? 'DISABLED' : 'ENABLED' };
+}
+
+function ownershipGuard(fixture, finalized = fixture.finalized) {
+  const { accounts: entries, names, role, roleId, track } = fixture;
+  const named = Object.values(names);
+  const roleStatus = track === 'A' || finalized ? 'DISABLED' : 'ENABLED';
+  return [expectCount('sys_user', sqlIn('username', named), entries.length),
+    expectCount('sys_user', 'role_id=' + roleId, 1),
+    expectCount('sys_role_permission', 'role_id=' + roleId, 0),
+    expectCount('sys_role', 'role_id=' + roleId + ' AND ' + binaryEq('role_code', role)
+      + ' AND ' + binaryEq('role_name', role) + ' AND ' + binaryEq('description', fixtureRoleDescription)
+      + ' AND ' + binaryEq('status', roleStatus), 1),
+    ...entries.map(({ group, id, hash }) => {
+      const expected = fixtureLayout(track, role, finalized, group);
+      return expectCount('sys_user u JOIN sys_role r ON u.role_id=r.role_id'
+        + ' JOIN sys_department d ON u.department_id=d.department_id', [
+        'u.user_id=' + id, binaryEq('u.username', names[group]), binaryEq('u.real_name', names[group]),
+        binaryEq('u.password_hash', hash), binaryEq('u.status', expected.status), binaryEq('r.role_code', expected.role),
+        binaryEq('r.status', expected.roleStatus), binaryEq('d.department_code', expected.department),
+        "d.status='ENABLED'", ...(expected.role === role ? ['r.role_id=' + roleId] : []),
+      ].join(' AND '), 1);
+    }),
+  ].join(' AND ');
+}
+
+/** Create a fresh run namespace and retain credentials and exact database ownership only in memory. */
+export async function createR08B2Fixtures(db, { runId, track, javaClasspath } = {}) {
+  const { mysql, secrets } = stateFor(db);
+  requireValue(typeof runId === 'string' && /^[a-f0-9]{16}$/u.test(runId) && (track === 'A' || track === 'B'),
+    'R08B2_FIXTURE_SCOPE');
+  const groups = fixtureGroups[track];
+  const names = Object.freeze(Object.fromEntries(groups.map((group) => [group, usernameFor(runId, track, group)])));
+  requireValue(Object.values(names).every(validFixtureName), 'R08B2_FIXTURE_SCOPE');
+  const role = fixtureRoles[track];
+  const roleStatus = track === 'A' ? 'DISABLED' : 'ENABLED';
+  const created = groups.filter((group) => group !== 'UNKNOWN');
+  const passwords = created.map(() => randomBytes(32).toString('base64url'));
+  const hashes = await bcryptStageB(javaClasspath, passwords);
+  const statements = [guardSql(emptyTrack(Object.values(names), role)
+      + " AND (SELECT COUNT(*) FROM face_template WHERE status='ACTIVE')=0"),
+    'INSERT INTO sys_role(role_code,role_name,role_level,data_scope,description,status) SELECT '
+      + [role, role].map(quote).join(',') + ',role_level,data_scope,' + [fixtureRoleDescription, roleStatus].map(quote).join(',')
+      + ' FROM sys_role WHERE ' + binaryEq('role_code', roleViewer) + " AND status='ENABLED';",
+    guardSql('ROW_COUNT()=1'), 'SELECT LAST_INSERT_ID();',
+  ];
+  for (const [i, group] of created.entries()) {
+    const state = fixtureLayout(track, role, false, group);
+    statements.push('INSERT INTO sys_user(username,password_hash,role_id,department_id,real_name,status) SELECT '
+      + [names[group], hashes[i]].map(quote).join(',') + ',r.role_id,d.department_id,'
+      + [names[group], state.status].map(quote).join(',') + ' FROM sys_role r JOIN sys_department d ON '
+      + binaryEq('d.department_code', state.department) + ' WHERE ' + binaryEq('r.role_code', state.role)
+      + ' AND ' + binaryEq('r.status', state.roleStatus) + " AND d.status='ENABLED';", guardSql('ROW_COUNT()=1'), 'SELECT LAST_INSERT_ID();');
+    if (track === 'A' && group === 'REVOKED') {
+      statements.push('INSERT INTO face_template(user_id,template_version,row_version,status,embedding_ciphertext,aes_nonce,'
+        + 'aes_tag,key_version,aad_version,model_version,preprocess_version,policy_version,consent_version,enrolled_at,updated_at,revoked_at)'
+        + " VALUES (LAST_INSERT_ID()," + quote(randomUUID()) + ",1,'REVOKED',NULL,NULL,NULL,"
+        + ['r08b2-revoked-fixture', 'v1', VERSIONS.modelBundleVersion, VERSIONS.preprocessVersion, VERSIONS.policyVersion,
+          fixtureConsent].map(quote).join(',') + ',NOW(3),NOW(3),NOW(3));', guardSql('ROW_COUNT()=1'));
+    }
+  }
+  const rows = await mysql(app, secrets.appPassword, schema, 'START TRANSACTION;\n' + statements.join('\n') + '\nCOMMIT;');
+  requireValue(rows.length === created.length + 1 && rows.every(idString) && new Set(rows.slice(1)).size === created.length,
+    'R08B2_FIXTURE_CREATE_SHAPE');
+  function username(group) {
+    requireValue(Object.hasOwn(names, group), 'R08B2_FIXTURE_GROUP');
+    return names[group];
+  }
+  function credentials(group) {
+    const fixture = getFixture(db, handle);
+    const entry = fixture.accounts.find((account) => account.group === group);
+    requireValue(Boolean(entry), 'R08B2_FIXTURE_GROUP');
+    return { username: username(group), password: entry.password };
+  }
+  const handle = Object.freeze({ track, username, credentials });
+  fixtureRuns.set(handle, { db, track, role, roleId: rows[0], names, finalized: false, busy: false,
+    accounts: created.map((group, i) => ({ group, id: rows[i + 1], hash: hashes[i], password: passwords[i] })) });
+  return handle;
+}
+
+/** Verify natural API enrollment and revocation before applying the three tracked B state transitions. */
+export async function finalizeR08B2Fixtures(db, handle) {
+  const { mysql, secrets } = stateFor(db);
+  const fixture = getFixture(db, handle);
+  requireValue(fixture.track === 'B' && !fixture.finalized, 'R08B2_FIXTURE_TRANSITION_SCOPE');
+  fixture.busy = true;
+  try {
+    const enrollment = [];
+    const { accounts: entries, role, roleId } = fixture;
+    for (const { id, group } of entries) {
+      const empty = group === 'NOT_ENROLLED';
+      const revoked = group === 'REVOKED';
+      enrollment.push(expectCount('face_template', 'user_id=' + id, empty ? 0 : 1),
+        expectCount('face_consent_record', 'user_id=' + id, empty ? 0 : 1));
+      if (empty) continue;
+      enrollment.push(expectCount('face_template', 'user_id=' + id
+        + (revoked ? " AND status='REVOKED' AND row_version=1 AND revoked_at IS NOT NULL AND " + noPayload
+          : " AND status='ACTIVE' AND row_version=0 AND revoked_at IS NULL AND OCTET_LENGTH(embedding_ciphertext)=512"
+            + ' AND OCTET_LENGTH(aes_nonce)=12 AND OCTET_LENGTH(aes_tag)=16')
+        + ' AND ' + binaryEq('model_version', VERSIONS.modelBundleVersion)
+        + ' AND ' + binaryEq('preprocess_version', VERSIONS.preprocessVersion)
+        + ' AND ' + binaryEq('policy_version', VERSIONS.policyVersion)
+        + ' AND ' + binaryEq('consent_version', fixtureConsent), 1),
+      expectCount('face_consent_record', 'user_id=' + id + " AND purpose='ENROLL' AND revoked_at IS "
+        + (revoked ? 'NOT NULL' : 'NULL') + ' AND ' + binaryEq('consent_version', fixtureConsent), 1));
+    }
+    const idOf = (group) => entries.find((entry) => entry.group === group).id;
+    const sql = 'START TRANSACTION;\n' + guardSql(ownershipGuard(fixture) + ' AND ' + enrollment.join(' AND '))
+      + "UPDATE sys_user SET status='DISABLED' WHERE user_id=" + idOf('DISABLED_USER') + ';\n' + guardSql('ROW_COUNT()=1')
+      + "UPDATE sys_role SET status='DISABLED' WHERE role_id=" + roleId + ' AND ' + binaryEq('role_code', role) + ';\n'
+      + guardSql('ROW_COUNT()=1')
+      + 'UPDATE sys_user u JOIN sys_role r ON ' + binaryEq('r.role_code', roleAdmin) + " AND r.status='ENABLED'"
+      + ' SET u.role_id=r.role_id WHERE u.user_id=' + idOf('SYSTEM_ADMIN_LEGACY_ACTIVE') + ';\n' + guardSql('ROW_COUNT()=1')
+      + guardSql(ownershipGuard(fixture, true)) + 'COMMIT;';
+    const rows = await mysql(app, secrets.appPassword, schema, sql);
+    requireValue(rows.length === 0, 'R08B2_FIXTURE_TRANSITION_SHAPE');
+    fixture.finalized = true;
+    return { enrolledGroups: entries.filter(({ group }) => group !== 'NOT_ENROLLED').map(({ group }) => group),
+      transitionsVerified: true };
+  } finally {
+    fixture.busy = false;
+  }
+}
+
+/** Fail closed on a partial or conflicting ownership match; public audit and rate rows are retained. */
+export async function cleanupR08B2Fixtures(db, handle, { assertJvmsStopped } = {}) {
+  const { root, d2Before } = stateFor(db);
+  const fixture = getFixture(db, handle);
+  requireValue(typeof assertJvmsStopped === 'function', 'R08B2_FIXTURE_CLEANUP_JVMS_REQUIRED');
+  fixture.busy = true;
+  try {
+    requireValue(await assertJvmsStopped() === true, 'R08B2_FIXTURE_CLEANUP_JVMS_REQUIRED');
+    await assertD2Unchanged(root, d2Before);
+    const { accounts: entries, role, roleId, names } = fixture;
+    const ids = entries.map(({ id }) => id).join(',');
+    const owned = 'user_id IN (' + ids + ')';
+    const named = sqlIn('BINARY normalized_username', Object.values(names));
+    const allTargets = [['face_challenge', owned + " OR (purpose='LOGIN' AND user_id IS NULL AND " + named + ')'],
+      ['face_consent_record', owned], ['face_template', owned], ['operation_log', owned], ['sys_user', owned],
+      ['sys_role', 'role_id=' + roleId + ' AND ' + binaryEq('role_code', role)]];
+    // Use the same connection for the global PROCESS and transaction checks and the guarded writes.
+    const sql = 'START TRANSACTION;\n' + guardSql(idlePredicate + ' AND ' + ownershipGuard(fixture)
+      + ' AND ' + expectCount('face_challenge', named + ' AND user_id IS NOT NULL AND NOT (' + owned + ')', 0))
+      + allTargets.map(([table, where]) => 'DELETE FROM ' + table + ' WHERE ' + where + ';\n'
+        + (table === 'sys_user' ? guardSql('ROW_COUNT()=' + entries.length) : table === 'sys_role' ? guardSql('ROW_COUNT()=1') : '')).join('')
+      + guardSql(idlePredicate + ' AND ' + emptyTrack(Object.values(names), role)
+        + ' AND ' + allTargets.map(([table, where]) => expectCount(table, where, 0)).join(' AND '))
+      + "SELECT COUNT(*) FROM face_template WHERE status='ACTIVE';\nCOMMIT;";
+    const rows = await root(sql, schema);
+    requireValue(rows.length === 1 && parsedInteger(rows[0]), 'R08B2_FIXTURE_CLEANUP_SHAPE');
+    fixtureRuns.delete(handle);
+    const d2 = await assertD2Unchanged(root, d2Before);
+    return { track: fixture.track, cleaned: true, activeTemplateCount: Number(rows[0]), sessions: 0, transactions: 0,
+      d2Unchanged: d2.unchanged };
+  } finally {
+    fixture.busy = false;
+  }
 }

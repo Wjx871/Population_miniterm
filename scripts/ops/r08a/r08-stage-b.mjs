@@ -40,7 +40,7 @@ const num = (v) => Number.isSafeInteger(v) && v >= 0;
 const samePath = (a, b) => resolve(a).toLowerCase() === resolve(b).toLowerCase();
 const invariant = (ok, code) => { if (!ok) throw Object.assign(new Error(code), { code: `R08A2_${code}` }); };
 const safeCode = (error) => /^R0[78][A-Z0-9_]{1,75}$/u.test(error?.code ?? '') ? error.code : 'R08A2_CHECK_FAILED';
-const stripRuntimeEnv = () => Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+export const stripRuntimeEnv = () => Object.fromEntries(Object.entries(process.env).filter(([key]) =>
   !/^(?:JAVA_TOOL_OPTIONS$|JDK_JAVA_OPTIONS$|_JAVA_OPTIONS$|JDK_JAVAC_OPTIONS$|MAVEN_OPTS$|MAVEN_ARGS$|INSTANCE_ID$|SPRING_|SERVER_|LOGGING_|FACE_|R07A_|JWT_|DB_|MYSQL_|REDIS_|REPLICA_|GIT_)/iu.test(key)));
 
 async function verifiedCheckout(stage) {
@@ -57,7 +57,7 @@ async function verifiedCheckout(stage) {
   return sha;
 }
 
-async function physical(path, type, missing = false) {
+export async function physical(path, type, missing = false) {
   const info = await lstat(path).catch((error) => { if (missing && error.code === 'ENOENT') return null; throw error; });
   if (info === null) return false;
   invariant(!info.isSymbolicLink() && (type === 'file' ? info.isFile() && info.nlink === 1 : info.isDirectory())
@@ -67,7 +67,7 @@ async function physical(path, type, missing = false) {
   return true;
 }
 
-async function knownYixun() {
+export async function knownYixun() {
   const result = await ps("[Environment]::GetFolderPath('LocalApplicationData')");
   invariant(result.code === 0, 'KNOWN_FOLDER');
   const file = fixedRecoveryLocation(result.output.trim(), process.env.LOCALAPPDATA);
@@ -80,7 +80,7 @@ async function knownYixun() {
   return base;
 }
 
-async function readStageA(base) {
+export async function readStageA(base) {
   if (!base) return null;
   const directory = join(base, 'r08-stage-a-recovery');
   if (!await physical(directory, 'dir', true)) return null;
@@ -128,7 +128,7 @@ export function assertCompletedStageA(marker) {
     && ['configDigest', 'sharedConfigDigest'].every((k) => rows[0][k] === rows[1][k]), 'STAGE_A_COMPLETION_REQUIRED');
 }
 
-async function assertPriorProxyReconciled(base) {
+export async function assertPriorProxyReconciled(base) {
   if (base && await physical(join(base, 'r08-dual-recovery'), 'dir', true)) {
     invariant(['EMPTY', 'RECONCILED'].includes(openDualRecovery().status()), 'PROXY_RECOVERY_REQUIRED');
   }
@@ -140,7 +140,7 @@ async function withMaven(args, { env = stripRuntimeEnv(), timeout = 360_000 } = 
     Buffer.from(base, 'utf16le').toString('base64')], { cwd: REPO, env, timeout });
 }
 
-async function classpath(scratch) {
+export async function classpath(scratch) {
   const depsFile = join(scratch, 'classpath.txt');
   const result = await withMaven(['-o', '-q', '-DskipTests', 'test-compile', 'dependency:build-classpath',
     '-DincludeScope=test', '-Dmdep.outputFile=' + depsFile]);
@@ -156,21 +156,31 @@ async function classpath(scratch) {
   return [join(REPO, 'target/test-classes'), join(REPO, 'target/classes'), ...dependencies].join(delimiter);
 }
 
-function secretValues() {
+export function secretValues() {
   const key = () => randomBytes(32).toString('base64');
   return { jwtSecret: randomBytes(48).toString('base64url'), templateKeyVersion: 'r08b-v1',
     templateMasterKey: key(), templatePreviousKeys: '', rateLimitKey: key(), consentVersion: 'face-consent-v0.2',
     hikariMaxPoolSize: 12 };
 }
 
-async function startNode({ dir, cp, nodeId, shared, runtime }) {
+/** Start the existing harness. R08-A uses the original JVM flags and formal inference port.
+ * R08-B may append JVM flags and require an exact loopback inference port, feature state,
+ * and explicit effective JVM heap-dump disablement in the child-owned READY message.
+ */
+export async function startNode({ dir, cp, nodeId, shared, runtime, extraJvmFlags = [],
+  expectedInferencePort = inferencePort, expectedFaceAuthEnabled, requireHeapDumpDisabled = false }) {
+  invariant(Array.isArray(extraJvmFlags) && extraJvmFlags.every((flag) => typeof flag === 'string' && flag.startsWith('-'))
+    && Number.isInteger(expectedInferencePort) && expectedInferencePort > 1023 && expectedInferencePort <= 65535
+    && (expectedFaceAuthEnabled === undefined || typeof expectedFaceAuthEnabled === 'boolean')
+    && typeof requireHeapDumpDisabled === 'boolean', 'JVM_START_OPTIONS');
   await mkdir(dir);
   const proofKey = randomBytes(32).toString('base64url');
   runtime.secret(proofKey);
   const javaBin = process.env.JAVA_HOME && join(process.env.JAVA_HOME, 'bin', 'java.exe');
-  const processRun = launch(javaBin && existsSync(javaBin) ? javaBin : 'java.exe', [...JVM_FLAGS, '-cp', cp, PKG + '.IsolatedMySqlBusinessHarnessMain'], {
-    cwd: dir, env: { ...stripRuntimeEnv(), R07A_HARNESS_RUN_DIR: dir.replaceAll('\\', '/') }, stdio: ['pipe', 'pipe', 'pipe'],
-  });
+  const processRun = launch(javaBin && existsSync(javaBin) ? javaBin : 'java.exe',
+    [...JVM_FLAGS, ...extraJvmFlags, '-cp', cp, PKG + '.IsolatedMySqlBusinessHarnessMain'], {
+      cwd: dir, env: { ...stripRuntimeEnv(), R07A_HARNESS_RUN_DIR: dir.replaceAll('\\', '/') }, stdio: ['pipe', 'pipe', 'pipe'],
+    });
   const { child, done } = processRun;
   const lines = createInterface({ input: child.stdout });
   const ready = Promise.withResolvers();
@@ -204,12 +214,18 @@ async function startNode({ dir, cp, nodeId, shared, runtime }) {
   port = data.port;
   invariant(data.pid === child.pid && data.nodeId === nodeId && UUID.test(data.instanceId) && HEX.test(data.configDigest)
     && HEX.test(data.sharedConfigDigest) && Number.isInteger(port) && port > 1023 && port <= 65535
-    && !FROZEN_PORTS.includes(port) && data.profile === 'ISOLATED_MYSQL' && data.dbPort === dbPort
-    && data.inferencePort === inferencePort && data.hikariMaxPoolSize === 12 && data.revocationMode === 'DURABLE_DB_REQUIRED'
+    && !FROZEN_PORTS.includes(port) && port !== expectedInferencePort && data.profile === 'ISOLATED_MYSQL' && data.dbPort === dbPort
+    && data.inferencePort === expectedInferencePort && data.hikariMaxPoolSize === 12 && data.revocationMode === 'DURABLE_DB_REQUIRED'
+    && (expectedFaceAuthEnabled === undefined || data.faceAuthEnabled === expectedFaceAuthEnabled)
+    && (!requireHeapDumpDisabled || data.jvmHeapDumpDisabled === true)
     && Object.entries(VERSIONS).every(([k, v]) => data[k] === v), 'JVM_READY_IDENTITY');
   runtime.ports.add(port);
-  const identity = { nodeId, instanceId: data.instanceId, pid: data.pid, businessPort: port,
-    configDigest: data.configDigest, sharedConfigDigest: data.sharedConfigDigest, proofKey };
+  const safeIdentity = { nodeId, instanceId: data.instanceId, pid: data.pid, businessPort: port,
+    configDigest: data.configDigest, sharedConfigDigest: data.sharedConfigDigest };
+  const attestation = Object.freeze({ ...safeIdentity, inferencePort: data.inferencePort,
+    ...(expectedFaceAuthEnabled === undefined ? {} : { faceAuthEnabled: data.faceAuthEnabled }),
+    ...(requireHeapDumpDisabled ? { jvmHeapDumpDisabled: data.jvmHeapDumpDisabled } : {}) });
+  const identity = { ...safeIdentity, proofKey };
   const sign = (parts) => createHmac('sha256', Buffer.from(proofKey, 'base64url')).update(parts.join('\n')).digest();
   const signed = (proof, parts) => typeof proof === 'string' && HEX.test(proof)
     && timingSafeEqual(Buffer.from(proof, 'hex'), sign(parts));
@@ -262,10 +278,10 @@ async function startNode({ dir, cp, nodeId, shared, runtime }) {
   const h = health.json?.data;
   invariant(health.status === 200 && h?.database === 'UP' && h.revocationMode === 'DURABLE_DB_REQUIRED'
     && h.revocationStoreStatus === 'DB_PRIMARY_UP' && h.redisStatus === 'DISABLED', 'JVM_DURABLE_HEALTH');
-  return { identity, stop, proof, timing, metric, assertOwner };
+  return { identity, ready: attestation, stop, proof, timing, metric, assertOwner };
 }
 
-async function edgeControl(runtime, runId) {
+export async function edgeControl(runtime, runId) {
   const get = await ps(`& ${psQuote(join(REPO, 'scripts/windows/get-walker-azure-ssh.ps1'))} -UserName azureuser | ConvertTo-Json -Compress`, REPO);
   invariant(get.code === 0, 'PINNED_SSH_IDENTITY');
   const conn = JSON.parse(get.output);
@@ -280,7 +296,7 @@ async function edgeControl(runtime, runId) {
   const loader = 'import sys;b=sys.stdin.buffer;read=lambda:b.read(int(b.readline(10)));r=read();s=read();' +
     'exec(compile(s,"<r08a>","exec"),{"__name__":"__main__","R07_SOURCE":r,"AGENT_SOURCE":s})';
   async function call(action, data = {}) {
-    invariant(['preflight', 'prepare-sockets', 'start', 'snapshot', 'access-log', 'stop', 'cleanup'].includes(action)
+    invariant(['preflight', 'prepare-sockets', 'start', 'snapshot', 'access-log', 'stop', 'cleanup', 'dump_audit', 'sync-formal'].includes(action)
       && /^[a-f0-9]{16}$/u.test(runId), 'REMOTE_AGENT_ACTION');
     const request = Buffer.from(JSON.stringify(data));
     invariant(request.length < 64 * 1024, 'REMOTE_AGENT_PAYLOAD');
@@ -296,7 +312,8 @@ async function edgeControl(runtime, runId) {
   let reverse;
   let forward;
   let prepared = false;
-  async function release() {
+  let releasing;
+  const release = () => releasing ??= (async () => {
     let failed;
     if (forward) { try { await forward.close(); } catch (e) { failed ??= e; } }
     if (reverse) {
@@ -310,18 +327,20 @@ async function edgeControl(runtime, runId) {
       catch (e) { failed ??= e; }
     }
     if (failed) throw failed;
-  }
+  })();
   return {
     call,
-    async connect(nodes, expectedFormalId) {
+    async connect(nodes, expectedFormalId, { formalState = 'running' } = {}) {
+      invariant(!prepared && ['running', 'exited'].includes(formalState), 'STREAMLOCAL_PLAN');
       const transport = describeTransport({ runId, javaAPort: nodes[0].identity.businessPort,
         javaBPort: nodes[1].identity.businessPort });
       // Register cleanup before prepare: losing a success response must not lose the ability to clean this run.
       prepared = true;
       runtime.own(release);
-      const paths = await call('prepare-sockets', { scheme: 'A' });
+      const paths = await call('prepare-sockets', formalState === 'running' ? { scheme: 'A' } : { scheme: 'A', formalState });
       invariant(paths.scheme === 'A' && paths.socketDir === transport.socketDir && paths.mode === '0700'
-        && paths.formal?.id === expectedFormalId && paths.formal.status === 'running' && paths.formal.image === INFERENCE_IMAGE_ID
+        && paths.formal?.id === expectedFormalId && paths.formal.status === formalState && paths.formal.image === INFERENCE_IMAGE_ID
+        && (formalState === 'running' || (paths.formal.pid === 0 && paths.formal.restarts === 0 && paths.formal.oom === false))
         && JSON.stringify(paths.socketPaths) === JSON.stringify(transport.expectedUnixSockets), 'STREAMLOCAL_PLAN');
       reverse = launch(conn.Ssh, [...conn.Options, ...transport.sshArgs, conn.Target], { cwd: REPO, stdio: 'ignore' });
       const local = await createSshHarness(REPO);
@@ -331,6 +350,8 @@ async function edgeControl(runtime, runId) {
         localPort: forward.port, hostPort: 18443 });
       return {
         port: forward.port,
+        formal: Object.freeze({ ...paths.formal }),
+        close: release,
         async verify() {
           invariant(reverse.child.pid > 0 && reverse.child.exitCode === null && reverse.child.signalCode === null,
             'STREAMLOCAL_SSH_EXIT');
@@ -341,7 +362,7 @@ async function edgeControl(runtime, runId) {
   };
 }
 
-function statistics(values) {
+export function statistics(values) {
   const sorted = [...values].sort((a, b) => a - b);
   const p = (n) => sorted.length === 0 ? null : sorted[Math.ceil(sorted.length * n) - 1];
   return { n: sorted.length, p50Ms: p(.5), p95Ms: p(.95), maxMs: p(1) };
@@ -377,7 +398,7 @@ export function noFaceFrame(index) {
     segment(218, [1, 1, 0, 0, 63, 0]), Buffer.from(stream), Buffer.from([255, 217])]);
 }
 
-function faceForm(challengeId, count, { username, total } = {}) {
+export function faceForm(challengeId, count, { username, total } = {}) {
   const parts = [{ name: 'challengeId', data: challengeId }, ...Array.from({ length: count }, (_, i) => ({
     name: 'frames', data: noFaceFrame(i), filename: `geometry-${i}.jpg`, mime: 'image/jpeg',
   }))];
@@ -393,7 +414,7 @@ function faceForm(challengeId, count, { username, total } = {}) {
   return form;
 }
 
-async function probeHttps(front, { method, path, headers, body, chunked, tlsVersion, servername, ca = front.ca }) {
+export async function probeHttps(front, { method, path, headers, body, chunked, tlsVersion, servername, ca = front.ca }) {
   const started = performance.now();
   const open = openHttps({ port: front.port, ca, method, path, headers, tlsVersion, servername });
   const { req, response } = open;

@@ -1,6 +1,7 @@
 """SSH-side Linux driver for R08's two Unix upstreams. No image pulls."""
 
 import base64
+import datetime
 import hashlib
 import json
 import math
@@ -36,6 +37,7 @@ MATERIAL = {'nginx.conf': ('file', CONF), 'server.crt': ('file', TLS + '/server.
             'server.key': ('key', TLS + '/server.key'), 'observer.py': ('file', '/agent.py')}
 RUN = re.compile(r'[0-9a-f]{16}')
 ID = re.compile(r'[0-9a-f]{64}')
+STARTED = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?Z')
 LOG_LIMIT = 256 * 1024
 R07_SHA256 = 'c5a495322ec163b694322d4783499af27539427d00bf4fc5bb38da76b3924df7'
 # SHA-256 over the four A1 canonical configurations, with LF newlines.
@@ -45,7 +47,7 @@ CONFIG_SHA256 = {
     ('active-backup', 1): '87d7a7746c31e70b6a5b8941ac13ae14e6b4774b51884d90b78a4f1678bad87a',
     ('active-backup', 2): 'c45055dcd0dfb248eb505af09f26020f8193e63cea39e48709c012abc83b9a0a',
 }
-ACTIONS = {'preflight', 'prepare-sockets', 'start', 'snapshot', 'access-log', 'stop', 'cleanup', 'dump_audit'}
+ACTIONS = {'preflight', 'prepare-sockets', 'start', 'snapshot', 'access-log', 'stop', 'cleanup', 'dump_audit', 'sync-formal'}
 DUMP_UNAVAILABLE = 'UNAVAILABLE'
 DUMP_NOT_FOUND = 'NOT_FOUND'
 
@@ -123,12 +125,31 @@ def start_params(params):
 
 
 def prepare_params(params):
-    if not params or params == {'scheme': 'A'}:
+    if not params or params == {'scheme': 'A'} or params == {'scheme': 'A', 'formalState': 'exited'}:
         return 'A'
     need(set(params) == {'scheme', 'streamLocalUnsupported', 'streamLocalDiagnostic'} and
          params['scheme'] == 'B' and params['streamLocalUnsupported'] is True and
          params['streamLocalDiagnostic'] == 'REMOTE_STREAMLOCAL_UNSUPPORTED', 'R08_STREAMLOCAL_PREFLIGHT_REQUIRED')
     return 'B'
+
+
+def valid_started(value):
+    if not isinstance(value, str) or not STARTED.fullmatch(value):
+        return False
+    try:
+        datetime.datetime.fromisoformat(value[:19])
+        return True
+    except ValueError:
+        return False
+
+
+def sync_params(params):
+    need(set(params) == {'expectedId', 'expectedPreviousStarted', 'expectedStarted', 'expectedStatus'}, 'R08_RPC_FIELDS')
+    identity, previous, started, status = (params[key] for key in
+                                          ('expectedId', 'expectedPreviousStarted', 'expectedStarted', 'expectedStatus'))
+    need(isinstance(identity, str) and ID.fullmatch(identity) and valid_started(previous) and valid_started(started)
+         and status in ('running', 'exited'), 'R08_FORMAL_SYNC_PARAMS')
+    return identity, previous, started, status
 
 
 def listener_receipt(exclude=()):
@@ -357,6 +378,29 @@ def same_formal(state):
     need(formal_view() == state['formal'], 'R08_FORMAL_CHANGED')
 
 
+def checked_formal(view, status):
+    return (type(view) is dict and set(view) == {'id', 'status', 'pid', 'started', 'restarts', 'image', 'oom'}
+            and view['status'] == status and isinstance(view['id'], str) and ID.fullmatch(view['id'])
+            and valid_started(view['started']) and view['image'] == FORMAL_IMAGE and view['oom'] is False
+            and type(view['restarts']) is int and view['restarts'] == 0 and type(view['pid']) is int
+            and (view['pid'] > 0 if status == 'running' else view['pid'] == 0))
+
+
+def sync_formal(path, state, identity, previous, started, status):
+    """Accept one already-attested lifecycle transition under the existing RPC run lock."""
+    need(state['stage'] in ('prepared', 'running', 'stopped') and state['removing'] is None, 'R08_FORMAL_SYNC_STAGE')
+    baseline = state['formal']
+    before_status = 'exited' if status == 'running' else 'running'
+    need(checked_formal(baseline, before_status) and baseline['id'] == identity and baseline['started'] == previous,
+         'R08_FORMAL_SYNC_BASELINE')
+    need((started != previous) if status == 'running' else (started == previous), 'R08_FORMAL_SYNC_STARTED')
+    current = formal_view()
+    need(checked_formal(current, status) and current['id'] == identity and current['started'] == started,
+         'R08_FORMAL_SYNC_STATE')
+    support().save_state(path, {**state, 'formal': current})
+    return {'formal': current}
+
+
 def port_free():
     return not support().port_listeners(HOST_PORT) and not support().try_connect(HOST_PORT)
 
@@ -366,11 +410,14 @@ def prepare_sockets(path, run_id, params):
     lib = support()
     uid, gid = lib.check_host()
     swap_zero()
-    # The session driver runs the 2304 MiB preflight before starting the
-    # formal inference service. Capture its separate running baseline here.
+    # Legacy R08-A captures the separate running baseline after memory preflight.
+    # The opt-in R08-B edge can prepare while the formal service stays stopped.
     host = {'formal': formal_view(), 'foreign': external_inventory(),
             'images': {'nginx': lib.image_identity(lib.NGINX), 'python': lib.image_identity(lib.PYTHON)}}
-    need(host['formal']['status'] == 'running', 'R08_FORMAL_NOT_RUNNING')
+    if params.get('formalState') == 'exited':
+        need(checked_formal(host['formal'], 'exited'), 'R08_FORMAL_NOT_EXITED')
+    else:
+        need(host['formal']['status'] == 'running', 'R08_FORMAL_NOT_RUNNING')
     need(not discover(path), 'R08_RUN_RESOURCE_EXISTS')
     if scheme == 'B':
         need(all(not support().port_listeners(port) for port in RELAY_PORTS), 'R08_RELAY_PORT_BUSY')
@@ -1119,13 +1166,15 @@ def rpc(action, run_id, params):
     path = run_path(run_id)
     if action == 'dump_audit':
         need(not params or (set(params) == {'hostOnly'} and params['hostOnly'] is True), 'R08_RPC_FIELDS')
+    if action == 'sync-formal':
+        transition = sync_params(params)
     need(sys.platform == 'linux', 'R08_LINUX_ONLY')
     lib = support()
     lib.check_host()
     if action == 'dump_audit':
         return dump_audit(path, host_only=bool(params))
     os.umask(0o077)
-    if action not in ('prepare-sockets', 'start'):
+    if action not in ('prepare-sockets', 'start', 'sync-formal'):
         need(not params, 'R08_RPC_FIELDS')
     if action == 'preflight':
         return preflight()
@@ -1135,6 +1184,8 @@ def rpc(action, run_id, params):
         return cleanup(path)
     with lib.locked_run(path):
         state = load_state(path)
+        if action == 'sync-formal':
+            return sync_formal(path, state, *transition)
         return {'start': lambda: start_run(path, state, params), 'snapshot': lambda: snapshot(path, state),
                 'access-log': lambda: access_log_only(path, state), 'stop': lambda: stop(path, state)}[action]()
 

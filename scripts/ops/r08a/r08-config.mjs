@@ -121,6 +121,7 @@ export function assertSharedInstanceConfig(a, b, { maxConcurrentT2 = 4, margin =
     && Number.isInteger(margin) && margin >= 1 && margin <= 30, 'INVALID_R08_POOL_BUDGET');
   const requiredPoolSize = 2 * maxConcurrentT2 + margin;
   requireValue(requiredPoolSize <= 32, 'INVALID_R08_POOL_BUDGET');
+  const faceAuthSupplied = [a, b].some((node) => node != null && Object.hasOwn(node, 'faceAuthEnabled'));
   const shared = {
     expectedSchema: (v) => v === TARGET_SCHEMA,
     expectedServerUuid: (v) => matches(v, UUID),
@@ -135,6 +136,7 @@ export function assertSharedInstanceConfig(a, b, { maxConcurrentT2 = 4, margin =
     consentVersion: (v) => matches(v, IDENTIFIER),
     revocationMode: (v) => v === 'DURABLE_DB_REQUIRED',
     redisEnabled: (v) => v === false,
+    ...(faceAuthSupplied ? { faceAuthEnabled: (v) => typeof v === 'boolean' } : {}),
     ...Object.fromEntries(Object.entries(VERSIONS).map(([name, version]) => [name, (v) => v === version])),
   };
   const identities = {
@@ -166,6 +168,7 @@ export function assertSharedInstanceConfig(a, b, { maxConcurrentT2 = 4, margin =
     versions: VERSIONS,
     revocationMode: 'DURABLE_DB_REQUIRED',
     redisEnabled: false,
+    ...(faceAuthSupplied ? { faceAuthEnabled: a.faceAuthEnabled } : {}),
     requiredPoolSize,
     nodes: Object.freeze([a, b].map(({ instanceId, nodeId, businessPort, pid, hikariMaxPoolSize }) =>
       Object.freeze({ instanceId, nodeId, businessPort, pid, hikariMaxPoolSize }))),

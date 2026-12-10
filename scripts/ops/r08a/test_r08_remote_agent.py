@@ -79,14 +79,155 @@ def test_rejects_changed_exec_configuration_or_private_material(changes, code):
 def test_transport_documentation_is_required_for_fallback():
     assert agent.prepare_params({}) == 'A'
     assert agent.prepare_params({'scheme': 'A'}) == 'A'
+    assert agent.prepare_params({'scheme': 'A', 'formalState': 'exited'}) == 'A'
     for params in ({'scheme': 'B'}, {'scheme': 'B', 'streamLocalUnsupported': True},
                    {'scheme': 'A', 'streamLocalUnsupported': False},
+                   {'scheme': 'A', 'formalState': 'running'}, {'scheme': 'A', 'formalState': False},
+                   {'scheme': 'B', 'formalState': 'exited', 'streamLocalUnsupported': True,
+                    'streamLocalDiagnostic': 'REMOTE_STREAMLOCAL_UNSUPPORTED'},
                    {'scheme': 'B', 'streamLocalUnsupported': True, 'streamLocalDiagnostic': 'TIMEOUT'}):
         with pytest.raises(agent.Blocked, match='R08_STREAMLOCAL_PREFLIGHT_REQUIRED'):
             agent.prepare_params(params)
     assert agent.prepare_params({'scheme': 'B', 'streamLocalUnsupported': True,
                                  'streamLocalDiagnostic': 'REMOTE_STREAMLOCAL_UNSUPPORTED'}) == 'B'
     assert agent.start_params({**start_input('active-backup'), 'primaryDown': True})[2] is True
+
+
+FORMAL_ID = 'f' * 64
+STARTED_A = '2026-12-10T00:01:00.123456789Z'
+STARTED_B = '2026-12-10T00:02:00.987654321Z'
+
+
+def formal_fixture(status='exited', started=STARTED_A, **changes):
+    return {**dict(id=FORMAL_ID, status=status, started=started, pid=412 if status == 'running' else 0,
+                   image=agent.FORMAL_IMAGE, restarts=0, oom=False), **changes}
+
+
+def sync_input(status='running', previous=STARTED_A, started=STARTED_B, **changes):
+    return {**dict(expectedId=FORMAL_ID, expectedPreviousStarted=previous, expectedStarted=started,
+                   expectedStatus=status), **changes}
+
+
+@pytest.fixture
+def formal_run(monkeypatch):
+    lib = agent.support()
+    event = SimpleNamespace(locked=False, form=formal_fixture(), ports={8870: [], 8879: []},
+                            state={'stage': 'running', 'removing': None, 'formal': formal_fixture()}, saves=[])
+
+    @contextmanager
+    def locked(_path, create=False):
+        assert not event.locked
+        event.locked = True
+        try:
+            yield
+        finally:
+            event.locked = False
+
+    def saved(path, state):
+        assert event.locked
+        event.saves.append((path, state))
+        event.state = state
+
+    monkeypatch.setattr(lib, 'check_host', lambda: (1000, 1000))
+    monkeypatch.setattr(lib, 'port_listeners', lambda port: event.ports.get(port, []))
+    monkeypatch.setattr(lib, 'locked_run', locked)
+    monkeypatch.setattr(lib, 'save_state', saved)
+    monkeypatch.setattr(agent, 'load_state', lambda _: event.state if event.locked else pytest.fail('no lock'))
+    monkeypatch.setattr(agent, 'inspect', lambda kind, name, fields: event.form.copy())
+    return event
+
+
+def test_prepare_exited_is_explicit_and_does_not_weaken_running_default(formal_run, monkeypatch, tmp_path):
+    lib = agent.support()
+    monkeypatch.setattr(lib, 'image_identity', lambda image: {'reference': image})
+    monkeypatch.setattr(lib, 'path_check', lambda *args: None)
+    monkeypatch.setattr(agent, 'swap_zero', lambda: True)
+    monkeypatch.setattr(agent, 'external_inventory', lambda: {'frozen': True})
+    monkeypatch.setattr(agent, 'discover', lambda _: {})
+    monkeypatch.setattr(agent, 'port_free', lambda: True)
+    with pytest.raises(agent.Blocked, match='R08_FORMAL_NOT_RUNNING'):
+        agent.prepare_sockets(tmp_path, RUN_ID, {})
+    assert formal_run.saves == []
+    receipt = agent.prepare_sockets(tmp_path, RUN_ID, {'scheme': 'A', 'formalState': 'exited'})
+    assert receipt['formal'] == formal_fixture()
+    assert formal_run.state['formal'] == receipt['formal'] and formal_run.state['stage'] == 'prepared'
+    assert receipt['socketPaths'] == [str(tmp_path / 'upstreams' / leaf) for leaf in agent.SOCKETS]
+
+
+@pytest.mark.parametrize('form_changes,ports,code', [
+    ({'status': 'created'}, {}, 'R08_FORMAL_NOT_EXITED'),
+    ({'restarts': 1}, {}, 'R08_FORMAL_NOT_EXITED'),
+    ({'restarts': False}, {}, 'R08_FORMAL_NOT_EXITED'),
+    ({'started': 'invalid'}, {}, 'R08_FORMAL_NOT_EXITED'),
+    ({'pid': 1}, {}, 'R08_FORMAL_SERVICE_STATE'),
+    ({'oom': True}, {}, 'R08_FORMAL_SERVICE_STATE'),
+    ({'image': 'sha256:' + 'a' * 64}, {}, 'R08_FORMAL_SERVICE_STATE'),
+    ({}, {8870: ['127.0.0.1:8870']}, 'R08_FORMAL_SERVICE_STATE'),
+    ({}, {8879: ['127.0.0.1:8879']}, 'R08_FORMAL_SERVICE_STATE'),
+])
+def test_prepare_exited_refuses_invalid_formal_receipts(formal_run, monkeypatch, tmp_path, form_changes, ports, code):
+    lib = agent.support()
+    monkeypatch.setattr(lib, 'image_identity', lambda image: {'reference': image})
+    monkeypatch.setattr(agent, 'swap_zero', lambda: True)
+    monkeypatch.setattr(agent, 'external_inventory', lambda: {})
+    formal_run.form.update(form_changes)
+    formal_run.ports.update(ports)
+    with pytest.raises(agent.Blocked, match=code):
+        agent.prepare_sockets(tmp_path, RUN_ID, {'scheme': 'A', 'formalState': 'exited'})
+    assert formal_run.saves == []
+
+
+def test_formal_sync_only_updates_the_baseline_for_an_attested_transition(formal_run, monkeypatch):
+    monkeypatch.setattr(agent.sys, 'platform', 'linux')
+    monkeypatch.setattr(agent.os, 'umask', lambda _: None)
+    formal_run.state.update(formal=formal_fixture('running'), foreign={'initial': 'pin'})
+    with pytest.raises(agent.Blocked, match='R08_FORMAL_CHANGED'):
+        agent.same_formal(formal_run.state)
+    assert agent.rpc('sync-formal', RUN_ID, sync_input('exited', started=STARTED_A)) == {'formal': formal_fixture()}
+    agent.same_formal(formal_run.state)
+    formal_run.form = formal_fixture('running', STARTED_B)
+    formal_run.ports[8870] = ['127.0.0.1:8870']
+    with pytest.raises(agent.Blocked, match='R08_FORMAL_CHANGED'):
+        agent.same_formal(formal_run.state)
+    assert agent.rpc('sync-formal', RUN_ID, sync_input()) == {'formal': formal_run.form}
+    agent.same_formal(formal_run.state)
+    assert formal_run.state['foreign'] == {'initial': 'pin'}
+    assert len(formal_run.saves) == 2 and not formal_run.locked
+
+
+@pytest.mark.parametrize('changes,code', [
+    ({'extra': 'anything'}, 'R08_RPC_FIELDS'),
+    ({'expectedId': None}, 'R08_FORMAL_SYNC_PARAMS'),
+    ({'expectedStatus': 'created'}, 'R08_FORMAL_SYNC_PARAMS'),
+    ({'expectedStarted': ['stamp']}, 'R08_FORMAL_SYNC_PARAMS'),
+    ({'expectedPreviousStarted': '2026-02-29T00:00:00Z'}, 'R08_FORMAL_SYNC_PARAMS'),
+])
+def test_formal_sync_rejects_bad_requests_before_host_dispatch(monkeypatch, changes, code):
+    monkeypatch.setattr(agent, 'support', lambda: pytest.fail('unexpected host dispatch'))
+    with pytest.raises(agent.Blocked, match=code):
+        agent.rpc('sync-formal', RUN_ID, sync_input(**changes))
+
+
+@pytest.mark.parametrize('state_changes,form_changes,request_changes,code', [
+    ({'stage': 'starting'}, {}, {}, 'R08_FORMAL_SYNC_STAGE'),
+    ({'removing': 'nginx'}, {}, {}, 'R08_FORMAL_SYNC_STAGE'),
+    ({}, {}, {'expectedId': 'b' * 64}, 'R08_FORMAL_SYNC_BASELINE'),
+    ({}, {}, {'expectedPreviousStarted': STARTED_B}, 'R08_FORMAL_SYNC_BASELINE'),
+    ({}, {}, {'expectedStarted': STARTED_A}, 'R08_FORMAL_SYNC_STARTED'),
+    ({}, {'id': 'b' * 64}, {}, 'R08_FORMAL_SYNC_STATE'),
+    ({}, {'restarts': 1}, {}, 'R08_FORMAL_SYNC_STATE'),
+    ({}, {'started': STARTED_A}, {}, 'R08_FORMAL_SYNC_STATE'),
+    ({'formal': formal_fixture('running')}, {}, {'expectedStatus': 'exited'}, 'R08_FORMAL_SYNC_STARTED'),
+])
+def test_formal_sync_does_not_write_on_drift(formal_run, monkeypatch, state_changes, form_changes, request_changes, code):
+    monkeypatch.setattr(agent.sys, 'platform', 'linux')
+    monkeypatch.setattr(agent.os, 'umask', lambda _: None)
+    formal_run.state.update(state_changes)
+    formal_run.form = formal_fixture(**{'status': 'running', 'started': STARTED_B, **form_changes})
+    formal_run.ports[8870] = ['127.0.0.1:8870']
+    with pytest.raises(agent.Blocked, match=code):
+        agent.rpc('sync-formal', RUN_ID, sync_input(**request_changes))
+    assert formal_run.saves == []
 
 
 def test_reuse_support_is_pinned_and_lazy(monkeypatch):

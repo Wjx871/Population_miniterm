@@ -181,52 +181,39 @@
 
 > **准入状态**：R08-B2 全部步骤当前为 **`NOT_RUN / PENDING_WALKER_AUTHORIZATION`**。以下给出可直接落地的最小执行顺序、既有工具能力诚实评估及最小测试层改动提案，待小 g 复核及 walker 明确授权后按序实施。
 
-### 5.1 既有工具复用能力矩阵与最小测试层改动评估（严禁扩大为新平台）
+### 5.1 R08-B2.1 FINAL 实机适配、冻结门禁与证据口径
 
-对仓库既有 `src/test/` 与 `scripts/ops/` 逐项代码核对结论：**既有工具可直接复用约 80% 隔离基础设施（SSH 身份、MySQL 8.4 守卫与凭据、Linux Nginx 固定 digest 容器与 `inotify` 监控、TLS 证书与恢复闸门、Servlet 零落盘监视），但存在 4 处精确测试层缺口（`T1–T4`），当前无法不改代码直接完成全部 R08-B2 实机补验**。本轮 R08-B1.1 仅作如实提出与范围界定，**暂未实施代码改动**，仅在 walker 授权进入 R08-B2 前按最小白名单实施并离线单测冻结：
+R08-B2.1 FINAL 为已授权时的 R08-B2.2 实机补验提供测试层适配。它复用冻结的 **R08-A2 方案 A：Linux Nginx HTTPS → `/run/r08a` 原生双路 UDS → Windows 双 JVM → 隔离 MySQL 8.4**。A、S2、B 各使用一对独立启动的隔离 JVM，Nginx 运行 `active-active`、两个 worker；全部恢复受控写操作走既有 `PROXIED_DUAL`。冻结 Nginx 模板、八字段日志、生产代码和 R08-A2 原有入口及阶段剧本照旧。
 
-| 既有资产 | 能否直接复用 | 精确缺口与最小测试层改动提案（仅限 `src/test/` 与 `scripts/ops/`，零生产改动） |
-| --- | --- | --- |
-| `scripts/windows/get-walker-azure-ssh.ps1`、`scripts/ops/r07a/{real-runtime,linux-ssh-harness}.mjs`、`scripts/ops/r08a/{r08-mysql,r08-config,dual-recovery}.mjs`、`R07aBusinessHarnessControl.java`、`FaceP1MySql84TestDb.java`、`config/nginx/face-auth-https-linux-isolated.conf.template` | **直接复用（零改动）** | 覆盖 Tailscale 严格 Ed25519 SSH、仓外临时 CA/严格 TLS 客户端、MySQL `face_d2_app_r08` 隔离守卫与 `face_d2_app` 不变性校验、8 字段 Nginx 日志校验、持久化 `UNKNOWN → RECONCILED` 恢复闸门与 Java `0B` Servlet 落盘监控。 |
-| `src/test/.../IsolatedMySqlBusinessHarnessMain.java` | **需最小改动（`T1`）** | 现有实现 L441 硬编码 `face.auth.enabled=true`、L500 强制断言 `availability.available()==true` 且 L118 无条件探测上游推理，无法承载 `44-2` 功能关闭态。<br>**最小改动**：仅新增可选布尔配置字段 `faceAuthEnabled`（默认 `true`，保持既有行为不变）；当 `false` 时注入 `face.auth.enabled=false`、`verifyRuntime` 反向断言 `!availability.available()`、跳过上游推理连通探针并将 `faceAuthEnabled` 纳入 `configDigest`；同时在 `READY` 回执增加只读 `jvmHeapDumpDisabled` 布尔字段（校验 `ManagementFactory.getRuntimeMXBean().getInputArguments()` 含 `-XX:-HeapDumpOnOutOfMemoryError`）。 |
-| `scripts/ops/r07a/real-azure.mjs` | **需最小改动（`T2`）** | 现有 `initAzure` 仅返回 `{ inferenceToken, tunnel }`，未暴露运行中受控 `docker stop` / `docker start` 接口（`44-1` 需在保持隧道畅通下停/启同一容器并维持 `started` 身份校验），也未采集 Python 容器进程实际 `/proc/<pid>/limits`。<br>**最小改动**：在 `initAzure` 返回对象中增加受控 `stopContainer()`、`restartContainer()`（复验同一容器 ID 与端口 8870 归属）与只读 `readDumpLimits()`，不改任何安全/资产/清场不变量。 |
-| `scripts/ops/r08a/r08-remote-agent.py` | **需最小改动（`T3`）** | 现有 `preflight()`/`runtime()` 未采集宿主 `core_pattern` / coredump 服务及 Nginx 容器实际运行进程的有效 `/proc/<pid>/limits`、`Dumpable`。<br>**最小改动**：增加只读 `dump_audit` 动作（零写盘、零改配置），采集宿主转储配置与 Nginx 容器当前全部运行 PID 的有效 `Max core file size` 与 `Dumpable`。 |
-| `scripts/ops/r08a/r08-stage-b.mjs` | **不可直接改写（需薄编排 `T4`）** | `r08-stage-b.mjs` 硬编码 R08-A 分支与固定阶段 B 剧本，为保护已冻结的 R08-A 验收脚本不被破坏，**不得覆写 `r08-stage-b.mjs`**。<br>**最小改动**：新增 1 份只服务 R08-B2 的薄编排脚本（如 `scripts/ops/verify-r08b-security-closure.mjs`，复用上述全部模块），内置极简本地回环合成 PASS/慢响应 HTTP 替身（仅实现 `/internal/v1/{health,ready,analyze}`，确定性向量 A/B 与可配延迟）及 §2.4 自然窗口调度器；强制门禁 `R08_B2_AUTHORIZED=1` + 冻结 SHA + 干净检出，默认离线仅输出 `NOT_RUN`。绝不新建前端/UI/框架或重复恢复状态机。 |
-
-> **R08-B2.1 离线落地更新（优先于 §5.2 的实机步骤）**：R08-B2.2 保持 **`NOT_RUN / PENDING_WALKER_AUTHORIZATION`**，仅产生 E0/E1。现有冻结单路模板使用 `/run/r07a3`，R08 远端 `start` 只承认固定摘要的双路 UDS 模板并挂载 `/run/r08a`。经确认，本轮交付带虚拟时钟和注入接口的离线编排，冻结模板和原 R08-A 阶段 B 保持原样；不臆造单路实机适配。即使五重门禁通过，`--run-r08-b2` 也以 `R08B2_SINGLE_UDS_TOPOLOGY_NOT_APPROVED` 停止。下列实机步骤须另审单路 UDS/恢复路由适配并获得 walker 授权后方可执行。
-
-| 工具 | R08-B2.1 文件及证据边界 |
+| 工具 | 复用与适配范围 |
 | --- | --- |
-| T1 | `IsolatedMySqlBusinessHarnessMain.java`、`FaceR08BHarnessGuardTest.java`：开关为严格 JSON 布尔，省略等价开启并沿用历史实例摘要；关闭只跳过推理预检。`READY` 提供 `faceAuthEnabled`、`jvmHeapDumpDisabled`。B2 启动须显式传 `-XX:-HeapDumpOnOutOfMemoryError`，并核对最后生效参数及 HotSpot 实际值；旧启动方无显式禁用仍可按原流程运行，证明字段为 `false`。 |
-| T2 | `scripts/ops/r07a/real-azure.mjs`、`scripts/ops/r08b/azure.test.mjs`：保留原隧道的容器停启、回执不明时按固定身份收口、只读 Python 容器转储摘要。 |
-| T3 | `scripts/ops/r08a/r08-remote-agent.py`、`test_r08_remote_agent.py`：宿主和 Nginx 实效转储只读核查。`Dumpable` 缺失保留 `UNAVAILABLE`，管道式 `core_pattern` 即使配合零软硬限额仍保留风险。 |
-| T4 | `scripts/ops/verify-r08b-security-closure.mjs`、`scripts/ops/r08b/{entry-guard,campaign,rate-windows,synthetic-inference,cancel-boundary,windows-dump-audit,closure.test}.mjs`：固定阶段及轮转、按桶等待、原位留存脱敏异常、回环合成替身、取消分支和只读 Windows 摘要。替身按 Java 固定协议使用 `/internal/v1/face/analyze`，仅接收本轮程序生成的 JPEG。编排适配器的阶段回执在离线由合成夹具注入，不作为真实 MySQL 或代理证据。 |
+| T1：隔离 JVM | 每阶段校验两个不同实例的进程和端口归属、`D2-HARNESS-V1`、一致的配置摘要与同一数据库、密钥及版本；Redis 关闭，撤销强制主库。`faceAuthEnabled` 由 `READY` 证明；B2 两 JVM 均显式禁用 OOM 堆转储并核对实际生效，R08-A2 原调用不变。 |
+| T2：正式推理容器 | 复用 `real-azure.mjs` 的身份、固定镜像、资产证明和受控停启。`44-1` 保持同一 SSH 隧道，按同一容器身份和经验证的 `StartedAt` 同步代理侧观察基线；Python 转储只读核验。 |
+| T3：目标代理与转储 | 复用 `r08-stage-b.mjs` 的严格 SSH、仓外临时 CA、端口所有权检查、双路 UDS 及 `r08-remote-agent.py` 的固定资源管理；仅在 A 对正式容器运行态采集 Python、Nginx 有效转储配置。缺失的 `Dumpable` 保留 `UNAVAILABLE`；管道式 `core_pattern` 即使软硬限额均为零，仍保留风险。Windows 页面文件及 WER `LocalDumps` 摘要只读。 |
+| T4：编排与隔离观察 | `verify-r08b-security-closure.mjs` 门禁通过后加载 `r08b/real-adapter.mjs`，复用 R08-A2 恢复闸门，连接 14 个固定阶段、限频调度、按本轮 namespace 管理的夹具、无落盘检查与脱敏回执。限频观测在隔离主库用同一运行密钥按固定 scope 和目标主体计算 HMAC，以汇总计数、锁定状态和变化量证明归因；不导出密钥、桶标识或主体明细，不清表、不换密钥。 |
 
-离线入口：`node scripts/ops/verify-r08b-security-closure.mjs`。实机入口保留 `node scripts/ops/verify-r08b-security-closure.mjs --run-r08-b2`，先要求 `R08_B2_AUTHORIZED=1`、`R08_B2_FROZEN_SHA` 等于当前分支的冻结 HEAD、暂存区空且工作区仅有准许的本地保留项、数据库目标固定 `127.0.0.1:13328/face_d2_app_r08`，再检查上述拓扑阻断。不会启动任何实机资源。
+默认入口 `node scripts/ops/verify-r08b-security-closure.mjs` 只给出 E0 计划。`node scripts/ops/verify-r08b-security-closure.mjs --run-r08-b2` 须经 walker 明确授权，并设置 `R08_B2_AUTHORIZED=1` 与 `R08_B2_FROZEN_SHA`。后者须为当前 Windows 仓库根目录中 `personal/walker/face-auth/r08-b-security-closure` 的 40 位冻结 HEAD，且必须是 **`942bd53339536c6c9a08c93952b60b4bd7b11e82` 的严格后继**。暂存区须空；工作区仅允许既定本地修改 `.gitignore`、`scripts/windows/start_all.bat` 及 `.agent-teams/` 下未跟踪文件。数据库目标只接受 `127.0.0.1:13328/face_d2_app_r08`。离线测试使用注入夹具或本机受控替身，只提供 E0/E1，不能替代真实代理、MySQL 或正式模型证据。
 
-§2.4 与下列步骤中的 `t0 + 62s` 仅说明单桶自然窗口，不能用作全轮闸门。调度器取每个受影响桶的 `max(windowEndsAt, lockedUntil)`，再取全体最晚值并加 `2000 ms` 余量；429 按实际 `Retry-After` 和其他桶的自然到期同时收口。预热不计时，异常留痕且不补样，同轮不得通过更换限频密钥重开桶。
+实际等待以调度器为准：对所有受影响桶取 `max(windowEndsAt, lockedUntil)` 的最晚值，再加 `2000 ms`；真实 `429` 使用响应的 `Retry-After`。§2.4 的 `t0 + 62s` 是单桶预算说明。`A-W4` 后的等待由 `S2` 完成时执行，覆盖 A 余下的登录桶和 S2 消耗的撤销桶，再进入 `B-Pre`。本轮密钥保持一致，异常原位脱敏留痕，停止且不补样。
 
-### 5.2 R08-B2 最小实机操作顺序（待适配与授权）
+正式时序按 **33-A 正式模型视觉拒绝**与 **33-B 合成推理后置裁决**分别归档。前两层逐样本通过响应 `traceId` 关联：客户端往返耗时，以及冻结 Nginx 日志的请求耗时和上游耗时；按组及 `FAPI-06` / `FAPI-07` 分报 `n`、min、P50、P95、max（nearest-rank，毫秒）。33-B 七个拒绝组与 `ACTIVE_MATCH` 正向对照分栏，报告拒绝组 P50 最大差、P95 跨度及相对正向对照的差值。第三层是各 JVM 通过 nonce 和 HMAC 验证的**实例生命周期推理汇总**，含调用数、丢弃数、超时数、P50/P95/max 和按推理目的计数；无法按 trace、账号、HTTP 接口或窗口归因，也不能剥离预热或故障样本。`B-W0` 的 HTTP 统计单列。算法、阈值和正式模型保持冻结；上述结论仅为描述性比较，不能据此设定时延通过门限或证明消除了侧信道。
 
-1. **步骤 0｜只读预检与有效进程转储核查（零写入）**
-   - 核验本机干净冻结检出、目标 8 端口（`8080/8766/8879/10093/13308/13328/18870/18443`）零监听、`face_d2_app` 与 `face_d2_app_r08` 全部恢复标记均为 `RECONCILED` / `COMPLETED`。
-   - 启动隔离 MySQL 8.4.8（`D:\tmp\yixun-d2-mysql84` / `13328`），核验 UUID `da6700e2-f388-11f1-8000-080058000005`、`log_bin=OFF`、`face_d2_app` 摘要不变、`face_d2_app_r08` 结构与 `READY` 水位正常。
-   - 经严格 Tailscale Ed25519 SSH 执行 Azure 只读预检（`MemAvailable ≥ 2304 MiB`、`SwapTotal = 0 B`、Nginx digest 缓存、正式容器 `exited` 与 5 模型资产散列、`foreignBefore` 基线）及宿主 `core_pattern` / coredump 只读核查；同步只读采集本机 Windows 页面文件与 WER `LocalDumps` 边界事实。
-2. **步骤 1｜子轨道 33-A + `44-1`（Azure 正式模型线 + 有效进程转储核查）**
-   - 启动 `yixun-face-auth-p2-c`（`127.0.0.1:8870`）与私有 SSH 隧道（`18870 → 8870`），启动隔离 Linux Nginx `1.30.8`（方案 A 原生 UDS）与单节点隔离 Java Harness（连 `face_d2_app_r08`，显式带 `-XX:-HeapDumpOnOutOfMemoryError`，核验 `D2-HARNESS-V1` 与 `jvmHeapDumpDisabled=true`）。
-   - 在运行态执行 **CP-43 有效进程转储只读核查**（采集正在运行的 Nginx master/worker PID 与 Python 容器 Uvicorn PID 的有效 `/proc/<pid>/limits` 及 `Dumpable`）。
-   - 严格按 §2.4 依次执行 **A-Pre → A-W1 →（等 62s）→ A-W2（含保持隧道畅通下真实 `docker stop`/`start` `yixun-face-auth-p2-c` 与密码/状态/撤销/业务复查）→（等 62s）→ A-W3（USER `429` + 第 3 账号 IP 未耗尽反向证明）→（等 `max(Retry-After)+2s`）→ A-W4（自然恢复复查）**。
-   - 采集步骤 1 的 Nginx `inotify`、容器 `runtimeWritableLayerDelta`、Servlet `spills`、Python `/tmp` & `docker diff` 及 `timing-summary`；随后正常停止 `yixun-face-auth-p2-c` 并核实 `exited` 与 8870 释放，停止步骤 1 Java 实例。
-3. **步骤 2｜`44-2`（目标 Linux HTTPS 下 `FACE_AUTH_ENABLED=false`）**
-   - 保持 `yixun-face-auth-p2-c` `exited` 且不启合成替身；启动 `faceAuthEnabled=false` 的隔离 Java 实例并绑定同一 Linux Nginx 方案 A UDS。
-   - 按 §4.1 合同请求矩阵依次验证 `FAPI-01`（`200`, `faceServiceAvailable=false`）、`FAPI-02/03/04/06/07`（全部 `503` 且推理 `sampleCount=0`）、密码登录、`/api/auth/me`、`/api/persons`、`/api/approvals/pending`、`FAPI-05` 本人撤销与登出/旧 JWT `401`。
-   - 优雅停止步骤 2 Java 实例；确认距 `t0(A-W4) >= 62s`。
-4. **步骤 3｜子轨道 33-B + `44-3`（本机回环受控合成推理替身线）**
-   - 启动本机独立回环端口的受控合成推理替身（严格非 `18870`），重启 `faceAuthEnabled=true` 的隔离 Java 实例指向该替身，验证 `D2-HARNESS-V1`。
-   - 依次执行 **B-Pre（`r08b_b_*` 8 组正常合成闭环夹具准备）→ B-W0（预热 8 次，不计入正式统计）→（等 62s）→ B-W1～B-W5（5 窗 × 16 次均衡轮转 = 每组 `n=10`，每窗自然等待 62s）→ B-W6（`44-3a` 慢替身 `5000 ms` 读取超时 `503` + `44-3b①` 未完整上传 + `44-3b②` 已受理断开走恢复闸门 `UNKNOWN → FINISHED/库事实 → RECONCILED`）**。
-   - 采集步骤 3 的 `inotify`、`runtimeWritableLayerDelta`、Servlet `spills`、脱敏描述性时序统计与 `anomalies`；清除本轮全部 `r08b_a_*` / `r08b_b_*` 合成账号与测试模板并核实 `face_d2_app_r08` 无残留 `ACTIVE` 模板。
-5. **步骤 4｜全量净核、清场与归档**
-   - 按 §5.4 逐项核对清场表，保留全部成功与失败脱敏回执至 `D:\tmp\yixun-r08-b2\`，整理实测结论至仓库证据文档，严禁自提 CP/Gate。
+### 5.2 R08-B2.2 实机操作顺序（待冻结与 walker 授权）
+
+1. **步骤 0｜入场预检。** 确认固定恢复标记无未核清写操作，检查 `8080/8766/8879/10093/13308/13328/18870/18443` 监听空闲。启动隔离 MySQL 8.4.8（`D:\tmp\yixun-d2-mysql84` / `13328`），验证预期 UUID、`log_bin=OFF`、隔离库结构和初始水位及 `face_d2_app` 摘要不变。经严格 Tailscale Ed25519 SSH 核验 Azure 内存、磁盘、`SwapTotal=0`、固定镜像、正式容器为 `exited` 及本轮外部资源基线；只读采集宿主与 Windows 转储边界。
+2. **步骤 1｜33-A + `44-1`：`A-Pre → A-W1 → A-W2 → A-W3 → A-W4`。** 正式容器经隔离隧道 `18870 → 8870` 供两 JVM 使用；采集运行态转储与零落盘观察。`A-Pre` 创建 6 组 `r08b_a_*` 隔离状态（未知组无账号、撤销模板只有空载荷）。`A-W1` 两轮共 12 次视觉拒绝，逐组在首轮后用同一未过期且已消费的挑战重放 6 次；`A-W2` 第三轮视觉拒绝 6 次，再做保持同一隧道的停容器 3 次 `503`、密码/状态/撤销与业务回归、同容器恢复后 1 次 `422`；`A-W3` 对两个账号自然触发 USER `429`，核对挑战保持 `ISSUED`、IP 桶仍有余额及第三账号立即返回 `422`；`A-W4` 核对两个账号自然恢复。正式时序仅计 6 组各 3 次视觉拒绝及相应挑战，重放、限频、服务故障和恢复探针另记。
+3. **步骤 2｜`S2` 对应 `44-2`。** A 的代理和 JVM 退出，正式容器保持 `exited`，8870 释放，不启合成替身。新建一对 `faceAuthEnabled=false` 的 JVM，保持同一双 UDS 拓扑。验证 `FAPI-01` 返回 `200` 且 `faceServiceAvailable=false`，`FAPI-02/03/04/06/07` 统一 `503`，推理调用与限频观测均无增加；密码、本人状态、本人撤销、登出和旧令牌失效保持正常。`QUERY_VIEWER` 对 `/api/persons` 为 `200`，对 `/api/approvals/pending` 为符合原 RBAC 的 `403`。
+4. **步骤 3｜33-B + `44-3`：`B-Pre → B-W0 → B-W1…B-W5 → B-W6`。** S2 的代理和 JVM 退出；正式容器继续 `exited`。新建开启人脸功能的双 JVM 指向独立回环端口（非 `18870`）的受控合成推理替身，替身只处理程序生成的 JPEG 和确定性向量 A/B。`B-Pre` 经 `FAPI-02/03/05` 与隔离状态迁移构造 8 组独立 `r08b_b_*` 夹具。`B-W0` 预热 8 次；之后 5 个自然窗口每窗 2 轮、每轮轮转起始组，共 80 次，每组 `n=10`。正向 `ACTIVE_MATCH` 单列，逐轮验登出及旧 JWT `401`；其余七组统一 `401 FACE_AUTH_FAILED`。`B-W6` 验证慢替身触发实际读取超时与 `503`，并区分未完整上传和已受理后断开。33-B 只证明合成输入下的后端裁决、故障和恢复边界，不作为正式识别或活体证据。
+5. **步骤 4｜清场与归档。** 按 §5.3、§5.4 核验所有阶段的代理存储、Servlet、端口、容器及数据库状态。只有既有恢复闸门已核清、JVM 和应用连接均已退出、且夹具所有权匹配时，才清除本轮合成夹具；保留公共失败审计和自然限频状态。仓外脱敏回执写入 `D:\tmp\yixun-r08-b2\`，记录运行 SHA、回执 SHA-256、验证结果及清场异常；不以客户端断开或未知结果自动重放写操作。
+
+`B-W6` 未完整上传仅发送约 40% 请求体，凭挑战仍为 `ISSUED`、推理及业务写入无增量和零落盘判定，边缘状态仅作观察。已受理后断开的恢复须同时具备以下四层证据，任一层不足即保持 `UNKNOWN`：
+
+1. 隔离且串行的 HTTPS 请求结束后，从完整且不变的冻结八字段日志基线中只新增 **一条 POST**；以该行的 `traceId` 和双 UDS `upstream` 定位节点。日志没有 URI 或 `operationId`；该归因依赖排他窗口，不能声称日志直接记录了二者。
+2. 同一操作 ID 的双节点回执均通过各自的 nonce/HMAC 和实例身份校验，且日志命中节点为确切 `FINISHED`、另一节点为确切签名 `UNKNOWN`，没有第二个执行节点。
+3. 合成替身独立确认只接受过一次完整的三帧 `LOGIN` 推理请求；观察到接受后才关闭客户端连接。客户端断开本身不能证明服务端执行结果。
+4. 隔离主库证实挑战 `CONSUMED`、模板及撤销水位不变，D2 摘要不变；双 JVM 只读状态检查和 Servlet/Nginx 零落盘观察通过。四层证据汇合后，既有恢复标记才从 `UNKNOWN` 转为 `RECONCILED`。
+
+R08-B2.2 当前仍为 **`NOT_RUN / PENDING_WALKER_AUTHORIZATION`**。正式进度为 **`15 / 28 PASS（53.6%）`**；`G2 = PASS`，`G0 / G1 / G3 = BLOCKED`，`G4 / G5 = NOT_STARTED`。本修订不变更 §1.1 的 CP/Gate 裁定。
 
 ### 5.3 异常停止条件（Abort Gates，触发任一条立即停测、留证并收尾）
 

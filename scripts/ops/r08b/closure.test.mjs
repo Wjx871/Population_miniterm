@@ -11,7 +11,7 @@ import { A_GROUPS, B_GROUPS, PHASES, createTimingSamples, runCampaign } from './
 import { ANALYZE, createSyntheticInference, syntheticJpeg } from './synthetic-inference.mjs';
 import { verifyAcceptedAbort, verifyIncompleteUpload } from './cancel-boundary.mjs';
 import { readWindowsDumpAudit } from './windows-dump-audit.mjs';
-import { BRANCH } from './entry-guard.mjs';
+import { BRANCH, FROZEN_BASE } from './entry-guard.mjs';
 
 function virtualClock() {
   let now = 0;
@@ -39,12 +39,25 @@ test('late buckets set the natural deadline; a user 429 never increments user or
   assert.equal(windows.snapshot(user).count, 0);
 });
 
-function scenario(clock, { rateKeyChanged = false, failAt, failChallenge = false, wrongAbort = false } = {}) {
+function timingResponse(status, durationMs, traceId, data, errorCode = null) {
+  return { status, durationMs, traceId, errorCode, body: { code: status, message: 'fixture', timestamp: 1, data } };
+}
+
+const successfulLoginData = { token: 'fixture-only-token', tokenType: 'Bearer', expiresIn: 3600, user: {} };
+
+function scenario(clock, { rateKeyChanged = false, failAt, failChallenge = false, wrongAbort = false,
+  wrongAudit = false, unprovenControl = false, unprovenLogout = false } = {}) {
   const submitted = [];
   const issued = new Map();
   const hit = new Map();
+  const nginx = new Map();
   let phase;
   let sealed = false;
+  function respond(endpoint, status, durationMs, data = null, errorCode = null) {
+    const traceId = (nginx.size + 1).toString(16).padStart(32, '0');
+    nginx.set(traceId, { traceId, endpoint, status, requestTimeMs: durationMs - 1, upstreamTimeMs: durationMs - 2 });
+    return timingResponse(status, durationMs, traceId, data, errorCode);
+  }
   const fixtureGroups = ['ACTIVE_MATCH', 'ACTIVE_NONMATCH', 'REVOKED', 'DISABLED_USER', 'DISABLED_ROLE', 'SYSTEM_ADMIN_LEGACY_ACTIVE'];
   return { submitted, adapter: {
     async enter(next) { phase = next; return { rateLimitKeyFingerprint: rateKeyChanged && phase === 'S2' ? 'b'.repeat(64) : 'a'.repeat(64) }; },
@@ -52,8 +65,13 @@ function scenario(clock, { rateKeyChanged = false, failAt, failChallenge = false
       return track === 'A' ? true : { verified: true, reauthGroups: fixtureGroups }; },
     async challenge({ group }) {
       clock.advance(10);
-      if (phase === failAt && failChallenge) return { status: 429, errorCode: 'RATE_LIMITED', durationMs: 10 };
-      const challenge = Symbol(group); issued.set(challenge, 'ISSUED'); return { status: 200, challenge };
+      if (phase === failAt && failChallenge) return respond('FAPI-06', 429, 10,
+        { errorCode: 'RATE_LIMITED', 'must-never-leave-adapter': 'fixture-only' }, 'RATE_LIMITED');
+      const challenge = Symbol(group);
+      const action = issued.size % 2 === 0 ? 'TURN_LEFT' : 'TURN_RIGHT';
+      issued.set(challenge, 'ISSUED');
+      return { ...respond('FAPI-06', 200, 10, { purpose: 'LOGIN', action, challengeId: 'fixture-only-challenge',
+        expiresAt: 120000, expiresIn: 120, capturePolicy: {} }), challenge };
     },
     async observeChallenge(ref) { return { status: issued.get(ref), unexpired: true }; },
     async login(call) {
@@ -68,16 +86,33 @@ function scenario(clock, { rateKeyChanged = false, failAt, failChallenge = false
       }
       issued.set(challenge, 'CONSUMED');
       if (sealed) return { status: 503, errorCode: 'FACE_SERVICE_UNAVAILABLE' };
-      if (track === 'A') return { status: 422, errorCode: 'NO_FACE' };
-      return group === 'ACTIVE_MATCH' ? { status: 200, durationMs: 10 } : { status: 401, errorCode: 'FACE_AUTH_FAILED', durationMs: 15 };
+      if (track === 'A') return respond('FAPI-07', 422, 15, { errorCode: 'NO_FACE' }, 'NO_FACE');
+      return group === 'ACTIVE_MATCH' ? respond('FAPI-07', 200, 10, successfulLoginData)
+        : respond('FAPI-07', 401, 15, { errorCode: 'FACE_AUTH_FAILED' }, 'FACE_AUTH_FAILED');
     },
-    async logout() { return true; },
+    async logout(response) { assert.equal(response.body.data.token, successfulLoginData.token);
+      return { status: 200, ...(unprovenLogout ? { transportError: 'UNKNOWN' } : {}) }; },
+    async staleJwt(response) { assert.equal(response.body.data.token, successfulLoginData.token); return { status: 401 }; },
+    async nginxTiming({ traceId }) { return nginx.get(traceId); },
+    async javaTiming() {
+      return ['A', 'B'].map((nodeId, sampleCount) => ({ nodeId, sampleCount, timeoutCount: 0, droppedCount: 0,
+        p50Ms: sampleCount ? 12 : null, p95Ms: sampleCount ? 12 : null, maxMs: sampleCount ? 12 : null,
+        byPurpose: Object.fromEntries(['ENROLL', 'UPDATE', 'LOGIN', 'OTHER'].map((name) => [name,
+          { count: name === 'LOGIN' ? sampleCount : 0, timeoutCount: 0 }])) }));
+    },
+    async failureAudit(track) {
+      const rows = track === 'A' ? 38 : 77;
+      return { rows, nullUserRows: rows, sensitiveFields: wrongAudit && track === 'B' ? 1 : 0,
+        byEvent: { FACE_LOGIN_FAILED: rows, FACE_RATE_LIMITED: 0, FACE_SERVICE_ERROR: track === 'A' ? 3 : 2,
+          ...(wrongAudit && track === 'B' ? { 'must-never-leave-adapter': 1 } : {}) } };
+    },
     async stopFormal() { sealed = true; return { state: 'exited', tunnelPid: 77 }; },
     async restartFormal() { sealed = false; return { state: 'running', tunnelPid: 77, probes: [401, 404, 200, 200] }; },
     async checks(kind) {
       const ok = { status: 200 };
       const unavailable = { status: 503, errorCode: 'FACE_SERVICE_UNAVAILABLE' };
-      return { password: ok, me: ok, persons: ok, approvals: { status: 403 }, status: { ...ok, faceServiceAvailable: false },
+      return { password: unprovenControl ? { ...ok, transportError: 'UNKNOWN' } : ok,
+        me: ok, persons: ok, approvals: { status: 403 }, status: { ...ok, faceServiceAvailable: false },
         revoke: ok, logout: ok, oldJwt: { status: 401 }, ...(kind === '44-2' ? { reauth: unavailable, enroll: unavailable,
           update: unavailable, challenge: unavailable, faceLogin: { ...unavailable, loginBucketDelta: 0, inferenceDelta: 0 } } : {}) };
     },
@@ -96,42 +131,91 @@ test('complete virtual-clock campaign: bounded windows, six replays and eight gr
   assert.equal(submitted.filter((row) => row.inWindowReplay).length, 6);
   assert.equal(submitted.filter((row) => row.phase === 'A-W3').length, 13);
   assert.equal(submitted.filter((row) => row.phase === 'B-W0').length, 8);
-  assert.equal(result.statistics.attempted, 80);
+  const a = result.statistics.tracks['33-A'];
+  const b = result.statistics.tracks['33-B'];
+  assert.equal(a.attempted, 18);
+  assert.equal(b.attempted, 80);
   assert.ok(result.statistics.complete && result.statistics.anomalies.length === 0);
-  assert.ok(Object.values(result.statistics.groups).every((row) => row.n === 10));
-  assert.deepEqual(result.statistics.differences.ACTIVE_NONMATCH, { p50VsControlMs: 5, p95VsControlMs: 5 });
+  assert.deepEqual(Object.keys(a.rejectionGroups), A_GROUPS);
+  assert.deepEqual(Object.keys(b.rejectionGroups), B_GROUPS.slice(1));
+  for (const [summary, samples] of [[a, 3], [b, 10]]) {
+    for (const row of Object.values(summary.rejectionGroups)) for (const endpoint of ['FAPI-06', 'FAPI-07']) {
+      assert.ok(['client', 'nginxRequest', 'nginxUpstream'].every((layer) => row[endpoint][layer].n === samples));
+    }
+  }
+  assert.deepEqual(b.rejectionComparisons['FAPI-07'].client.versusPositiveControl.ACTIVE_NONMATCH,
+    { p50VsControlMs: 5, p95VsControlMs: 5 });
+  assert.equal(b.rejectionComparisons['FAPI-07'].client.maxP50DiffMs, 0);
+  assert.equal(b.rejectionComparisons['FAPI-07'].client.p95SpanMs, 0);
+  assert.deepEqual(a.layerObservationScope.client.formalPhases, ['A-W1', 'A-W2']);
+  assert.deepEqual(b.layerObservationScope.nginx.warmupPhases, ['B-W0']);
+  assert.equal(b.layerObservationScope.java.perEndpoint, false);
+  assert.equal(b.java[0].p50Ms, null);
+  assert.equal(b.java[1].byPurpose.LOGIN.count, 1);
+  assert.equal(b.positiveControl['FAPI-07'].client.n, 10);
+  assert.equal(b.warmup.positiveControl['FAPI-07'].client.n, 1);
+  assert.equal(b.positiveControl.logoutCount, 11);
+  assert.equal(b.positiveControl.oldJwtRejectedCount, 11);
+  assert.equal(b.positiveControl.logoutVerifiedCount, 11);
+  assert.deepEqual(b.positiveControl.sessionChecks.map((row) => row.round), Array.from({ length: 11 }, (_, i) => i));
+  const actionTotal = ({ randomActions }) => Object.values(randomActions).reduce((sum, v) => sum + v, 0);
+  assert.deepEqual([a, b, b.warmup].map(actionTotal), [18, 80, 8]);
+  assert.deepEqual([a.failureAudit, b.failureAudit].map(({ rows, nullUserRows, sensitiveFields }) => [rows, nullUserRows, sensitiveFields]),
+    [[38, 38, 0], [77, 77, 0]]);
+  assert.equal(b.failureAudit.byEvent.FACE_LOGIN_FAILED, 77);
+  assert.doesNotMatch(JSON.stringify(result), /fixture-only/u);
   assert.ok(receipts.filter((r) => r.action === 'WAIT').every((r) => r.waitedMs >= 60_000));
 });
 
 test('changed key on restart, unexpected reply, and false cancellation claim stop the run', async () => {
   for (const [options, code] of [[{ rateKeyChanged: true }, 'R08B2_RATE_KEY_CHANGED'],
     [{ failAt: 'B-W1' }, 'R08B2_TIMING_ANOMALY'], [{ failAt: 'B-W1', failChallenge: true }, 'R08B2_TIMING_ANOMALY'],
-    [{ wrongAbort: true }, 'R08B2_INCOMPLETE_UPLOAD_UNVERIFIED']]) {
+    [{ wrongAbort: true }, 'R08B2_INCOMPLETE_UPLOAD_UNVERIFIED'], [{ wrongAudit: true }, 'R08B2_FAILURE_AUDIT'],
+    [{ unprovenControl: true }, 'R08B2_UNEXPECTED_RESPONSE'], [{ unprovenLogout: true }, 'R08B2_TIMING_ANOMALY']]) {
     const clock = virtualClock();
     const { adapter, submitted } = scenario(clock, options);
     const receipts = [];
     await assert.rejects(runCampaign(adapter, { windows: clock.windows, record: (row) => receipts.push(row) }), { code });
     if (options.failAt) {
       assert.equal(receipts.at(-1).statistics.anomalies.length, 1);
-      assert.equal(receipts.at(-1).statistics.attempted, 1);
+      assert.equal(receipts.at(-1).statistics.tracks['33-B'].attempted, 1);
       assert.equal(receipts.at(-1).statistics.anomalies[0].endpoint, options.failChallenge ? 'FAPI-06' : 'FAPI-07');
       assert.ok(submitted.filter((row) => row.phase === options.failAt).length <= 1);
       assert.doesNotMatch(JSON.stringify(receipts), /must-never-leave-adapter/u);
+    }
+    if (options.wrongAudit) {
+      assert.equal(receipts.at(-1).statistics.anomalies[0].sensitiveFields, 1);
+      assert.doesNotMatch(JSON.stringify(receipts), /must-never-leave-adapter/u);
+    }
+    if (options.unprovenLogout) {
+      assert.equal(receipts.at(-1).statistics.tracks['33-B'].positiveControl.logoutVerifiedCount, 0);
+      assert.deepEqual(receipts.at(-1).statistics.anomalies[0].reason, ['POSITIVE_CONTROL_SESSION']);
     }
   }
 });
 
 test('timing uses nearest rank, excludes non-contract replies, and cannot replace an anomaly', () => {
   const stats = createTimingSamples();
-  for (let n = 1; n <= 10; n++) stats.add('ACTIVE_MATCH', n, { status: 200, durationMs: n });
-  stats.add('ACTIVE_NONMATCH', 1, { status: 429, errorCode: 'RATE_LIMITED', durationMs: 300 });
-  stats.add('ACTIVE_NONMATCH', 2, { transportError: 'TIMEOUT', durationMs: 6_000 });
-  stats.add('ACTIVE_NONMATCH', 3, { status: 401, errorCode: 'FACE_AUTH_FAILED', durationMs: 11 });
-  assert.throws(() => stats.add('ACTIVE_NONMATCH', 1, { status: 401, errorCode: 'FACE_AUTH_FAILED', durationMs: 12 }),
-    { code: 'R08B2_TIMING_SAMPLE_REPLAY' });
+  const add = (group, round, status, durationMs, errorCode = null) => {
+    const endpoint = 'FAPI-07';
+    const traceId = round.toString(16).padStart(32, '0');
+    const result = status === null ? { transportError: 'TIMEOUT', durationMs }
+      : timingResponse(status, durationMs, traceId, errorCode ? { errorCode } : successfulLoginData, errorCode);
+    return stats.add({ track: 'B', group, round, endpoint, result, challengeStatus: 'CONSUMED',
+      session: { logoutStatus: 200, staleJwtStatus: 401 },
+      nginx: { traceId, endpoint, status, requestTimeMs: durationMs + 1, upstreamTimeMs: durationMs + 2 } });
+  };
+  for (let n = 1; n <= 10; n++) assert.equal(add('ACTIVE_MATCH', n, 200, n), true);
+  assert.equal(add('ACTIVE_NONMATCH', 1, 429, 300, 'RATE_LIMITED'), false);
+  assert.equal(add('ACTIVE_NONMATCH', 2, null, 6_000), false);
+  assert.equal(add('ACTIVE_NONMATCH', 3, 401, 11, 'FACE_AUTH_FAILED'), true);
+  assert.throws(() => add('ACTIVE_NONMATCH', 1, 401, 12, 'FACE_AUTH_FAILED'), { code: 'R08B2_TIMING_SAMPLE_REPLAY' });
   const out = stats.summary();
-  assert.deepEqual(out.groups.ACTIVE_MATCH, { n: 10, p50Ms: 5, p95Ms: 10, maxMs: 10 });
-  assert.equal(out.groups.ACTIVE_NONMATCH.n, 1);
+  const b = out.tracks['33-B'];
+  assert.deepEqual(b.positiveControl['FAPI-07'].client, { n: 10, minMs: 1, p50Ms: 5, p95Ms: 10, maxMs: 10 });
+  assert.deepEqual(b.positiveControl['FAPI-07'].nginxRequest, { n: 10, minMs: 2, p50Ms: 6, p95Ms: 11, maxMs: 11 });
+  assert.deepEqual(b.positiveControl['FAPI-07'].nginxUpstream, { n: 10, minMs: 3, p50Ms: 7, p95Ms: 12, maxMs: 12 });
+  assert.equal(b.rejectionGroups.ACTIVE_NONMATCH['FAPI-07'].client.n, 1);
   assert.deepEqual(out.anomalies.map((a) => [a.status, a.transportError]), [[429, null], [null, 'TIMEOUT']]);
 });
 
@@ -235,24 +319,32 @@ test('cancel helper protects UNKNOWN and only reconciles against a signed FINISH
   }
 });
 
-test('entry performs zero probes by default or without authorization; all five live guards fail closed', async () => {
+test('entry performs zero probes by default or without authorization; live guards fail closed', async () => {
   const frozen = 'f'.repeat(40);
   const repo = process.cwd();
   const env = { R08_B2_AUTHORIZED: '1', R08_B2_FROZEN_SHA: frozen };
   const noGit = () => assert.fail('must not execute git');
-  assert.equal((await main([], { readGit: noGit })).liveRun, 'NOT_RUN');
+  const planned = await main([], { readGit: noGit });
+  assert.equal(planned.liveRun, 'NOT_RUN');
+  assert.deepEqual(planned.blockers, []);
   await assert.rejects(main(['--run-r08-b2'], { env: {}, readGit: noGit }), { code: 'R08B2_AUTHORIZATION_REQUIRED' });
   for (const [key, value] of [['HOST', 'localhost'], ['PORT', '3306'], ['SCHEMA', 'face_d2_app']]) {
     await assert.rejects(main(['--run-r08-b2'], { env: { ...env, [`R08_B2_DB_${key}`]: value }, readGit: noGit }), { code: 'R08B2_DATABASE_TARGET' });
   }
+  await assert.rejects(main(['--run-r08-b2'], { env, readGit: noGit, platform: 'linux' }), { code: 'R08B2_WINDOWS_CHECKOUT_REQUIRED' });
   const git = (...values) => {
-    const replies = [frozen, BRANCH, repo, '', ' M .gitignore\0 M scripts/windows/start_all.bat\0?? .agent-teams/smoke\0'];
+    const replies = [frozen, BRANCH, repo, '', ' M .gitignore\0 M scripts/windows/start_all.bat\0?? .agent-teams/smoke\0', ''];
     for (const [i, value] of values) replies[i] = value;
-    return async () => replies.shift();
+    return async (args) => {
+      if (replies.length === 1) assert.deepEqual(args, ['merge-base', '--is-ancestor', FROZEN_BASE, frozen]);
+      const result = replies.shift();
+      if (result instanceof Error) throw result;
+      return result;
+    };
   };
   for (const [readGit, code] of [[git([0, '0'.repeat(40)]), 'R08B2_FROZEN_HEAD_MISMATCH'], [git([1, 'main']), 'R08B2_BRANCH_MISMATCH'],
     [git([3, 'staged\0']), 'R08B2_DIRTY_CHECKOUT'], [git([4, ' M src/file\0']), 'R08B2_DIRTY_CHECKOUT'],
-    [git(), 'R08B2_SINGLE_UDS_TOPOLOGY_NOT_APPROVED']]) {
+    [git([5, new Error('not ancestor')]), 'R08B2_FROZEN_ANCESTOR_REQUIRED']]) {
     await assert.rejects(main(['--run-r08-b2'], { readGit, root: repo, env, platform: 'win32' }), { code });
   }
 });
