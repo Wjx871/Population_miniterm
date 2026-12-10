@@ -10,6 +10,7 @@ import com.fasterxml.jackson.core.StreamReadFeature;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sun.management.HotSpotDiagnosticMXBean;
 import com.wjx871.population.PopulationMinitermApplication;
 import com.wjx871.population.cache.OptionalRedisService;
 import com.wjx871.population.faceauth.IsolatedBusinessHarnessMain.HarnessInstance;
@@ -29,6 +30,7 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.lang.management.ManagementFactory;
 import java.net.InetAddress;
 import java.net.ProxySelector;
 import java.net.URI;
@@ -76,6 +78,7 @@ public final class IsolatedMySqlBusinessHarnessMain {
     private static final int BOOTSTRAP_BYTES = 8 * 1024;
     private static final int READ_TIMEOUT_MS = 5000;
     private static final int CONNECT_TIMEOUT_MS = 1500;
+    private static final String HEAP_DUMP_OPTION = "HeapDumpOnOutOfMemoryError";
     private static final Duration PROBE_DEADLINE = Duration.ofSeconds(2);
     private static final Pattern ORIGIN = Pattern.compile("http://127\\.0\\.0\\.1:([1-9][0-9]{0,4})");
     private static final Pattern IDENTIFIER = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._:-]{0,63}");
@@ -87,7 +90,8 @@ public final class IsolatedMySqlBusinessHarnessMain {
             "expectedServerUuid", "expectedDatadir", "inferenceBaseUrl", "inferenceToken", "modelBundleVersion",
             "preprocessVersion", "policyVersion", "proofKey");
     private static final Set<String> OPTIONAL = Set.of("businessPort", "hikariMaxPoolSize", "consentVersion",
-            "templateKeyVersion", "templateMasterKey", "templatePreviousKeys", "rateLimitKey", "jwtSecret", "nodeId");
+            "templateKeyVersion", "templateMasterKey", "templatePreviousKeys", "rateLimitKey", "jwtSecret", "nodeId",
+            "faceAuthEnabled");
     private static final Set<String> R08_EXPLICIT_FIELDS = Set.of("nodeId", "consentVersion", "templateKeyVersion",
             "templateMasterKey", "templatePreviousKeys", "rateLimitKey", "jwtSecret");
     private static final ObjectMapper JSON = new ObjectMapper(JsonFactory.builder()
@@ -115,7 +119,7 @@ public final class IsolatedMySqlBusinessHarnessMain {
             stage = "DATABASE_PREFLIGHT";
             FaceP1MySql84TestDb.verifyD2(config.db());
             stage = "INFERENCE_PREFLIGHT";
-            probeInference(config);
+            if (config.faceAuthEnabled()) probeInference(config);
             stage = "BUSINESS_STARTUP";
             var timings = new InferenceTimings();
             String digest = configDigest(config);
@@ -141,6 +145,8 @@ public final class IsolatedMySqlBusinessHarnessMain {
                     fields.put("modelBundleVersion", config.modelBundleVersion());
                     fields.put("preprocessVersion", config.preprocessVersion());
                     fields.put("policyVersion", config.policyVersion());
+                    fields.put("faceAuthEnabled", config.faceAuthEnabled());
+                    fields.put("jvmHeapDumpDisabled", jvmHeapDumpDisabled());
                     if (config.nodeId() != null) {
                         fields.put("nodeId", config.nodeId());
                         fields.put("sharedConfigDigest", sharedConfigDigest(context.getEnvironment()));
@@ -171,7 +177,7 @@ public final class IsolatedMySqlBusinessHarnessMain {
                   String modelBundleVersion, String preprocessVersion, String policyVersion, String proofKey,
                   int businessPort, int hikariMaxPoolSize, String consentVersion, String templateKeyVersion,
                   String templateMasterKey, String templatePreviousKeys, String rateLimitKey, String jwtSecret,
-                  String nodeId) {
+                  String nodeId, boolean faceAuthEnabled) {
         @Override public String toString() { return "D2 Harness configuration"; }
     }
 
@@ -205,6 +211,8 @@ public final class IsolatedMySqlBusinessHarnessMain {
         if (R08_SCHEMA.equals(db.expectedSchema()) && !names.containsAll(R08_EXPLICIT_FIELDS)) throw invalid();
         String nodeId = fields.has("nodeId") ? requiredText(fields, "nodeId") : null;
         if (nodeId != null && !NODE_ID.matcher(nodeId).matches()) throw invalid();
+        JsonNode enabled = fields.get("faceAuthEnabled");
+        if (enabled != null && !enabled.isBoolean()) throw invalid();
         int dbPort;
         try {
             dbPort = db.port();
@@ -236,7 +244,7 @@ public final class IsolatedMySqlBusinessHarnessMain {
         return new Config(db, origin, token, model, preprocess, policy, proof, businessPort,
                 integer(fields, "hikariMaxPoolSize", 10, 6, 32),
                 identifier(fields, "consentVersion", "face-consent-v0.2"), keyVersion, masterKey,
-                previousKeys(fields, keyVersion), rateKey, jwt, nodeId);
+                previousKeys(fields, keyVersion), rateKey, jwt, nodeId, enabled == null || enabled.booleanValue());
     }
 
     static FaceP1MySql84TestDb.D2Settings requireR08Database(boolean required, FaceP1MySql84TestDb.D2Settings db) {
@@ -259,6 +267,7 @@ public final class IsolatedMySqlBusinessHarnessMain {
                 || !a.templateKeyVersion().equals(b.templateKeyVersion()) || !a.templateMasterKey().equals(b.templateMasterKey())
                 || !a.templatePreviousKeys().equals(b.templatePreviousKeys()) || !a.rateLimitKey().equals(b.rateLimitKey())
                 || !a.jwtSecret().equals(b.jwtSecret()) || a.hikariMaxPoolSize() != b.hikariMaxPoolSize()
+                || a.faceAuthEnabled() != b.faceAuthEnabled()
                 || a.nodeId() == null || b.nodeId() == null
                 || a.nodeId().equals(b.nodeId()) || a.proofKey().equals(b.proofKey())
                 || (a.businessPort() != 0 && a.businessPort() == b.businessPort())) {
@@ -355,19 +364,20 @@ public final class IsolatedMySqlBusinessHarnessMain {
 
     static String configDigest(Config config) {
         var db = config.db();
-        return sha256(String.join("\n", "profile=" + PROFILE, "dbHost=" + LOOPBACK, "dbPort=" + db.port(),
+        String material = String.join("\n", "profile=" + PROFILE, "dbHost=" + LOOPBACK, "dbPort=" + db.port(),
                 "dbSchema=" + db.expectedSchema(), "dbServerUuid=" + db.expectedServerUuid().toLowerCase(Locale.ROOT),
                 "dbDatadirSha256=" + sha256(db.expectedDatadir()), "revocationMode=" + REVOCATION_MODE,
                 "inferenceOrigin=" + config.inferenceOrigin(), "modelBundleVersion=" + config.modelBundleVersion(),
                 "preprocessVersion=" + config.preprocessVersion(), "policyVersion=" + config.policyVersion(),
-                "readTimeoutMs=" + READ_TIMEOUT_MS));
+                "readTimeoutMs=" + READ_TIMEOUT_MS);
+        return sha256(config.faceAuthEnabled() ? material : material + "\nfaceAuthEnabled=false");
     }
 
     /** Fingerprint the resolved settings, never the caller's copy of the bootstrap. */
     static String sharedConfigDigest(Environment environment) {
         var values = new ArrayList<String>();
         values.add("R08-SHARED-CONFIG-V1");
-        for (String name : List.of("face.auth.consent-version", "face.auth.template-key.version",
+        for (String name : List.of("face.auth.enabled", "face.auth.consent-version", "face.auth.template-key.version",
                 "face.auth.inference.base-url", "face.auth.inference.connect-timeout-ms",
                 "face.auth.inference.read-timeout-ms", "spring.datasource.hikari.maximum-pool-size",
                 "population.redis.enabled", "population.datasource.replica.enabled",
@@ -438,7 +448,7 @@ public final class IsolatedMySqlBusinessHarnessMain {
                 Map.entry("security.jwt.revocation.mode", REVOCATION_MODE),
                 Map.entry("security.jwt.revocation.production", "false"),
                 Map.entry("security.jwt.revocation.allow-zero-cutoff-for-test", "false"),
-                Map.entry("face.auth.enabled", "true"),
+                Map.entry("face.auth.enabled", Boolean.toString(config.faceAuthEnabled())),
                 Map.entry("face.auth.service-available", "true"),
                 Map.entry("face.auth.consent-version", config.consentVersion()),
                 Map.entry("face.auth.template-key.version", config.templateKeyVersion()),
@@ -497,7 +507,8 @@ public final class IsolatedMySqlBusinessHarnessMain {
                 || timed.timings() != timings || !(timed.delegate() instanceof HttpFaceInferenceClient)
                 || !timed.isConfigured()
                 || context.getBeanProvider(FaceMockShell.class).getIfAvailable() != null
-                || !context.getBean(FaceAuthAvailability.class).available()
+                || context.getBean(FaceAuthAvailability.class).available() != config.faceAuthEnabled()
+                || context.getBean(FaceAuthProperties.class).isEnabled() != config.faceAuthEnabled()
                 || !context.getBean(FaceRateLimitService.class).hasKey()
                 || !context.getBean(FaceTemplateCryptoService.class).hasActiveKey()
                 || context.getBean(OptionalRedisService.class).enabled()) {
@@ -526,6 +537,28 @@ public final class IsolatedMySqlBusinessHarnessMain {
             throw new IllegalStateException("D2 durable revocation checkpoint is not ready");
         }
         return port;
+    }
+
+    static boolean jvmHeapDumpDisabled() {
+        try {
+            var diagnostics = ManagementFactory.getPlatformMXBean(HotSpotDiagnosticMXBean.class);
+            return diagnostics != null && heapDumpDisabled(ManagementFactory.getRuntimeMXBean().getInputArguments(),
+                    diagnostics.getVMOption(HEAP_DUMP_OPTION).getValue());
+        } catch (RuntimeException | LinkageError unavailable) {
+            // Do not report a safe state if the JVM does not expose both checks.
+            return false;
+        }
+    }
+
+    static boolean heapDumpDisabled(List<String> arguments, String effectiveValue) {
+        if (!"false".equals(effectiveValue)) return false;
+        boolean explicitlyDisabled = false;
+        for (String argument : arguments) {
+            if (argument.equals("-XX:HeapDumpPath") || argument.startsWith("-XX:HeapDumpPath=")) return false;
+            if (argument.equals("-XX:-" + HEAP_DUMP_OPTION)) explicitlyDisabled = true;
+            else if (argument.equals("-XX:+" + HEAP_DUMP_OPTION)) explicitlyDisabled = false;
+        }
+        return explicitlyDisabled;
     }
 
     static void probeInference(Config config) throws IOException {

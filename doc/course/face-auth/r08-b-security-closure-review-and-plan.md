@@ -124,23 +124,25 @@
 
 ### 3.3 SOP-43-A：MySQL `ROW` binlog、备份与恢复后撤销重放规程（书面 SOP，未在生产执行）
 
-> **声明**：本节为面向团队目标部署（如启用 `--log-bin=mysql-bin --binlog-format=ROW` 的 MySQL 实例）的可执行书面 SOP，**不代表团队或生产库已完成相关运维配置或演练；R08-B 严禁删除任何既有数据、备份或 binlog**。
+> **声明**：本节为面向团队目标部署（如启用 `--log-bin=mysql-bin --binlog-format=ROW` 的 MySQL 实例）的书面恢复规程。尚未进行实际恢复、生产演练或删除数据、备份、binlog；不得将核对示例当成生产恢复脚本。
 
 | 阶段 | 责任角色 | 强制核查点 / 操作步骤 | 异常阻断条件 |
 | --- | --- | --- | --- |
-| **1. 基线与保留期治理** | 数据库运维（赵书亚）+ 后端（walker） | 确认目标库 `binlog_expire_logs_seconds` 为有界短窗口（建议 ≤ 7 天且符合课程/组织合规）；核实逻辑/物理备份文件静态加密、仅运维专用账号可读、禁用 `general_log`、慢查询日志不记录带参敏感 SQL；固化**不可变撤销台账**（独立于可回滚业务快照的 `face_revocation_journal` 或已归档脱敏 `FACE_REVOKE` 审计事件，仅含 `user_id`、`template_version`、`revoked_at`、事件时间，无生物向量）。 | 备份明文存放于公用目录、binlog 无过期上限、或撤销事件无独立留档 → **阻断上线**。 |
+| **1. 基线与保留期治理** | 数据库运维（赵书亚）+ 后端（walker） | 确认目标库 `binlog_expire_logs_seconds` 有界（建议 ≤ 7 天且符合组织合规）；核实备份静态加密、仅运维账号可读，`general_log` 关闭且慢日志不记带参敏感 SQL。独立于业务快照保存外部不可变撤销台账，以稳定事件标识、有序时间水位、用户及模板版本标识覆盖全部撤销路径，包括本人 FAPI-05 和未来获准的管理员清理（如 FR-10），不归档载荷。同库 `operation_log` 会随业务库快照或 PITR 一起回滚，不能单独证明恢复点后的撤销已全部重放。 | 备份明文存放于公用目录、binlog 无过期上限、台账覆盖不全或不独立 → **阻断上线**。 |
 | **2. 故障恢复前置冻结** | 后端（walker）+ 数据库运维 | 执行任何时间点恢复（PITR）或历史备份回档**之前**，必须先将全部应用实例置为 `FACE_AUTH_ENABLED=false`（确认 `FAPI-01` 返回 `faceServiceAvailable=false`，原密码登录与 `FAPI-05` 仍独立可用），严禁在未完成撤销重放前开放人脸登录。 | 未先关闭人脸开关即回档开放流量 → **立即阻断并停用人脸入口**。 |
-| **3. 恢复后撤销重放与载荷核验** | 数据库运维 + 后端复核 | 备份/PITR 恢复完成后，按时间顺序重放恢复点之后直至恢复前的所有 `FACE_REVOKE` 记录：对受影响用户执行原子 `UPDATE face_template SET status='REVOKED', embedding_ciphertext=NULL, aes_nonce=NULL, aes_tag=NULL, revoked_at=<ts>, updated_at=<ts> WHERE user_id=? AND status='ACTIVE'`；同步推进 `jwt_revocation` 权威水位（`DURABLE_DB_REQUIRED`）；核对只读 SQL：`SELECT COUNT(*) FROM face_template WHERE status='REVOKED' AND (embedding_ciphertext IS NOT NULL OR aes_nonce IS NOT NULL OR aes_tag IS NOT NULL)` 必须为 `0`。 | 撤销台账缺失/时间不连续、重放 SQL 影响行数与台账不一致、或载荷 `NULL` 核查非 `0` → **阻断恢复人脸开关，维持密码登录并人工审计**。 |
-| **4. 放行与留痕** | 双方签字 | 核验恢复后历史已撤销用户调用 `FAPI-01` 为 `REVOKED`、`FAPI-07` 返回 `401 FACE_AUTH_FAILED` 后，方可经审批重新评估开启 `FACE_AUTH_ENABLED=true`；归档脱敏恢复核验记录。 | 任一已撤销账号仍处于 `ACTIVE` → **立即阻断并强制回滚人脸开关至 `false`**。 |
+| **3. 关闭态恢复、撤销重放与只读事实核验** | 数据库运维 + 后端复核 | 依外部不可变台账核对恢复点至冻结点的完整性，再使用单独评审、可追溯且满足幂等与事务约束的恢复操作。保持 `FACE_AUTH_ENABLED=false`，只读对账：模板 `REVOKED`、`embedding_ciphertext`/`aes_nonce`/`aes_tag` 全 `NULL`、`row_version` 演进、`active_user_id` 生成列与唯一约束、`face_consent_record` 撤销状态、`face_challenge` 过期或明确失效，以及 `DURABLE_DB_REQUIRED` 的 `jwt_revocation`/`jwt_revocation_checkpoint` 权威水位。FAPI-01 核对本人状态；合法 FAPI-07 此时应返回 `503 FACE_SERVICE_UNAVAILABLE`。 | 台账不连续、版本谓词冲突、载荷非空、挑战仍可被恢复快照复活或撤销水位未核实 → **保持关闭，人工审计**。 |
+| **4. 隔离恢复演练或受控重开后的行为核验** | 双方签字 | 在隔离恢复演练环境启用人脸功能，或在阶段 3 审批通过后受控重启；重新签发挑战，使用符合门禁条件的获准验证输入，单独验证已撤销用户 FAPI-07 返回 `401 FACE_AUTH_FAILED`，同时核对 FAPI-01 为 `REVOKED`。保存脱敏核验记录。 | 任何撤销账号仍 `ACTIVE`、签发了人脸 JWT 或无法证实后置拒绝 → **停止并保持或恢复关闭态**。 |
+
+冻结实现的 [`revokeActive`](../../../src/main/resources/mapper/FaceAuthTemplateMapper.xml) 以模板版本和行版本等谓词更新，清空三列载荷并递增 `row_version`；`active_user_id` 由状态生成，不能手工赋值。[`FaceLifecycleTxService.revoke`](../../../src/main/java/com/wjx871/population/faceauth/FaceLifecycleTxService.java) 同事务执行 `revokeOutstanding`，本人登记/更新挑战也受模板状态或版本复核约束；[`face_challenge` 的消费与过期语义](../../../src/main/resources/mapper/FaceAuthChallengeMapper.xml) 要单独核对，不能假定正常撤销会批量删除或失效所有挑战。恢复前仍须评审旧挑战的过期/失效处理及业务、同意、审计与会话水位的一致性；简化 `UPDATE` 不可直接用于生产恢复。
 
 ### 3.4 SOP-43-B：模板加密密钥轮换与退役规程（书面 SOP，未在生产执行）
 
-> **声明**：本节为可执行书面 SOP，**不代表已执行实际密钥退役；R08-B 严禁删除任何既有密钥文件或修改生产密钥配置**。
+> **声明**：仅书面规程。本轮不轮换、退役或删除任何密钥，不修改生产密钥配置，不执行数据库恢复或离线重加密作业。
 
 | 阶段 | 责任角色 | 强制核查点 / 操作步骤 | 异常阻断条件 |
 | --- | --- | --- | --- |
-| **1. 双读引入新主密钥** | 后端（walker）+ 部署运维 | 在受控秘密存储中生成新 32 B 随机主密钥及新版本号 `K_new`；将原主密钥 `K_old` 移入 `FACE_TEMPLATE_PREVIOUS_KEYS`（`K_old:<base64>`），配置 `FACE_TEMPLATE_KEY_VERSION=K_new` 与 `FACE_TEMPLATE_KEY_MATERIAL=<K_new>`；按批次滚动重启并核对 `FaceTemplateCryptoService.hasActiveKey()==true`、既有 `K_old` 模板登录可用、新登记/更新写入 `key_version='K_new'`。 | 任一节点新旧密钥不一致、`key_version` 冲突或启动自检失败 → **立即停止滚动并回退配置**。 |
-| **2. 活跃模板重加密收敛** | 后端（walker）+ 数据库运维 | 在受控窗口完成存量 `ACTIVE` 模板迁移（用户主动 `FAPI-04` 更新或经审批的独立离线重加密任务：按原 `Binding` 校验 AAD 解密后立即以 `K_new` + 新随机 96-bit nonce 重加密，CAS 递增 `row_version` 并 `finally` 清零明文缓冲；全程不落盘明文向量）。 | 重加密出现 AAD/GCM 校验失败、明文泄露至日志、或非预期更改 `enrolled_at`/`template_version` → **立即中断任务并人工排查**。 |
+| **1. 先部署新旧双读，再切换写钥** | 后端（walker）+ 部署运维 | 在受控秘密存储生成新 32 B 随机密钥和版本 `K_new`。第一步：全部节点保持 `K_old` 为写钥，并预置 `FACE_TEMPLATE_PREVIOUS_KEYS` 条目 `K_new=<base64-or-hex>`；核验全节点均可双读后才进入第二步。第二步：滚动将 `FACE_TEMPLATE_KEY_VERSION`/`FACE_TEMPLATE_KEY_MATERIAL` 切换至 `K_new`，在每个已切节点的 `PREVIOUS_KEYS` 以 `K_old=<base64-or-hex>` 留存旧钥，同时移除该节点的 `K_new` 历史条目，避免主钥版本冲突。配置解析以 [`FaceTemplateCryptoService.loadKeys`](../../../src/main/java/com/wjx871/population/faceauth/crypto/FaceTemplateCryptoService.java#L191) 为准：条目以逗号分隔、版本与材料以 `=` 分隔。核验跨节点双读、新登记与更新写入 `K_new`。 | 任一节点不能双读、版本冲突或自检失败 → **停止滚动，回到经验证的双读配置**。 |
+| **2. 业务更新与密钥迁移分别核验** | 后端（walker）+ 数据库运维 | 用户主动 FAPI-04 会产生新 UUID `template_version`、保留 `enrolled_at`、追加新同意记录并递增 `row_version`。经审批的独立离线重加密只更换 `key_version` 和加密载荷：按原 `Binding` 校验 AAD 并解密，以 `K_new` 与新随机 96-bit nonce 重加密，保留原业务 `template_version` 和 `enrolled_at`，用 CAS 递增 `row_version`，不伪造用户同意，最后清零明文缓冲且不落盘。 | AAD/GCM 校验失败、并发版本冲突未按规程收口、出现明文泄露或误改业务字段 → **中断任务并人工排查**。 |
 | **3. 退役前强制前置核查** | 数据库运维 + 后端复核 | 执行只读核查 SQL：<br>`SELECT key_version, COUNT(*) FROM face_template WHERE status='ACTIVE' GROUP BY key_version;` 必须确认 **`K_old` 计数严格为 `0`**；同时核查 `K_old` 所覆盖的全部历史 binlog 与数据库备份均已超过保留期并按规程完成轮转/清理（或在明确接受历史备份不可再解密人脸密文的前提下获书面签批）。 | `status='ACTIVE' AND key_version='K_old'` 计数 `> 0`、或仍存在计划内需要用 `K_old` 解密的有效窗口 → **严格阻断退役，禁止移除 `K_old`**。 |
 | **4. 移除旧钥与不可逆验证** | 部署运维 + 后端复核 | 从 `FACE_TEMPLATE_PREVIOUS_KEYS` 移除 `K_old` 并滚动更新实例；验证新密文（`K_new`）登录与更新正常，且构造的隔离测试旧密文（`K_old`）解密明确失败关闭（不泄漏明文、不阻断原密码登录与本人撤销）；按秘密存储规范吊销/销毁 `K_old` 并归档脱敏退役记录。 | 移除后出现活跃用户解密异常或错误降级为明文/跳过校验 → **立即阻断并切换人脸开关 `false` 保护现网**。 |
 
@@ -191,7 +193,20 @@
 | `scripts/ops/r08a/r08-remote-agent.py` | **需最小改动（`T3`）** | 现有 `preflight()`/`runtime()` 未采集宿主 `core_pattern` / coredump 服务及 Nginx 容器实际运行进程的有效 `/proc/<pid>/limits`、`Dumpable`。<br>**最小改动**：增加只读 `dump_audit` 动作（零写盘、零改配置），采集宿主转储配置与 Nginx 容器当前全部运行 PID 的有效 `Max core file size` 与 `Dumpable`。 |
 | `scripts/ops/r08a/r08-stage-b.mjs` | **不可直接改写（需薄编排 `T4`）** | `r08-stage-b.mjs` 硬编码 R08-A 分支与固定阶段 B 剧本，为保护已冻结的 R08-A 验收脚本不被破坏，**不得覆写 `r08-stage-b.mjs`**。<br>**最小改动**：新增 1 份只服务 R08-B2 的薄编排脚本（如 `scripts/ops/verify-r08b-security-closure.mjs`，复用上述全部模块），内置极简本地回环合成 PASS/慢响应 HTTP 替身（仅实现 `/internal/v1/{health,ready,analyze}`，确定性向量 A/B 与可配延迟）及 §2.4 自然窗口调度器；强制门禁 `R08_B2_AUTHORIZED=1` + 冻结 SHA + 干净检出，默认离线仅输出 `NOT_RUN`。绝不新建前端/UI/框架或重复恢复状态机。 |
 
-### 5.2 R08-B2 可直接执行的最小实机操作顺序
+> **R08-B2.1 离线落地更新（优先于 §5.2 的实机步骤）**：R08-B2.2 保持 **`NOT_RUN / PENDING_WALKER_AUTHORIZATION`**，仅产生 E0/E1。现有冻结单路模板使用 `/run/r07a3`，R08 远端 `start` 只承认固定摘要的双路 UDS 模板并挂载 `/run/r08a`。经确认，本轮交付带虚拟时钟和注入接口的离线编排，冻结模板和原 R08-A 阶段 B 保持原样；不臆造单路实机适配。即使五重门禁通过，`--run-r08-b2` 也以 `R08B2_SINGLE_UDS_TOPOLOGY_NOT_APPROVED` 停止。下列实机步骤须另审单路 UDS/恢复路由适配并获得 walker 授权后方可执行。
+
+| 工具 | R08-B2.1 文件及证据边界 |
+| --- | --- |
+| T1 | `IsolatedMySqlBusinessHarnessMain.java`、`FaceR08BHarnessGuardTest.java`：开关为严格 JSON 布尔，省略等价开启并沿用历史实例摘要；关闭只跳过推理预检。`READY` 提供 `faceAuthEnabled`、`jvmHeapDumpDisabled`。B2 启动须显式传 `-XX:-HeapDumpOnOutOfMemoryError`，并核对最后生效参数及 HotSpot 实际值；旧启动方无显式禁用仍可按原流程运行，证明字段为 `false`。 |
+| T2 | `scripts/ops/r07a/real-azure.mjs`、`scripts/ops/r08b/azure.test.mjs`：保留原隧道的容器停启、回执不明时按固定身份收口、只读 Python 容器转储摘要。 |
+| T3 | `scripts/ops/r08a/r08-remote-agent.py`、`test_r08_remote_agent.py`：宿主和 Nginx 实效转储只读核查。`Dumpable` 缺失保留 `UNAVAILABLE`，管道式 `core_pattern` 即使配合零软硬限额仍保留风险。 |
+| T4 | `scripts/ops/verify-r08b-security-closure.mjs`、`scripts/ops/r08b/{entry-guard,campaign,rate-windows,synthetic-inference,cancel-boundary,windows-dump-audit,closure.test}.mjs`：固定阶段及轮转、按桶等待、原位留存脱敏异常、回环合成替身、取消分支和只读 Windows 摘要。替身按 Java 固定协议使用 `/internal/v1/face/analyze`，仅接收本轮程序生成的 JPEG。编排适配器的阶段回执在离线由合成夹具注入，不作为真实 MySQL 或代理证据。 |
+
+离线入口：`node scripts/ops/verify-r08b-security-closure.mjs`。实机入口保留 `node scripts/ops/verify-r08b-security-closure.mjs --run-r08-b2`，先要求 `R08_B2_AUTHORIZED=1`、`R08_B2_FROZEN_SHA` 等于当前分支的冻结 HEAD、暂存区空且工作区仅有准许的本地保留项、数据库目标固定 `127.0.0.1:13328/face_d2_app_r08`，再检查上述拓扑阻断。不会启动任何实机资源。
+
+§2.4 与下列步骤中的 `t0 + 62s` 仅说明单桶自然窗口，不能用作全轮闸门。调度器取每个受影响桶的 `max(windowEndsAt, lockedUntil)`，再取全体最晚值并加 `2000 ms` 余量；429 按实际 `Retry-After` 和其他桶的自然到期同时收口。预热不计时，异常留痕且不补样，同轮不得通过更换限频密钥重开桶。
+
+### 5.2 R08-B2 最小实机操作顺序（待适配与授权）
 
 1. **步骤 0｜只读预检与有效进程转储核查（零写入）**
    - 核验本机干净冻结检出、目标 8 端口（`8080/8766/8879/10093/13308/13328/18870/18443`）零监听、`face_d2_app` 与 `face_d2_app_r08` 全部恢复标记均为 `RECONCILED` / `COMPLETED`。

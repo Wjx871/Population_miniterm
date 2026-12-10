@@ -45,7 +45,9 @@ CONFIG_SHA256 = {
     ('active-backup', 1): '87d7a7746c31e70b6a5b8941ac13ae14e6b4774b51884d90b78a4f1678bad87a',
     ('active-backup', 2): 'c45055dcd0dfb248eb505af09f26020f8193e63cea39e48709c012abc83b9a0a',
 }
-ACTIONS = {'preflight', 'prepare-sockets', 'start', 'snapshot', 'access-log', 'stop', 'cleanup'}
+ACTIONS = {'preflight', 'prepare-sockets', 'start', 'snapshot', 'access-log', 'stop', 'cleanup', 'dump_audit'}
+DUMP_UNAVAILABLE = 'UNAVAILABLE'
+DUMP_NOT_FOUND = 'NOT_FOUND'
 
 
 class Blocked(Exception):
@@ -586,6 +588,148 @@ def worker_count(identity):
     return workers if masters == 1 and len(processes) == workers + 1 else -1
 
 
+def dump_text(path):
+    try:
+        with path.open('r', encoding='ascii', newline='') as source:
+            text = source.read(16385)
+    except (OSError, UnicodeError):
+        return None
+    return text if len(text) <= 16384 else None
+
+
+def dump_service(unit):
+    unavailable = {'loadState': DUMP_UNAVAILABLE, 'activeState': DUMP_UNAVAILABLE, 'active': DUMP_UNAVAILABLE}
+    try:
+        result = subprocess.run(['systemctl', '--no-pager', 'show', '--property=LoadState',
+                                 '--property=ActiveState', '--', unit], stdin=subprocess.DEVNULL,
+                                capture_output=True, timeout=5, env={**os.environ, 'LC_ALL': 'C'})
+        lines = result.stdout.decode('ascii').splitlines()
+        fields = dict(line.split('=', 1) for line in lines)
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return unavailable
+    load, active = fields.get('LoadState'), fields.get('ActiveState')
+    if len(lines) != len(fields) or not set(fields) <= {'LoadState', 'ActiveState'}:
+        return unavailable
+    if load == 'not-found':
+        load = DUMP_NOT_FOUND
+    elif result.returncode != 0 or load not in ('loaded', 'masked', 'error', 'bad-setting', 'merged', 'stub'):
+        return unavailable
+    if active in ('active', 'reloading', 'refreshing'):
+        return {'loadState': load, 'activeState': active, 'active': True}
+    if active in ('inactive', 'failed', 'activating', 'deactivating', 'maintenance'):
+        return {'loadState': load, 'activeState': active, 'active': False}
+    return {**unavailable, 'loadState': load}
+
+
+def dump_directory(path):
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return {'exists': False, 'entries': DUMP_NOT_FOUND}
+    except OSError:
+        return {'exists': DUMP_UNAVAILABLE, 'entries': DUMP_UNAVAILABLE}
+    if stat.S_ISDIR(info.st_mode):
+        try:
+            with os.scandir(path) as entries:
+                return {'exists': True, 'entries': sum(1 for _ in entries)}
+        except OSError:
+            pass
+    return {'exists': True, 'entries': DUMP_UNAVAILABLE}
+
+
+def host_dump_view():
+    pattern = dump_text(Path('/proc/sys/kernel/core_pattern'))
+    suid = dump_text(Path('/proc/sys/fs/suid_dumpable'))
+    if pattern is not None:
+        pattern = pattern.removesuffix('\n')
+    return {'corePattern': pattern if pattern is not None else DUMP_UNAVAILABLE,
+            'isPiped': pattern.startswith('|') if pattern is not None else DUMP_UNAVAILABLE,
+            'suidDumpable': int(suid.strip()) if suid is not None and suid.strip() in ('0', '1', '2') else DUMP_UNAVAILABLE,
+            'services': {unit: dump_service(unit) for unit in ('systemd-coredump.socket', 'apport.service')},
+            'directories': {path: dump_directory(Path(path)) for path in ('/var/lib/systemd/coredump', '/var/crash')}}
+
+
+def dump_process_limits(role, pid):
+    proc = Path('/proc') / str(pid)
+    limits = dump_text(proc / 'limits')
+    status = dump_text(proc / 'status')
+    value = r'(unlimited|0|[1-9][0-9]{0,19})'
+    matches = re.findall(r'^Max core file size[ \t]+' + value + r'[ \t]+' + value + r'[ \t]+bytes[ \t]*$', limits or '', re.M)
+    soft, hard = matches[0] if len(matches) == 1 else (DUMP_UNAVAILABLE, DUMP_UNAVAILABLE)
+    # CoreDumping is a different kernel field. New kernels may omit Dumpable.
+    matches = re.findall(r'^Dumpable:[ \t]*([012])[ \t]*$', status or '', re.M)
+    return {'role': role, 'pid': pid, 'coreSoft': soft, 'coreHard': hard,
+            'dumpable': int(matches[0]) if len(matches) == 1 else DUMP_UNAVAILABLE}
+
+
+def nginx_dump_processes(identity, workers):
+    row = inspect('container', identity, {'running': 'State.Running', 'status': 'State.Status', 'pid': 'State.Pid'})
+    pid = row['pid']
+    need(row['running'] is True and row['status'] == 'running' and type(pid) is int and pid > 0,
+         'R08_DUMP_NGINX_NOT_RUNNING')
+    output = docker('R08_DUMP_NGINX_PROCESSES', 'top', identity, '-eo', 'pid,ppid,comm,args', limit=16384)
+    lines = output.decode('ascii').splitlines()
+    need(lines and lines[0].split() == ['PID', 'PPID', 'COMMAND', 'COMMAND'] and
+         type(workers) is int and workers in (1, 2) and len(lines) == workers + 2, 'R08_DUMP_NGINX_PROCESSES')
+    seen, masters, worker_pids = set(), [], []
+    for line in lines[1:]:
+        match = re.fullmatch(r'\s*([1-9][0-9]{0,9})\s+([0-9]{1,10})\s+nginx\s+nginx: (master|worker) process(?: .*)?', line)
+        need(match is not None, 'R08_DUMP_NGINX_PROCESS_IDENTITY')
+        actual, parent, role = int(match[1]), int(match[2]), match[3]
+        need(actual not in seen and (actual == pid if role == 'master' else parent == pid),
+             'R08_DUMP_NGINX_PROCESS_IDENTITY')
+        seen.add(actual)
+        (masters if role == 'master' else worker_pids).append(actual)
+    need(masters == [pid] and len(worker_pids) == workers, 'R08_DUMP_NGINX_PROCESSES')
+    return [('master', pid), *(('worker', worker) for worker in sorted(worker_pids))]
+
+
+def dump_assessment(host, processes):
+    limits = [item[key] for item in processes for key in ('coreSoft', 'coreHard')]
+    if any(value not in ('0', DUMP_UNAVAILABLE) for value in limits):
+        zero = False
+    else:
+        zero = True if limits and all(value == '0' for value in limits) else DUMP_UNAVAILABLE
+    dumpable = {item['dumpable'] for item in processes}
+    if not processes:
+        dumpable_state = 'NO_PROCESSES'
+    elif dumpable & {1, 2}:
+        dumpable_state = 'NONZERO'
+    elif DUMP_UNAVAILABLE in dumpable:
+        dumpable_state = DUMP_UNAVAILABLE
+    else:
+        dumpable_state = 'ALL_ZERO'
+    services = [item['active'] for item in host['services'].values()]
+    service_active = True if any(value is True for value in services) else (
+        DUMP_UNAVAILABLE if DUMP_UNAVAILABLE in services else False)
+    # Linux ignores RLIMIT_CORE when core_pattern pipes the dump to a handler.
+    piped = host['isPiped']
+    if zero is False or piped is True or dumpable_state == 'NONZERO' or service_active is True:
+        hardening = True
+    elif zero is True and piped is False and dumpable_state == 'ALL_ZERO' and service_active is False:
+        hardening = False
+    else:
+        hardening = DUMP_UNAVAILABLE
+    return {'effectiveCoreLimitZero': zero, 'corePatternPiped': piped, 'dumpableState': dumpable_state,
+            'coredumpServiceActive': service_active, 'pipedCorePatternCaveat': piped, 'hardeningRequired': hardening}
+
+
+def dump_audit(path, host_only):
+    host = host_dump_view()
+    processes = []
+    if not host_only:
+        # The pinned helper locks the existing directory inode using O_RDONLY.
+        with support().locked_run(path):
+            state = load_state(path)
+            need(state['stage'] == 'running' and state['removing'] is None, 'R08_DUMP_STAGE')
+            identity = owned(path, state, 'nginx', state['owned'].get('nginx'))
+            before = nginx_dump_processes(identity, state['workers'])
+            processes = [dump_process_limits(role, pid) for role, pid in before]
+            after = nginx_dump_processes(owned(path, state, 'nginx', identity), state['workers'])
+            need(before == after, 'R08_DUMP_NGINX_PROCESSES_CHANGED')
+    return {'hostOnly': host_only, 'host': host, 'processes': processes, 'assessment': dump_assessment(host, processes)}
+
+
 def runtime(path, state, role):
     lib = support()
     identity = owned(path, state, role, state['owned'][role])
@@ -973,9 +1117,13 @@ def cleanup(path):
 def rpc(action, run_id, params):
     need(action in ACTIONS and type(params) is dict, 'R08_RPC_PARAMS')
     path = run_path(run_id)
+    if action == 'dump_audit':
+        need(not params or (set(params) == {'hostOnly'} and params['hostOnly'] is True), 'R08_RPC_FIELDS')
     need(sys.platform == 'linux', 'R08_LINUX_ONLY')
     lib = support()
     lib.check_host()
+    if action == 'dump_audit':
+        return dump_audit(path, host_only=bool(params))
     os.umask(0o077)
     if action not in ('prepare-sockets', 'start'):
         need(not params, 'R08_RPC_FIELDS')

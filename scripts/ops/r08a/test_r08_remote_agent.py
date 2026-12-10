@@ -1,6 +1,7 @@
 """Offline tests: no subprocesses, Docker daemon, SSH, or application."""
 
 import base64
+from contextlib import contextmanager
 import importlib.util
 import json
 import os
@@ -104,6 +105,192 @@ def test_in_memory_loader_rejects_unknown_action_before_host_dispatch(monkeypatc
                                                'R07_SOURCE': agent.support_bytes()})
     assert raised.value.code == 2
     assert json.loads(capsys.readouterr().out) == {'ok': False, 'error': 'R08_RPC_ACTION'}
+
+
+@pytest.mark.parametrize('params', [{}, {'hostOnly': True}])
+def test_dump_rpc_accepts_only_two_modes_and_does_not_change_umask(monkeypatch, params):
+    monkeypatch.setattr(agent.sys, 'platform', 'linux')
+    monkeypatch.setattr(agent.support(), 'check_host', lambda: None)
+    monkeypatch.setattr(agent.os, 'umask', lambda _: pytest.fail('read-only audit changed umask'))
+    monkeypatch.setattr(agent, 'dump_audit', lambda path, host_only: (path, host_only))
+    assert agent.rpc('dump_audit', RUN_ID, params) == (agent.run_path(RUN_ID), bool(params))
+
+
+@pytest.mark.parametrize('params', [{'hostOnly': False}, {'hostOnly': 1}, {'hostOnly': 'true'},
+                                    {'hostOnly': None}, {'hostOnly': True, 'pid': 55}, {'pid': 55}])
+def test_dump_rpc_rejects_other_fields_before_host_dispatch(monkeypatch, params):
+    monkeypatch.setattr(agent, 'support', lambda: pytest.fail('unexpected host dispatch'))
+    with pytest.raises(agent.Blocked, match='R08_RPC_FIELDS'):
+        agent.rpc('dump_audit', RUN_ID, params)
+
+
+def test_dump_host_only_reports_piped_and_distinguishes_missing_and_unavailable(monkeypatch):
+    raw = {'core_pattern': '|/usr/lib/systemd/systemd-coredump %P\n', 'suid_dumpable': '2\n'}
+    monkeypatch.setattr(agent, 'dump_text', lambda path: raw[path.name])
+    monkeypatch.setattr(agent, 'dump_directory', lambda path: {'exists': False, 'entries': 'NOT_FOUND'})
+    monkeypatch.setattr(agent, 'support', lambda: pytest.fail('host-only audit attempted run access'))
+
+    def systemctl(args, **kwargs):
+        assert args[:-1] == ['systemctl', '--no-pager', 'show', '--property=LoadState', '--property=ActiveState', '--']
+        if args[-1] == 'systemd-coredump.socket':
+            return SimpleNamespace(returncode=1, stdout=b'LoadState=not-found\nActiveState=inactive\n')
+        assert args[-1] == 'apport.service'
+        raise FileNotFoundError
+
+    monkeypatch.setattr(agent.subprocess, 'run', systemctl)
+    report = agent.dump_audit(agent.run_path(RUN_ID), host_only=True)
+    assert report['hostOnly'] and report['processes'] == []
+    host = report['host']
+    assert host['corePattern'] == '|/usr/lib/systemd/systemd-coredump %P'
+    assert host['isPiped'] is True and host['suidDumpable'] == 2
+    assert set(host['directories']) == {'/var/lib/systemd/coredump', '/var/crash'}
+    assert host['services'] == {'systemd-coredump.socket': {'loadState': 'NOT_FOUND', 'activeState': 'inactive', 'active': False},
+                                'apport.service': {'loadState': 'UNAVAILABLE', 'activeState': 'UNAVAILABLE', 'active': 'UNAVAILABLE'}}
+    assert report['assessment'] == {'effectiveCoreLimitZero': 'UNAVAILABLE', 'corePatternPiped': True,
+                                    'dumpableState': 'NO_PROCESSES', 'coredumpServiceActive': 'UNAVAILABLE',
+                                    'pipedCorePatternCaveat': True, 'hardeningRequired': True}
+
+
+def test_dump_directory_distinguishes_empty_populated_missing_and_unreadable(monkeypatch, tmp_path):
+    assert agent.dump_directory(tmp_path / 'missing') == {'exists': False, 'entries': 'NOT_FOUND'}
+    assert agent.dump_directory(tmp_path) == {'exists': True, 'entries': 0}
+    (tmp_path / 'fixture.1').touch()
+    (tmp_path / 'fixture.2').mkdir()
+    assert agent.dump_directory(tmp_path) == {'exists': True, 'entries': 2}
+
+    def unreadable(_):
+        raise PermissionError
+
+    monkeypatch.setattr(agent.os, 'scandir', unreadable)
+    assert agent.dump_directory(tmp_path) == {'exists': True, 'entries': 'UNAVAILABLE'}
+
+
+@pytest.fixture
+def dump_run(monkeypatch):
+    path = agent.run_path(RUN_ID)
+    identity = 'a' * 64
+    state = {'runId': RUN_ID, 'nonce': 'b' * 64, 'owned': {'nginx': identity}, 'stage': 'running',
+             'removing': None, 'workers': 2}
+    event = SimpleNamespace(locked=False, proc_reads=[], tops=0, host_pid=510, running=True,
+                            labels=agent.labels(state, 'nginx'), worker_parent=510, changed=False,
+                            core_pattern='core.%P\n', active=False, limits={}, status={})
+
+    @contextmanager
+    def lock(actual, create=False):
+        assert actual == path and not create and not event.locked
+        event.locked = True
+        try:
+            yield
+        finally:
+            event.locked = False
+
+    def load(actual):
+        assert actual == path and event.locked
+        return state
+
+    def inspect(kind, actual, fields):
+        assert event.locked and kind == 'container' and actual == identity
+        rows = {'id': identity, 'name': '/' + agent.name(path, 'nginx'), 'labels': event.labels,
+                'running': event.running, 'status': 'running' if event.running else 'exited', 'pid': event.host_pid}
+        return {field: rows[field] for field in fields}
+
+    def docker(code, *args, **kwargs):
+        assert event.locked and code == 'R08_DUMP_NGINX_PROCESSES'
+        assert args == ('top', identity, '-eo', 'pid,ppid,comm,args')
+        event.tops += 1
+        worker_pid = 622 if event.tops > 1 and event.changed else 522
+        return ('  PID  PPID COMMAND COMMAND\n'
+                f'{worker_pid} {event.worker_parent} nginx nginx: worker process\n'
+                '510 44 nginx nginx: master process /usr/sbin/nginx\n'
+                '521 510 nginx nginx: worker process\n').encode('ascii')
+
+    def read(target):
+        if target.name == 'core_pattern':
+            return event.core_pattern
+        if target.name == 'suid_dumpable':
+            return '0\n'
+        assert event.locked and target.parent.parent == Path('/proc') and target.name in ('limits', 'status')
+        event.proc_reads.append((target.parent.name, target.name))
+        cache = event.limits if target.name == 'limits' else event.status
+        default = 'Max core file size   0    0     bytes\n' if target.name == 'limits' else 'Dumpable:\t0\n'
+        return cache.get(int(target.parent.name), default)
+
+    lib = agent.support()
+    monkeypatch.setattr(lib, 'locked_run', lock)
+    monkeypatch.setattr(lib, 'save_state', lambda *a: pytest.fail('read-only audit wrote state'))
+    monkeypatch.setattr(agent, 'load_state', load)
+    monkeypatch.setattr(agent, 'dump_text', read)
+    monkeypatch.setattr(agent, 'dump_directory', lambda p: {'exists': True, 'entries': 0})
+    monkeypatch.setattr(agent.subprocess, 'run', lambda *a, **k: SimpleNamespace(returncode=0,
+                        stdout=b'LoadState=loaded\nActiveState=active\n' if event.active else b'LoadState=loaded\nActiveState=inactive\n'))
+    monkeypatch.setattr(agent, 'inspect', inspect)
+    monkeypatch.setattr(agent, 'docker', docker)
+    return path, state, event
+
+
+def test_dump_full_reports_each_owned_nginx_pid_and_nonzero_bounds(dump_run):
+    path, _, event = dump_run
+    event.limits[521] = 'Max core file size  4096    unlimited   bytes\n'
+    event.status[521] = 'CoreDumping:\t0\n'
+    event.status[522] = 'Dumpable:\t2\n'
+    event.active = True
+    report = agent.dump_audit(path, host_only=False)
+    assert report['hostOnly'] is False
+    assert report['processes'] == [
+        {'role': 'master', 'pid': 510, 'coreSoft': '0', 'coreHard': '0', 'dumpable': 0},
+        {'role': 'worker', 'pid': 521, 'coreSoft': '4096', 'coreHard': 'unlimited', 'dumpable': 'UNAVAILABLE'},
+        {'role': 'worker', 'pid': 522, 'coreSoft': '0', 'coreHard': '0', 'dumpable': 2}]
+    assert event.tops == 2 and len(event.proc_reads) == 6 and not event.locked
+    assert report['assessment'] == {'effectiveCoreLimitZero': False, 'corePatternPiped': False,
+                                    'dumpableState': 'NONZERO', 'coredumpServiceActive': True,
+                                    'pipedCorePatternCaveat': False, 'hardeningRequired': True}
+
+
+def test_dump_piped_host_still_requires_hardening_when_every_limit_is_zero(dump_run):
+    path, _, event = dump_run
+    event.core_pattern = '|/usr/share/apport/apport %p\n'
+    report = agent.dump_audit(path, host_only=False)
+    assert report['assessment'] == {'effectiveCoreLimitZero': True, 'corePatternPiped': True,
+                                    'dumpableState': 'ALL_ZERO', 'coredumpServiceActive': False,
+                                    'pipedCorePatternCaveat': True, 'hardeningRequired': True}
+
+
+def test_dump_requires_known_zero_and_no_active_handlers_for_clear_assessment(dump_run):
+    path, _, event = dump_run
+    assert agent.dump_audit(path, host_only=False)['assessment']['hardeningRequired'] is False
+    event.status[510] = 'CoreDumping:\t0\n'
+    assert agent.dump_audit(path, host_only=False)['assessment']['hardeningRequired'] == 'UNAVAILABLE'
+
+
+def test_dump_unknown_proc_fields_and_host_settings_are_not_zero(dump_run):
+    path, _, event = dump_run
+    event.core_pattern = None
+    event.limits[510] = None
+    event.status[510] = 'CoreDumping:\t0\n'
+    report = agent.dump_audit(path, host_only=False)
+    assert report['processes'][0] == {'role': 'master', 'pid': 510, 'coreSoft': 'UNAVAILABLE',
+                                      'coreHard': 'UNAVAILABLE', 'dumpable': 'UNAVAILABLE'}
+    assert report['assessment'] == {'effectiveCoreLimitZero': 'UNAVAILABLE', 'corePatternPiped': 'UNAVAILABLE',
+                                    'dumpableState': 'UNAVAILABLE', 'coredumpServiceActive': False,
+                                    'pipedCorePatternCaveat': 'UNAVAILABLE', 'hardeningRequired': 'UNAVAILABLE'}
+
+
+@pytest.mark.parametrize(('attr', 'value', 'code'), [
+    ('labels', {}, 'R08_RESOURCE_OWNERSHIP'), ('running', False, 'R08_DUMP_NGINX_NOT_RUNNING'),
+    ('host_pid', 811, 'R08_DUMP_NGINX_PROCESS_IDENTITY'), ('worker_parent', 811, 'R08_DUMP_NGINX_PROCESS_IDENTITY')])
+def test_dump_stops_before_proc_reads_on_ownership_or_pid_mismatch(dump_run, attr, value, code):
+    path, _, event = dump_run
+    setattr(event, attr, value)
+    with pytest.raises(agent.Blocked, match=code):
+        agent.dump_audit(path, host_only=False)
+    assert not event.proc_reads and not event.locked
+
+
+def test_dump_rejects_pid_replacement_during_probe(dump_run):
+    path, _, event = dump_run
+    event.changed = True
+    with pytest.raises(agent.Blocked, match='R08_DUMP_NGINX_PROCESSES_CHANGED'):
+        agent.dump_audit(path, host_only=False)
 
 
 def sample_log(**updates):
