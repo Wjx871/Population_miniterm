@@ -1,6 +1,6 @@
 # R07-A3：Linux 容器 HTTPS 入口补充验收
 
-施工分支：`personal/walker/face-auth/r07-a3-linux-ingress`。冻结 A2 基线：`6a503fe986bd12e02b1434363ec0dfd39a35a237`。**A3.1 是离线准备（E0）；A3.2 是另行放行的 Azure Linux 容器合成验证，当前 `NOT_RUN / PENDING_WALKER_AUTHORIZATION`。** 下文的 Linux 行为均为拟验条件；资产元数据及既有只读盘点不记作运行通过。
+施工分支：`personal/walker/face-auth/r07-a3-linux-ingress`。冻结 A2 基线：`6a503fe986bd12e02b1434363ec0dfd39a35a237`。**A3.1（离线准备，E0/E1）与获 walker 明确授权后的 A3.2（Azure 目标 Linux 容器合成验证，`E1_LINUX_TARGET_SYNTHETIC_INGRESS`，提交 `19e1590b6172558841fb9456a2e942db87501522`）均已完成并通过 19/19 实测与全量清场净核。** 本轮仅涉及隔离 Linux Nginx 容器与合成 HTTP 上游，未启动正式推理容器、MySQL、Java 或摄像头。
 
 [A1/A2 原证据](r07-a-https-ingress-evidence.md)保持原样。A1 的 Windows 合成代理矩阵及真实 Spring/H2 业务回归为 E0/E1；A2 为 Windows Nginx → 真实 Java/独立 MySQL → Azure 正式 Python 的 E2 无脸合成输入串联。A3.2 覆盖另一条路径：Linux Nginx → 合成 HTTP 上游。三者可以交叉佐证，但不能拼称 Linux Nginx → 真实 Spring → 正式 FastAPI 的端到端实测。
 
@@ -52,7 +52,7 @@
 | C · cgroup v2 | 容器内读取 `memory.max`、`memory.swap.max`、`memory.swap.current`、`memory.peak`、`pids.max`、`cpu.max` 和资源采样，匹配角色限额；核对无 OOM、无异常退出或 worker 减员，给出前/中/后数据及容器峰值预算核对。 |
 | D · 宿主 Swap | 交叉核对 `free -b`、`swapon --show` 与 `/proc/meminfo`，均证实无启用交换区、总交换量为 0；发现漂移立即停止，运行器不更改宿主配置。 |
 | E · 临时写入正反对照 | 同一路由只将请求缓冲打开、body buffer 改为 `8k`，慢送 2 MiB 合成体，完整正文仍未抵达上游时捕获文件事件和 tmpfs 占用。标定探针有效后切正式无缓冲配置，在人脸请求成功、拒绝、超限、慢传、超时、断连、取消和并发期间要求 `client/proxy` 无文件及相关事件，结束后复核；流式断言独立验证。普通材料阶段单独观察及记录。 |
-| F · 可写层 | 所有当轮容器在移除前以 `docker diff` 核对 `0` 变更；该命令不覆盖 bind mount 和 tmpfs，需与 B/E/H 联合判断。 |
+| F · 可写层 | Docker 29 + containerd `overlayfs` 在创建 `--read-only` 容器时会为未预置的声明挂载目标生成静态挂载占位项（`A <target>` 及非根真祖先 `A/C`）。所有当轮容器按角色白名单严格校验占位项（拒绝删除与任何非挂载路径），就绪时记录排序基线，停机前复采要求与基线完全一致（运行期相对基线零增量 `runtimeWritableLayerDelta == 0`）；该命令不覆盖 bind mount 和 tmpfs，需与 B/E/H 联合判断。 |
 | G · 日志 | 核对本轮容器显式限制 Docker `json-file`（`max-size=256k`、`max-file=2`、`compress=true`）；Nginx access 白名单仅 `time`、`method`、`status`、`requestTime`、`traceId`、`upstream`、`upstreamStatus`、`upstreamTime`，error 级别为 `emerg`。检查容器日志与 Nginx access/error；仅通过 schema 的访问日志经 SSH 供本机内存复核合成诱饵，回执只留计数与分类，不保存日志原文、请求或密钥。 |
 | H · 路径盘点 | 盘点 inspect 中全部 binds/volumes/tmpfs 和宿主暂存文件，校验只读范围及本轮归属，兼核对正式容器挂载和镜像/端口未受影响；保留经过白名单过滤的元数据。 |
 | I · 退出和清场 | 仅按准确 run 标签与本轮创建的对象 ID 清理本轮容器、网络、共享 tmpfs 卷及专用暂存目录；前后核对正式容器、镜像、远端监听和本地隧道/证书。停止/失败也要记录这条净核；遇归属不明的对象或剩余文件保留并报告。 |
@@ -84,7 +84,50 @@ node scripts/ops/verify-r07a3-linux-ingress.mjs
 node scripts/ops/verify-r07a3-linux-ingress.mjs --run-azure-a3
 ```
 
-此开关才允许使用严格 Tailscale SSH，并在前置条件全通过后创建短时隔离资源。先执行只读预检，再启动带归属的正反对照和单/双上游探针。保留失败回执；业务写入不自动重发。A3.1 无 A–I 实测、无 Linux 运行回执、无停止后的镜像/监听净核，A3.2 仍是 **`NOT_RUN / PENDING_WALKER_AUTHORIZATION`**。
+此开关才允许使用严格 Tailscale SSH，并在前置条件全通过后创建短时隔离资源。先执行只读预检，再启动带归属的正反对照和单/双上游探针。保留失败回执；业务写入不自动重发。
+
+### 4.1 A3.2 获准实机验收结果（`19 / 19 PASS`，2026-12-10）
+
+经 walker 明确授权后，在 Azure `yixun-face-auth`（`100.105.79.96`，严格 Ed25519 指纹 `SHA256:Ap0EyLD8gSqbjC6f/bBFvLrOSzG4L1+VMMnK5YvR978`）执行 `node scripts/ops/verify-r07a3-linux-ingress.mjs --run-azure-a3`。
+
+#### 实机推进与工具层兼容性修补记录（均仅改隔离测试工具，零 Nginx 策略/安全边界改动）
+
+所有前置失败回执均原样留存于仓外 `D:\tmp\yixun-r07-nginx\`，未覆盖或删除：
+
+| 轮次 | 运行提交 | 仓外失败回执与 SHA-256 | 根因定位与工具修补提交 |
+| --- | --- | --- | --- |
+| 第 1 次 | `debb554a` | `run-a3-Pk7gAS/summary.json`（`850abe91594b2f8c12919a4bf638a901387a03976dcce88cde751f3127edf8a5`） | Docker 29 `overlayfs` 为未预置挂载目标创建静态占位项触发 `SETUP_WRITABLE_LAYER`，且 PID 1 容器缺 `SIGTERM` 处理 → `ec8635ef` 改为角色挂载白名单 + 运行期零增量校验并补 PID 1 `SIGTERM` 退出（远端由标准 `cleanup` RPC 净核清除）。 |
+| 第 2 次 | `ec8635ef` | `run-a3-Uom0eq/summary.json`（`abf7aebfde889be2eef2e256749670b565aa584cbbe3644cff6e1955edab8029`） | Docker `29.10.1` 弃用 `--time` 并把警告写入 stdout 触发 `CONTAINER_STOP_RECEIPT` → `8fd773f5` 改用 `--timeout` 保持严格容器 ID 精确比对（远端由标准 `cleanup` RPC 净核清除）。 |
+| 第 3 次 | `8fd773f5` | `run-a3-aWuDMR/summary.json`（`0feaafa98694cf883be9701c7bdbcc572005b8014548d3f974399d6794dc20c8`） | `docker top -eo comm,args` 缺少 Docker daemon 必需的 `pid` 列触发 `NGINX_PROCESSES`；`ss -lntu` 纳入宿主机后台瞬时 `udp UNCONN` 套接字触发 `FOREIGN_RESOURCE_CHANGED` → `0890aae9` 改为 `docker top -eo pid,comm,args` 与 `ss -H -l -t -n` 确定性 TCP 监听校验。 |
+| 第 4 次 | `0890aae9` | `run-a3-8U5STI/summary.json`（`798facc1e1265a94974d7ae368120eb3e470b8c882d6535c80a9e20915dbe4bd`） | `single` 与 `expired` 全过并自动清场；`generic-material` 4 MiB 经跨境 Tailscale SSH 上传超过测试驱动 20 s 客户端等待超时 → `b47edac9` 仅放宽测试驱动侧客户端等待窗口（Nginx 服务端超时原样未动）。 |
+| 第 5 次 | `b47edac9` | `run-a3-T5eMHL/summary.json`（`ce22a53ed14f772a87d640e5a5e2a77c8c2c2d230b37cd3551f595e30f3a9982`） | 前 15 项全过且 5 阶段自动清场；`dual` 并发流中合成测试上游 `SyntheticHandler` 硬编码 16 s 读超时短于 Nginx 30 s `client_body_timeout` 与全量快照耗时 → `19e1590b` 将测试上游读超时调至 45 s。 |
+
+离线回归复测（对应 `19e1590b`）：`pytest scripts/ops/r07a/test_linux_remote_agent.py` `27/0/1`（Windows 跳原生 Linux inotify）、`node --test scripts/ops/r07a/linux-a3.test.mjs` `19/0/0`、`node scripts/ops/verify-r07a3-linux-ingress.mjs` `7/7`，均退出 `0`。
+
+#### 最终实机通关回执与宿主/镜像基线
+
+- **最终回执**：`D:\tmp\yixun-r07-nginx\run-a3-7SwZK3\summary.json`（`113,329 B`，SHA-256 `3a1c2905fb1c5d475eb0964edc8f968f4a7d3363a6b8f595690a17f375b71225`）
+- **运行标识**：提交 `19e1590b6172558841fb9456a2e942db87501522`，UTC `2026-12-10T03:35:05.468Z` → `2026-12-10T03:53:08.230Z`（`18m04s`），证据等级 `E1_LINUX_TARGET_SYNTHETIC_INGRESS`，`modelOrBiometricPipelineRun: false`，`19/19 PASS`、`0 FAIL`、`certificatesRecycled: true`。
+- **宿主实测**：`yixun-face-auth`（`uid=1000/gid=1000`，`amd64`），`MemAvailable = 3,385,774,080 B`，可用磁盘 `19,183,247,360 B`，`swapEnabled = false`（`/proc/meminfo` 与 `free -b` 均为 `0 B`）；Docker `29.10.1`、`overlayfs`、`systemd` cgroup v2、`apparmor+seccomp+cgroupns`、`json-file`（`10m×3` 压缩、`live-restore: true`）；基线 TCP 监听 `6` 条（SHA-256 `bde29d41...`）。
+- **冻结镜像与版本**：Nginx `docker.io/library/nginx@sha256:0616b208d25086f7a903e993626c56193787307fec4423bf7d3ce77194d2b1c5`（容器内 `nginx -V` 实测 `nginx/1.30.8`、`OpenSSL 3.5.9`，与 A1/A2 Windows 便携版同版，已按 pin 留存缓存）；Python `docker.io/library/python@sha256:807598ca5fc229ee3c3df79960185d05138befcd43ebc337d0a0ac3d19612285`。正式容器 `yixun-face-auth-p2-c`（`f8377a1e5a9c...`）全程保持 `exited`、`pid=0`、`restarts=0`。
+
+#### 六阶段隔离容器与 A–I 实测汇总
+
+| 阶段 | Run ID | Nginx Worker / Access 行 | `inotify` 临时文件事件 / 峰值字节 / 终态文件数 | Nginx 峰值内存（上限 256 MiB） | 核心业务与隔离实测结果 | 清场净核 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `single` | `0beb80e2599f5fa6` | 1 / 37 | **`0` / `0 B` / `0`**（`53,891` 次轮询采样） | `8,130,560 B`（`swap=0/0`，`oom=0`） | TLS 1.2/1.3 + 错误 SAN / 未知 CA 拒绝；精确 `3,145,728 B` 通过、`3,145,729 B` 413 零派发、3 规范化、11 阻断、405；可信头 + `no-store` + 3 条 multipart 保序与逐帧 SHA-256；Content-Length/Chunked 首段先于完结、Chunked 超限 413（1 次先行派发）、取消通知；4 MiB 合成大响应透传。 | `remote=true`, `localTunnel=true` |
+| `expired` | `e1bdc1422ba803f0` | 1 / 0 | **`0` / `0 B` / `0`**（`2,538` 次采样） | `7,819,264 B`（`swap=0/0`，`oom=0`） | 过期叶证书握手阶段拒绝（`CERT_HAS_EXPIRED`）。 | `remote=true`, `localTunnel=true` |
+| `generic-material`（单列） | `8d67b090be19b0d8` | 1 / 1 | **`85` / `4,198,400 B` / `0`**（`create=1, write=81, delete=1`） | `9,383,936 B`（`swap=0/0`，`oom=0`） | 普通 `/api/applications/7/materials` 4 MiB（body `4,194,488 B`）完整透传；保留原缓冲策略落入有界 16 MiB tmpfs 且结束后归零，不混入人脸统计。 | `remote=true`, `localTunnel=true` |
+| `buffer-control`（阳性对照） | `5428ff59a54fdb6e` | 1 / 1 | 结束前 **`31` / `1,044,480 B`**（派发 `0`）；终态 **`61` / `2,097,152 B` / `0`** | `8,163,328 B`（`swap=0/0`，`oom=0`） | 仅将人脸上传块改为 `client_body_buffer_size 8k` + `proxy_request_buffering on`，在 2 MiB 请求未达上游前捕获 31 次临时文件事件，证明只读 `inotify` 观察器有效。 | `remote=true`, `localTunnel=true` |
+| `dual` | `265350ee9e72ffb3` | 2 / 37 | **`0` / `0 B` / `0`**（`69,756` 次采样） | `16,965,632 B`（前 `8.86`/中 `9.85`/后 `16.97 MB`，`swap=0/0`，`oom=0`） | 24 项人脸写故障（6 写 × 断连/502/503/超时）+ 普通写 502 + 301/302/307 原 POST 透传，`backupWrites=0`；通用 GET/HEAD 切备用 `backupReads=2`；4 路并发 × `3,145,727 B` + 取消 + 504 慢请求全过并恢复健康。 | `remote=true`, `localTunnel=true` |
+| `dual-no-primary-listener` | `97ebe3e8d2105788` | 1 / 8 | **`0` / `0 B` / `0`**（`23,800` 次采样） | `8,151,040 B`（`swap=0/0`，`oom=0`） | 主端闭端口（`:18082`）6 条人脸写全 502（access log 单次失败连接，主 0 备 0），GET/HEAD 自动切备用 200。 | `remote=true`, `localTunnel=true` |
+
+> A–I 实机全项核验结论：
+> - **A（只读根与身份）**：全角色 `1000:1000`、`readOnlyRootfs=true`、`capDrop=["ALL"]`、`no-new-privileges:true`；实际写探针 `/`、`/tmp`、`/etc/nginx`、`/var/cache/nginx` 全返回 `EROFS`。
+> - **B（内存挂载）**：`/run/r07a3/temp`（16 MiB）、`/run/r07a3/runtime`（4 MiB）、`/run/r07a3/logs`（8 MiB）与 `/run/r07-control`（1 MiB）均 `tmpfs`、`0700`、`1000:1000`、`noexec,nosuid,nodev`；观察器 `/watch` 为只读共享 tmpfs。
+> - **C/D（cgroup v2 与宿主 Swap）**：各阶段全容器 `memorySwapMax=0 / memorySwapCurrent=0 / oomKills=0`，峰值内存均远低于限额（Nginx ≤ `16.2 MiB / 256 MiB`、上游 ≤ `39.3 MiB / 128 MiB`、观察器 ≤ `38.1 MiB / 64 MiB`），宿主 Swap 全程 `0 B`。
+> - **F（可写层）**：仅存在角色声明挂载白名单内的静态挂载占位项（Nginx 11 项、Primary/Secondary 各 3 项、Watcher 4 项），全阶段 **`runtimeWritableLayerDelta == 0`**。
+> - **G/H/I（日志与后置净核）**：全阶段容器 daemon 日志与 Nginx `error.log` 为空，访问日志通过严格 8 字段 schema 与合成敏感诱饵（含 `Authorization: Bearer` 等）零命中校验；6 阶段全部自动清场且 `certificatesRecycled: true`。结束后独立只读 SSH 复核确认 Azure 仅存既有 `yixun-face-auth-p2-c`（`Exited (0)`）、`/tmp` 无 `yixun-r07a3-*`、TCP 监听恢复基线 6 条；本机 7 个目标端口（`8080/8766/8879/13308/13328/18870/18443`）监听数 `0`。
 
 ## 5. 与正式检查点的关系
 
@@ -92,9 +135,9 @@ node scripts/ops/verify-r07a3-linux-ingress.mjs --run-azure-a3
 
 | 检查点 | 正式原条件与证据限度 | 当前状态 |
 | --- | --- | --- |
-| CP-40 | 目标真实 HTTPS/真机、独立 CPU Docker/只读模型与私有服务访问、实际 Nginx → Spring → FastAPI multipart、保序、640×480/200 KiB/≤8 帧/3 MiB、1.5 s 连接与 5 s 读取、内存/并发、超限与非 JSON 错误、既有材料上传兼容。A1/A2 各自提供 Windows 代理和真实后端部分证据；A3.2 即使通过仍只补 Linux 入口及合成上游，缺目标真实链路和前端真机。 | `IN_PROGRESS` |
-| CP-34 | 推理超时/异常/缺失/非法字段、密钥、限频或挑战依赖故障均关闭人脸路径；失败不改有效模板、不发会话，复验 422 不清会话、公开 401 不泄露原因、503 可密码回退；日志/健康脱敏、审计与默认关开关，无 AI 时状态/撤销独立。A2 的正式拒绝和断隧道是真实服务证据；A3.2 仅补充目标代理错误、不重放及日志边界。 | `BLOCKED` |
-| CP-43 | 在约定环境有目录前后差异、日志和资源证据，覆盖成功、拒绝、超限、超时、取消及授权材料清理；浏览器对象、Nginx、Servlet、Python spooled file、OpenCV/ORT、容器 writable layer、日志、转储、Swap 与保留策略须一起核查。A3.2 拟覆盖 Linux Nginx 层和测试宿主采样，不能替代浏览器、业务后端、宿主备份/故障转储与样本治理。 | `NOT_STARTED` |
-| CP-44 | 目标链路受控停服务、超时、断网、关开关、错误、限频和取消，有密码/状态/撤销回归；不自动重发一次性认证，结果未知先刷新事实；两人完成登记→登录→登出→更新/撤销演练。A2 有断隧道与事实恢复，A3.2 只补代理故障与一次派发；正式页面及两人演练未覆盖。 | `NOT_STARTED` |
+| CP-40 | 目标真实 HTTPS/真机、独立 CPU Docker/只读模型与私有服务访问、实际 Nginx → Spring → FastAPI multipart、保序、640×480/200 KiB/≤8 帧/3 MiB、1.5 s 连接与 5 s 读取、内存/并发、超限与非 JSON 错误、既有材料上传兼容。A1/A2 各自提供 Windows 代理和真实后端部分证据；A3.2 已实机补齐 Linux 容器入口及合成上游证据，仍缺目标真实串联链路和前端真机。 | `IN_PROGRESS` |
+| CP-34 | 推理超时/异常/缺失/非法字段、密钥、限频或挑战依赖故障均关闭人脸路径；失败不改有效模板、不发会话，复验 422 不清会话、公开 401 不泄露原因、503 可密码回退；日志/健康脱敏、审计与默认关开关，无 AI 时状态/撤销独立。A2 的正式拒绝和断隧道是真实服务证据；A3.2 已补充目标 Linux 代理错误、不重放及日志边界。 | `BLOCKED` |
+| CP-43 | 在约定环境有目录前后差异、日志和资源证据，覆盖成功、拒绝、超限、超时、取消及授权材料清理；浏览器对象、Nginx、Servlet、Python spooled file、OpenCV/ORT、容器 writable layer、日志、转储、Swap 与保留策略须一起核查。A3.2 已覆盖 Linux Nginx 容器层与测试宿主采样（含正反对照与运行期可写层零增量），仍不能替代浏览器、业务后端、宿主备份/故障转储与样本治理。 | `NOT_STARTED` |
+| CP-44 | 目标链路受控停服务、超时、断网、关开关、错误、限频和取消，有密码/状态/撤销回归；不自动重发一次性认证，结果未知先刷新事实；两人完成登记→登录→登出→更新/撤销演练。A2 有断隧道与事实恢复，A3.2 已补充目标 Linux 代理故障与一次派发；正式页面及两人演练未覆盖。 | `NOT_STARTED` |
 
 正式状态保持 **13/28 PASS（46.4%）**，仅 **G2 PASS**；G0/G1/G3 `BLOCKED`，G4/G5 `NOT_STARTED`。本页没有新增正式检查点通过或 Gate 放行。
