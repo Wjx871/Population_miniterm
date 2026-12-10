@@ -9,7 +9,9 @@ import { fileURLToPath } from 'node:url';
 import { assertPinnedImage, assertResourceBudget, assertSharedInstanceConfig, describeTransport, INFERENCE_IMAGE_ID,
   MIN_AVAILABLE_DISK_BYTES, MIN_AVAILABLE_MEMORY_BYTES, NGINX_IMAGE, PYTHON_IMAGE, renderR08Config,
   TARGET_SCHEMA, UPSTREAMS, validateAccessLog, VERSIONS } from './r08-config.mjs';
-import { FIXTURE_PREFIX, RECOVERY_NAME, fixedRecoveryLocation, openDualRecovery, openRecoveryFixture } from './dual-recovery.mjs';
+import { createOfflineRecoveryModel, FIXTURE_PREFIX, RECOVERY_NAME, fixedRecoveryLocation, openDualRecovery, openRecoveryFixture } from './dual-recovery.mjs';
+import { assertR08Grants, hashR08ChallengeId, projectR08Sql } from './r08-mysql.mjs';
+import { assertCompletedStageA, noFaceFrame } from './r08-stage-b.mjs';
 import { issueCertificates, recycleRunChild, RUNTIME_ROOT, run, sha256 } from '../r07a/linux-ssh-harness.mjs';
 
 const WINDOWS = process.platform === 'win32';
@@ -222,6 +224,99 @@ test('PROXIED_DUAL permits both signed confirmations or both old processes exite
     assert.equal(store.status(), 'RECONCILED');
   }));
 
+test('known-length 413 settles only against one trace with unambiguous zero dispatch', () => {
+  const nodes = pair();
+  const store = createOfflineRecoveryModel();
+  const op = begin(store, 'PROXIED_DUAL', nodes);
+  const accessLog = logRow({ status: 413, upstream: '-', upstreamStatus: '-', upstreamTime: '-' });
+  const proof = { ...observation, status: 413, chunked: false, zeroDispatchVerified: true, accessLog };
+  assert.throws(() => store.reconcileProxyReject(op, proof), /PROXY_REJECT_UNVERIFIED/u);
+  store.bindTrace(op, TRACE);
+  for (const chunked of [true, undefined, null, 0]) {
+    assert.throws(() => store.reconcileProxyReject(op, { ...proof, chunked }), /CHUNKED_NOT_ZERO_DISPATCH/u);
+  }
+  for (const bad of [{ zeroDispatchVerified: false }, { dbStateVerified: false }, { targetSchema: 'face_d2_app' },
+    { accessLog: `${accessLog}\n${accessLog}` }, { accessLog: logRow({ status: 413 }) },
+    { accessLog: logRow({ status: 413, upstream: '', upstreamStatus: '', upstreamTime: '' }) }]) {
+    assert.throws(() => store.reconcileProxyReject(op, { ...proof, ...bad }), /PROXY_REJECT_UNVERIFIED|OBSERVATION_REQUIRED/u);
+    assert.equal(store.status(), 'UNKNOWN');
+  }
+  store.reconcileProxyReject(op, proof);
+  assert.equal(store.status(), 'RECONCILED');
+  assert.throws(() => store.reconcileProxyReject(op, proof), /OPERATION_MISMATCH/u);
+});
+
+test('a chunked 413 requires the dispatched node FINISHED; a primary transport 502 requires one stopped owner and zero transactions', () => {
+  const nodes = pair();
+  const store = createOfflineRecoveryModel();
+  let op = begin(store, 'PROXIED_DUAL', nodes);
+  store.bindTrace(op, TRACE);
+  const chunkedLog = logRow({ status: 413, upstreamStatus: '-' });
+  accept(store, op, nodes[1]);
+  assert.throws(() => store.reconcile(op, { ...observation, accessLog: chunkedLog }), /DUAL_COMPLETION_UNVERIFIED/u);
+  accept(store, op, nodes[0]);
+  store.reconcile(op, { ...observation, accessLog: chunkedLog });
+  op = begin(store, 'PROXIED_DUAL', nodes);
+  store.bindTrace(op, TRACE);
+  const { nodeId, instanceId, pid } = nodes[0];
+  const stopped = { nodeId, instanceId, pid, processExited: true };
+  const log = logRow({ status: 502, upstreamStatus: '502' });
+  const proof = { ...observation, accessLog: log, stoppedNodes: [stopped], activeInnoDbTransactions: 0 };
+  for (const invalid of [{ activeInnoDbTransactions: 1 }, { activeInnoDbTransactions: undefined },
+    { stoppedNodes: [{ ...stopped, pid: pid + 1 }] }, { stoppedNodes: [stopped, stopped] },
+    { stoppedNodes: [{ ...stopped, processExited: false }] }, { accessLog: `${log}\n${log}` },
+    { accessLog: logRow({ status: 502, upstream: UPSTREAMS[1], upstreamStatus: '502' }) },
+    { accessLog: logRow({ status: 502, upstreamStatus: '503' }) }, { accessLog: undefined }]) {
+    assert.throws(() => store.reconcile(op, { ...proof, ...invalid }), /DUAL_COMPLETION_UNVERIFIED/u);
+  }
+  store.reconcile(op, proof);
+  assert.equal(store.status(), 'RECONCILED');
+});
+
+test('R08 MySQL guards are scoped to the frozen projection, escaped R08 grants, and challenge hashes', async () => {
+  const schema = '`face\\_d2\\_app\\_r08`.*';
+  const principal = '`face_d2_r08`@`127.0.0.1`';
+  const grants = [`GRANT USAGE ON *.* TO ${principal}`, `GRANT SELECT, INSERT, UPDATE, DELETE ON ${schema} TO ${principal}`];
+  assert.equal(assertR08Grants('face_d2_r08', grants), true);
+  for (const unsafe of [grants[1].replace('\\_r08', ''), grants[1].replaceAll('\\', ''),
+    grants[1] + ' WITH GRANT OPTION', grants[1].replace('DELETE', 'CREATE')]) {
+    assert.throws(() => assertR08Grants('face_d2_r08', [grants[0], unsafe]), /INVALID_DATABASE_GRANTS/u);
+  }
+  const observer = '`face_d2_r08_obs`@`127.0.0.1`';
+  assert(assertR08Grants('face_d2_r08_obs', [`GRANT PROCESS ON *.* TO ${observer}`, `GRANT SELECT ON ${schema} TO ${observer}`]));
+  assert.throws(() => assertR08Grants('face_d2_app', grants), /INVALID_DATABASE_GRANTS/u);
+  assert.equal(hashR08ChallengeId('a'.repeat(43)), sha256(Buffer.from('a'.repeat(43))));
+  assert.throws(() => hashR08ChallengeId('invalid:' + 'a'.repeat(43)), /INVALID_CHALLENGE_ID/u);
+  const source = await readFile(join(REPO, 'doc/database/population_miniterm.sql'), 'utf8');
+  const projected = projectR08Sql(source, 0);
+  assert(!/^(?:USE|CREATE DATABASE)\b/imu.test(projected));
+  assert(!projected.includes('initial_scope_'));
+  assert.throws(() => projectR08Sql('USE face_d2_app;\nSELECT 1;', 22), /UNEXPECTED_DATABASE_STATEMENT/u);
+});
+
+test('B requires the completed 12-phase A journal, with two bound listeners and zero sessions/transactions', () => {
+  const marker = { schemaVersion: 1, targetSchema: TARGET_SCHEMA, status: 'COMPLETED', runId: '4'.repeat(32),
+    currentPhase: 'DONE', failurePhase: null, failureClass: null, verifiedZeroAppSessions: true, verifiedZeroTransactions: true,
+    phasesCompleted: Array.from({ length: 12 }, (_, i) => String(i + 1).padStart(2, '0')),
+    nodes: pair().map(({ instanceId, pid, businessPort, configDigest }, i) =>
+      ({ nodeId: `r08-${'4'.repeat(32)}-${['A', 'B'][i]}`, instanceId, pid, port: businessPort, configDigest, sharedConfigDigest: '6'.repeat(64) })) };
+  assert.doesNotThrow(() => assertCompletedStageA(marker));
+  for (const unsafe of [{ status: 'RECONCILED' }, { status: 'RUNNING' }, { targetSchema: 'face_d2_app' },
+    { nodes: [marker.nodes[0], marker.nodes[0]] }, { verifiedZeroTransactions: false }, { verifiedZeroAppSessions: false },
+    { phasesCompleted: Array(12).fill('01') }, { failurePhase: '05' }]) {
+    assert.throws(() => assertCompletedStageA({ ...marker, ...unsafe }), /STAGE_A_COMPLETION_REQUIRED/u);
+  }
+  const images = Array.from({ length: 8 }, (_, i) => noFaceFrame(i));
+  assert.equal(new Set(images.map(sha256)).size, 8);
+  for (const image of images) {
+    const sof = image.indexOf(Buffer.from([0xff, 0xc0]));
+    assert.equal(image.readUInt16BE(sof + 5), 240);
+    assert.equal(image.readUInt16BE(sof + 7), 320);
+    assert.equal(image.readUInt16BE(image.length - 2), 0xffd9);
+    assert(image.length < 204_800);
+  }
+});
+
 test('fixed recovery path rejects old D2 paths, other files and redirected LOCALAPPDATA before file access',
   { skip: !WINDOWS }, () => withFixture(async (dir) => {
     const known = 'C:\\Synthetic\\Local';
@@ -256,13 +351,14 @@ test('pending side file and malformed or duplicate-key persisted marker fail clo
   });
 });
 
-test('default driver is offline and the live switch is unconditionally blocked', () => {
+test('default driver is offline; live entry needs authorization, one explicit stage and a frozen SHA', () => {
   const denyNetwork = `import net from 'node:net'; import dgram from 'node:dgram'; import tls from 'node:tls';
     const deny = () => { throw new Error('UNEXPECTED_NETWORK'); }; net.Socket.prototype.connect = deny;
     net.Server.prototype.listen = deny; dgram.createSocket = deny; tls.connect = deny; globalThis.fetch = deny;`;
-  const run = (args) => spawnSync(process.execPath, ['--permission', '--allow-fs-read=*',
+  const run = (args, overrides = {}) => spawnSync(process.execPath, ['--permission', '--allow-fs-read=*',
     '--import=data:text/javascript,' + encodeURIComponent(denyNetwork), 'scripts/ops/verify-r08a-dual-instance.mjs', ...args], {
     cwd: REPO, windowsHide: true, encoding: 'utf8', timeout: 15000,
+    env: { ...process.env, R08_A2_AUTHORIZED: '0', R08_A2_FROZEN_SHA: '', ...overrides },
   });
   const offline = run([]);
   assert.equal(offline.status, 0, offline.stderr);
@@ -270,6 +366,12 @@ test('default driver is offline and the live switch is unconditionally blocked',
   const live = run(['--run-r08-a2']);
   assert.equal(live.status, 1);
   assert.deepEqual(JSON.parse(live.stderr), { result: 'BLOCKED', code: 'R08A2_AUTHORIZATION_REQUIRED', liveRun: 'NOT_RUN' });
+  for (const [args, code] of [[['--run-r08-a2'], 'R08A2_EXPLICIT_STAGE_REQUIRED'], [['--run-stage-a'], 'R08A2_FROZEN_SHA_REQUIRED'],
+    [['--run-stage-b'], 'R08A2_FROZEN_SHA_REQUIRED'], [['--init-r08-db'], 'R08A2_FROZEN_SHA_REQUIRED']]) {
+    const blocked = run(args, { R08_A2_AUTHORIZED: '1' });
+    assert.equal(blocked.status, 1);
+    assert.equal(JSON.parse(blocked.stderr).code, code);
+  }
 });
 
 test('pinned portable Windows Nginx parses loopback-mapped copies of both modes without starting workers',

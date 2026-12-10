@@ -49,11 +49,27 @@ function offlineCheck() {
   };
 }
 
-// A1 ships prerequisites only. No environment variable or alternative flag can opt in to a live run.
-if (process.argv.length !== 2) {
-  console.error(JSON.stringify({ result: 'BLOCKED', code: 'R08A2_AUTHORIZATION_REQUIRED', liveRun: 'NOT_RUN' }));
-  process.exitCode = 1;
-} else {
+const args = process.argv.slice(2);
+if (!args.length) {
   try { console.log(JSON.stringify(offlineCheck(), null, 2)); }
   catch { console.error(JSON.stringify({ result: 'FAIL', code: 'R08_OFFLINE_SELF_CHECK_FAILED', liveRun: 'NOT_RUN' })); process.exitCode = 1; }
+} else {
+  const reportBlocked = (code) => {
+    console.error(JSON.stringify({ result: 'BLOCKED', code, liveRun: 'NOT_RUN' }));
+    process.exitCode = 1;
+  };
+  if (process.env.R08_A2_AUTHORIZED !== '1') {
+    reportBlocked('R08A2_AUTHORIZATION_REQUIRED');
+  } else if (args.length !== 1 || !['--init-r08-db', '--run-stage-a', '--run-stage-b'].includes(args[0])) {
+    reportBlocked('R08A2_EXPLICIT_STAGE_REQUIRED');
+  } else if (!/^[a-f0-9]{40}$/u.test(process.env.R08_A2_FROZEN_SHA ?? '')) {
+    reportBlocked('R08A2_FROZEN_SHA_REQUIRED');
+  } else {
+    try {
+      const { runAuthorized } = await import('./r08a/r08-stage-b.mjs');
+      process.exitCode = await runAuthorized(args[0]);
+    } catch (error) {
+      reportBlocked(/^R08[A-Z0-9_]{1,70}$/u.test(error?.code ?? '') ? error.code : 'R08A2_PREFLIGHT_FAILED');
+    }
+  }
 }

@@ -2,6 +2,8 @@ package com.wjx871.population.faceauth;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -17,13 +19,20 @@ import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
 import java.io.StringReader;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.AnnotatedElementContext;
+import org.junit.jupiter.api.extension.ExtensionContext;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.io.TempDirFactory;
 import org.springframework.core.env.MapPropertySource;
 import org.springframework.core.env.StandardEnvironment;
 
@@ -74,6 +83,7 @@ class FaceR08IsolationGuardTest {
                 b.deepCopy().put("templateMasterKey", IsolatedBusinessHarnessMain.randomSecret(32, false)),
                 b.deepCopy().put("templatePreviousKeys", "old=" + IsolatedBusinessHarnessMain.randomSecret(32, false)),
                 b.deepCopy().put("rateLimitKey", IsolatedBusinessHarnessMain.randomSecret(32, false)),
+                b.deepCopy().put("hikariMaxPoolSize", 13),
                 b.deepCopy().put("consentVersion", "other-consent"),
                 b.deepCopy().put("expectedServerUuid", "aa6700e2-f388-11f1-8000-080058000005"),
                 b.deepCopy().put("nodeId", a.path("nodeId").asText()),
@@ -85,6 +95,130 @@ class FaceR08IsolationGuardTest {
         var samePortB = read(b.deepCopy().put("businessPort", 20881));
         assertThrows(IllegalStateException.class,
                 () -> IsolatedMySqlBusinessHarnessMain.verifyR08Pair(samePortA, samePortB));
+    }
+
+    @Test
+    void sharedDigestBindsResolvedSettingsWithoutBindingIndependentNodeCoordinates() throws Exception {
+        var a = bootstrap(SCHEMA).put("nodeId", "r08-a").put("businessPort", 20881);
+        var b = a.deepCopy().put("nodeId", "r08-b").put("businessPort", 20882)
+                .put("proofKey", IsolatedBusinessHarnessMain.randomSecret(32, true));
+        var settings = IsolatedMySqlBusinessHarnessMain.settings(read(a));
+        String expected = sharedDigest(settings, Map.of());
+        assertTrue(expected.matches("[a-f0-9]{64}"));
+        assertEquals(expected, sharedDigest(IsolatedMySqlBusinessHarnessMain.settings(read(b)), Map.of()));
+        var replacements = Map.ofEntries(
+                Map.entry("face.auth.consent-version", "r08-consent-changed"),
+                Map.entry("face.auth.template-key.version", "r08-key-changed"),
+                Map.entry("security.jwt.secret", IsolatedBusinessHarnessMain.randomSecret(48, false)),
+                Map.entry("face.auth.template-key.material", IsolatedBusinessHarnessMain.randomSecret(32, false)),
+                Map.entry("face.auth.template-key.previous", "old=" + IsolatedBusinessHarnessMain.randomSecret(32, false)),
+                Map.entry("face.auth.rate-limit.key", IsolatedBusinessHarnessMain.randomSecret(32, false)),
+                Map.entry("face.auth.inference.token", "offline-different-token"),
+                Map.entry("face.auth.inference.base-url", "http://127.0.0.1:18871"),
+                Map.entry("spring.datasource.hikari.maximum-pool-size", "13"),
+                Map.entry("population.redis.enabled", "true"),
+                Map.entry("population.datasource.replica.enabled", "true"),
+                Map.entry("face.auth.model-bundle-version", "r08-model-changed"),
+                Map.entry("face.auth.preprocess-version", "r08-preprocess-changed"),
+                Map.entry("face.auth.policy-version", "r08-policy-changed"),
+                Map.entry("security.jwt.revocation.mode", "LOCAL_H2_TEST"));
+        replacements.forEach((key, value) -> assertNotEquals(expected, sharedDigest(settings, Map.of(key, value)), key));
+        var missing = new LinkedHashMap<>(settings);
+        missing.remove("face.auth.template-key.previous");
+        assertThrows(IllegalStateException.class, () -> sharedDigest(missing, Map.of()));
+    }
+
+    @Test
+    void stageAAbnormalMarkerBlocksRerunAndCleanupUntilAllFourChecksPass(
+            @TempDir(factory = StageAFixture.class) Path directory) throws Exception {
+        var journal = FaceR08StageARecovery.openFixture(directory);
+        assertNull(journal.state());
+        String run = "a".repeat(32);
+        journal.begin(run, "R08_" + run, 100000000L);
+        var concurrent = FaceR08StageARecovery.openFixture(directory);
+        assertEquals(FaceR08StageARecovery.REQUIRED,
+                assertThrows(IllegalStateException.class, concurrent::requireStartPermitted).getMessage());
+        journal.phase("FIXTURE");
+        journal.abnormal(new AssertionError("must-not-persist-jwt-or-sql"));
+        assertFalse(Files.readString(directory.resolve(FaceR08StageARecovery.FILE)).contains("must-not-persist"));
+        var reopened = FaceR08StageARecovery.openFixture(directory);
+        assertEquals(FaceR08StageARecovery.Status.ABNORMAL_PENDING_RECONCILE, reopened.state().status());
+        assertEquals("FIXTURE", reopened.state().failurePhase());
+        assertEquals("java.lang.AssertionError", reopened.state().failureClass());
+        assertEquals(FaceR08StageARecovery.REQUIRED,
+                assertThrows(IllegalStateException.class, reopened::requireStartPermitted).getMessage());
+        var deletes = new AtomicInteger();
+        assertThrows(IllegalStateException.class, () -> reopened.complete(true, 0, 0, deletes::incrementAndGet));
+        assertEquals(0, deletes.get());
+        assertThrows(IllegalStateException.class, () -> reopened.reconcile(false, 0, 0, true));
+        assertThrows(IllegalStateException.class, () -> reopened.reconcile(true, 1, 0, true));
+        assertThrows(IllegalStateException.class, () -> reopened.reconcile(true, 0, 1, true));
+        assertThrows(IllegalStateException.class, () -> reopened.reconcile(true, 0, 0, false));
+        reopened.reconcile(true, 0, 0, true);
+        assertEquals(0, deletes.get());
+        var reconciled = FaceR08StageARecovery.openFixture(directory);
+        assertEquals(FaceR08StageARecovery.Status.RECONCILED, reconciled.state().status());
+        reconciled.requireStartPermitted();
+    }
+
+    @Test
+    void stageAOnlyCompletesAfterAllTwelvePhasesAndZeroObservation(
+            @TempDir(factory = StageAFixture.class) Path directory) throws Exception {
+        var journal = FaceR08StageARecovery.openFixture(directory);
+        String run = "b".repeat(32);
+        journal.begin(run, "R08_" + run, 100000010L);
+        journal.phase("FIXTURE");
+        journal.phase("NODES");
+        var a = new FaceR08StageARecovery.Node("r08-" + run + "-A", "11111111-1111-1111-1111-111111111111",
+                2147483646L, 20881, "a".repeat(64), "c".repeat(64));
+        journal.node(new FaceR08StageARecovery.Node(a.nodeId(), null, a.pid(), 0, null, null));
+        journal.node(a);
+        journal.node(new FaceR08StageARecovery.Node("r08-" + run + "-B", "22222222-2222-2222-2222-222222222222",
+                2147483647L, 20882, "a".repeat(64), "c".repeat(64)));
+        assertThrows(IllegalStateException.class, () -> journal.phase("02"));
+        var deletes = new AtomicInteger();
+        for (String phase : FaceR08StageARecovery.PHASES) {
+            journal.phase(phase);
+            if (phase.equals("12")) {
+                assertThrows(IllegalStateException.class, () -> journal.complete(true, 0, 0, deletes::incrementAndGet));
+            }
+            journal.pass(phase);
+        }
+        journal.phase("TEARDOWN");
+        assertThrows(IllegalStateException.class, () -> journal.complete(false, 0, 0, deletes::incrementAndGet));
+        assertThrows(IllegalStateException.class, () -> journal.complete(true, 1, 0, deletes::incrementAndGet));
+        assertThrows(IllegalStateException.class, () -> journal.complete(true, 0, 1, deletes::incrementAndGet));
+        assertEquals(0, deletes.get());
+        journal.complete(true, 0, 0, () -> {
+            assertEquals(FaceR08StageARecovery.Status.RUNNING, journal.state().status());
+            assertEquals("CLEANUP", journal.state().currentPhase());
+            assertTrue(journal.state().verifiedZeroTransactions() && journal.state().verifiedZeroAppSessions());
+            deletes.incrementAndGet();
+        });
+        var reopened = FaceR08StageARecovery.openFixture(directory);
+        assertEquals(1, deletes.get());
+        assertEquals(FaceR08StageARecovery.Status.COMPLETED, reopened.state().status());
+        assertEquals(FaceR08StageARecovery.PHASES, reopened.state().phasesCompleted());
+        assertTrue(reopened.state().verifiedZeroTransactions() && reopened.state().verifiedZeroAppSessions());
+        reopened.requireStartPermitted();
+        Files.writeString(directory.resolve(FaceR08StageARecovery.FILE + ".pending"), "interrupted synthetic transition");
+        assertEquals(FaceR08StageARecovery.REQUIRED,
+                assertThrows(IllegalStateException.class, () -> FaceR08StageARecovery.openFixture(directory)).getMessage());
+    }
+
+    private static String sharedDigest(Map<String, Object> settings, Map<String, Object> override) {
+        var environment = new StandardEnvironment();
+        environment.getPropertySources().remove(StandardEnvironment.SYSTEM_ENVIRONMENT_PROPERTY_SOURCE_NAME);
+        environment.getPropertySources().remove(StandardEnvironment.SYSTEM_PROPERTIES_PROPERTY_SOURCE_NAME);
+        environment.getPropertySources().addFirst(new MapPropertySource("bootstrap", settings));
+        environment.getPropertySources().addFirst(new MapPropertySource("overrides", override));
+        return IsolatedMySqlBusinessHarnessMain.sharedConfigDigest(environment);
+    }
+
+    public static final class StageAFixture implements TempDirFactory {
+        @Override public Path createTempDirectory(AnnotatedElementContext context, ExtensionContext extension) throws java.io.IOException {
+            return Files.createTempDirectory(Path.of(System.getProperty("java.io.tmpdir")).toRealPath(), FaceR08StageARecovery.FIXTURE_PREFIX);
+        }
     }
 
     @Test

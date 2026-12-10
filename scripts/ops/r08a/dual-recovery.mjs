@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { closeSync, constants, fsyncSync, fstatSync, lstatSync, openSync, readSync,
-  readdirSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
+  mkdirSync, readdirSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -201,9 +201,45 @@ function atFile(file) {
 // This is the sole live entry: no caller-supplied path, and no IO at import time.
 export function openDualRecovery() {
   requireValue(arguments.length === 0, 'PATH_OVERRIDE_FORBIDDEN');
+  return atFile(liveRecoveryLocation());
+}
+
+function liveRecoveryLocation() {
   requireValue(WINDOWS, 'WINDOWS_REQUIRED');
   const known = powerShell("[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); [Environment]::GetFolderPath('LocalApplicationData')");
-  return atFile(fixedRecoveryLocation(known, process.env.LOCALAPPDATA));
+  return fixedRecoveryLocation(known, process.env.LOCALAPPDATA);
+}
+
+// Only the authorized runner may provision this exact directory before opening the journal.
+export function prepareDualRecovery() {
+  requireValue(arguments.length === 0, 'PATH_OVERRIDE_FORBIDDEN');
+  const file = liveRecoveryLocation();
+  safeFilesystem(() => {
+    const directory = dirname(file);
+    for (const root of [REPO, realpathSync.native(REPO)]) {
+      const suffix = relative(root, directory);
+      requireValue(suffix === '..' || /^\.\.[\\/]/u.test(suffix) || isAbsolute(suffix), 'UNSAFE_PATH');
+    }
+    const ensure = (path) => {
+      const attrs = lstatSync(path, { throwIfNoEntry: false });
+      if (!attrs) return false;
+      requireValue(attrs.isDirectory() && !attrs.isSymbolicLink()
+        && canon(realpathSync.native(path)) === canon(path), 'UNSAFE_PATH');
+      assertReparseFree([path]);
+      return true;
+    };
+    for (let ancestor = dirname(dirname(directory)); ; ancestor = dirname(ancestor)) {
+      requireValue(ensure(ancestor), 'UNSAFE_PATH');
+      if (dirname(ancestor) === ancestor) break;
+    }
+    for (const path of [dirname(directory), directory]) {
+      if (!ensure(path)) {
+        mkdirSync(path, { mode: 0o700 });
+        requireValue(ensure(path), 'UNSAFE_PATH');
+      }
+    }
+  });
+  return atFile(file);
 }
 
 export function openRecoveryFixture(directory) {
@@ -300,6 +336,23 @@ function createStateMachine(initial, write) {
       requireValue(target && nonce && proofValid(target, operationId, nonce, receipt, proofKey), 'INVALID_PROOF');
       finished.add(nodeId);
     },
+    reconcileProxyReject(operationId, evidence) {
+      check(operationId);
+      requireValue(evidence?.chunked === false, 'CHUNKED_NOT_ZERO_DISPATCH');
+      requireValue(marker.route === 'PROXIED_DUAL' && marker.traceId !== null && evidence.status === 413,
+        'PROXY_REJECT_UNVERIFIED');
+      requireValue(evidence.targetSchema === RECOVERY_SCHEMA && evidence.readOnlyStateVerified === true
+        && evidence.dbStateVerified === true && evidence.zeroDispatchVerified === true, 'OBSERVATION_REQUIRED');
+      validateAccessLog(evidence.accessLog);
+      // The generic parser canonicalizes blank upstream strings for reporting. The zero-dispatch
+      // transition requires the actual edge sentinel in all three fields.
+      const rows = evidence.accessLog.split(/\r?\n/u).filter(Boolean).map((line) => JSON.parse(line))
+        .filter((row) => row.traceId === marker.traceId);
+      requireValue(rows.length === 1 && rows[0].method === 'POST' && rows[0].status === 413
+        && rows[0].upstream === '-' && rows[0].upstreamStatus === '-' && rows[0].upstreamTime === '-',
+      'PROXY_REJECT_UNVERIFIED');
+      settle();
+    },
     reconcile(operationId, evidence) {
       check(operationId);
       requireValue(evidence?.targetSchema === RECOVERY_SCHEMA && evidence.readOnlyStateVerified === true
@@ -308,18 +361,23 @@ function createStateMachine(initial, write) {
       if (!verified) {
         // Deliberate asymmetry: DIRECT_NODE requires the signed target proof; dual may use the explicit alternatives.
         requireValue(marker.route === 'PROXIED_DUAL', 'FINISHED_PROOF_REQUIRED');
+        const stopped = evidence.stoppedNodes;
+        const stoppedProof = (node) => evidence.activeInnoDbTransactions === 0 && Array.isArray(stopped)
+          && stopped.filter((entry) => entry?.instanceId === node.instanceId && entry.pid === node.pid
+            && entry.nodeId === node.nodeId && entry.processExited === true).length === 1;
         let traceMatched = false;
         if (marker.traceId !== null && typeof evidence.accessLog === 'string') {
           const rows = validateAccessLog(evidence.accessLog).filter((row) => row.traceId === marker.traceId);
           if (rows.length === 1 && rows[0].method === 'POST') {
             const match = UPSTREAMS.indexOf(rows[0].upstream);
-            traceMatched = match >= 0 && finished.has(marker.nodes[match].nodeId);
+            if (match >= 0) {
+              const target = marker.nodes[match];
+              traceMatched = finished.has(target.nodeId) || (rows[0].status === 502
+                && rows[0].upstreamStatus === '502' && stoppedProof(target));
+            }
           }
         }
-        const stopped = evidence.stoppedNodes;
-        const allExited = Array.isArray(stopped) && stopped.length === 2 && evidence.activeInnoDbTransactions === 0
-          && marker.nodes.every(({ instanceId, pid, nodeId }) => stopped.some((entry) => entry?.instanceId === instanceId
-            && entry.pid === pid && entry.nodeId === nodeId && entry.processExited === true));
+        const allExited = Array.isArray(stopped) && stopped.length === 2 && marker.nodes.every(stoppedProof);
         requireValue(traceMatched || allExited, 'DUAL_COMPLETION_UNVERIFIED');
       }
       settle();

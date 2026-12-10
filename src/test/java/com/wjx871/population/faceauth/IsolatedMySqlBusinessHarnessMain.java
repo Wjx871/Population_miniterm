@@ -141,7 +141,10 @@ public final class IsolatedMySqlBusinessHarnessMain {
                     fields.put("modelBundleVersion", config.modelBundleVersion());
                     fields.put("preprocessVersion", config.preprocessVersion());
                     fields.put("policyVersion", config.policyVersion());
-                    if (config.nodeId() != null) fields.put("nodeId", config.nodeId());
+                    if (config.nodeId() != null) {
+                        fields.put("nodeId", config.nodeId());
+                        fields.put("sharedConfigDigest", sharedConfigDigest(context.getEnvironment()));
+                    }
                     System.out.println(JSON.writeValueAsString(fields));
                     System.out.flush();
                     stage = "STDIN";
@@ -255,7 +258,8 @@ public final class IsolatedMySqlBusinessHarnessMain {
                 || !a.policyVersion().equals(b.policyVersion()) || !a.consentVersion().equals(b.consentVersion())
                 || !a.templateKeyVersion().equals(b.templateKeyVersion()) || !a.templateMasterKey().equals(b.templateMasterKey())
                 || !a.templatePreviousKeys().equals(b.templatePreviousKeys()) || !a.rateLimitKey().equals(b.rateLimitKey())
-                || !a.jwtSecret().equals(b.jwtSecret()) || a.nodeId() == null || b.nodeId() == null
+                || !a.jwtSecret().equals(b.jwtSecret()) || a.hikariMaxPoolSize() != b.hikariMaxPoolSize()
+                || a.nodeId() == null || b.nodeId() == null
                 || a.nodeId().equals(b.nodeId()) || a.proofKey().equals(b.proofKey())
                 || (a.businessPort() != 0 && a.businessPort() == b.businessPort())) {
             throw new IllegalStateException("R08 MySQL node bootstraps disagree or share a node identity");
@@ -357,6 +361,35 @@ public final class IsolatedMySqlBusinessHarnessMain {
                 "inferenceOrigin=" + config.inferenceOrigin(), "modelBundleVersion=" + config.modelBundleVersion(),
                 "preprocessVersion=" + config.preprocessVersion(), "policyVersion=" + config.policyVersion(),
                 "readTimeoutMs=" + READ_TIMEOUT_MS));
+    }
+
+    /** Fingerprint the resolved settings, never the caller's copy of the bootstrap. */
+    static String sharedConfigDigest(Environment environment) {
+        var values = new ArrayList<String>();
+        values.add("R08-SHARED-CONFIG-V1");
+        for (String name : List.of("face.auth.consent-version", "face.auth.template-key.version",
+                "face.auth.inference.base-url", "face.auth.inference.connect-timeout-ms",
+                "face.auth.inference.read-timeout-ms", "spring.datasource.hikari.maximum-pool-size",
+                "population.redis.enabled", "population.datasource.replica.enabled",
+                "face.auth.model-bundle-version", "face.auth.preprocess-version", "face.auth.policy-version",
+                "security.jwt.revocation.mode", "security.jwt.revocation.production",
+                "security.jwt.revocation.allow-zero-cutoff-for-test")) {
+            String value = sharedSetting(environment, name);
+            values.add(name + "=" + value.length() + ":" + value);
+        }
+        for (String name : List.of("security.jwt.secret", "face.auth.template-key.material",
+                "face.auth.template-key.previous", "face.auth.rate-limit.key", "face.auth.inference.token")) {
+            values.add(name + ".sha256=" + sha256(sharedSetting(environment, name)));
+        }
+        return sha256(String.join("\n", values));
+    }
+
+    private static String sharedSetting(Environment environment, String name) {
+        String value = environment.getProperty(name);
+        if (value == null || (value.isBlank() && !(value.isEmpty() && name.equals("face.auth.template-key.previous")))) {
+            throw new IllegalStateException("R08 effective setting is missing: " + name);
+        }
+        return value;
     }
 
     private static String sha256(String source) {

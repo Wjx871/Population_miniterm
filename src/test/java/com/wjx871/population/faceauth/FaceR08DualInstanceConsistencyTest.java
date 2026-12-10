@@ -64,8 +64,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 class FaceR08DualInstanceConsistencyTest {
     static final String CONSENT = "r08-fixture-consent";
     static final int POOL_SIZE = 12;
-    private static final int MAX_CONCURRENT_T2 = 4;
-    private static final int POOL_MARGIN = 4;
+    private static final int CONCURRENT_READS_PER_NODE = 4;
     private static final int IP_MAX = 20;
     private static final String AUTH = "/api/auth";
     private static final String FACE = "/api/me/face";
@@ -79,7 +78,8 @@ class FaceR08DualInstanceConsistencyTest {
         try (var h2 = new SharedH2(run)) {
             String dbPassword = secret();
             h2.start(dbPassword);
-            runMatrix(run, h2.port(), h2.db(), null, new NodeDatabase(h2.url(), "sa", dbPassword), null, phase -> {});
+            runMatrix(run, h2.port(), h2.db(), null, new NodeDatabase(h2.url(), "sa", dbPassword), null,
+                    null, () -> phase -> new DatabaseSnapshot(0, 0));
         }
         System.out.println("R08 E1 all 12 scenarios; JVM, H2 and synthetic HTTP listeners closed");
     }
@@ -89,113 +89,210 @@ class FaceR08DualInstanceConsistencyTest {
     }
 
     @FunctionalInterface
-    interface Observation {
-        void snapshot(String phase) throws Exception;
+    interface Observation extends AutoCloseable {
+        DatabaseSnapshot sample(String phase) throws Exception;
+        @Override default void close() throws Exception {}
     }
 
+    @FunctionalInterface
+    interface ObserveFactory { Observation open() throws Exception; }
+
+    record DatabaseSnapshot(long transactions, long appSessions) {}
+
     static void runMySqlMatrix(FaceP1MySql84TestDb.D2Settings settings, JdbcTemplate db, TransactionTemplate cleanup,
-                               Observation observe) throws Exception {
-        runMatrix(runId(), settings.port(), db, cleanup, null, settings, observe);
+                               FaceR08StageARecovery journal, ObserveFactory observer) throws Exception {
+        runMatrix(runId(), settings.port(), db, cleanup, null, settings, journal, observer);
     }
 
     private static void runMatrix(String run, int dbPort, JdbcTemplate db, TransactionTemplate cleanup,
-                                  NodeDatabase h2, FaceP1MySql84TestDb.D2Settings mysql, Observation observe)
+                                  NodeDatabase h2, FaceP1MySql84TestDb.D2Settings mysql,
+                                  FaceR08StageARecovery journal, ObserveFactory observer)
             throws Exception {
         FixtureKeys keys = FixtureKeys.create();
-        try (var data = new Fixture(run, db, cleanup, keys.rateLimit());
-             var inference = new InferenceFixture(keys.inference(), true);
-             var a = new R08Node("r08-" + run + "-A");
-             var b = new R08Node("r08-" + run + "-B")) {
-            data.seed();
-            observe.snapshot("before");
-            if (h2 != null) {
-                a.start(h2, inference.port(), keys);
-                b.start(h2, inference.port(), keys);
-            } else {
-                byte[] inputA = a.r08MysqlInput(mysql, inference.port(), keys);
-                byte[] inputB = b.r08MysqlInput(mysql, inference.port(), keys);
-                try {
-                    IsolatedMySqlBusinessHarnessMain.verifyR08Pair(
-                            IsolatedMySqlBusinessHarnessMain.readConfig(new ByteArrayInputStream(inputA)),
-                            IsolatedMySqlBusinessHarnessMain.readConfig(new ByteArrayInputStream(inputB)));
-                    a.startR08MySql(inputA);
-                    b.startR08MySql(inputB);
-                } finally {
-                    Arrays.fill(inputA, (byte) 0);
-                    Arrays.fill(inputB, (byte) 0);
+        var data = new Fixture(run, db, cleanup, keys.rateLimit());
+        if (journal != null) journal.begin(run, data.roleCode, data.keyBase);
+        try {
+            DatabaseSnapshot finalObservation;
+            try (var observe = observer.open()) {
+                var before = observe.sample("before");
+                assertEquals(0, before.transactions(), "R08 preexisting app transactions");
+                assertEquals(0, before.appSessions(), "R08 preexisting app sessions");
+                var a = new R08Node("r08-" + run + "-A");
+                var b = new R08Node("r08-" + run + "-B");
+                try (var inference = new InferenceFixture(keys.inference(), true); a; b) {
+                    try {
+                        exerciseMatrix(dbPort, db, h2, mysql, keys, data, journal, observe, inference, a, b);
+                    } catch (Exception | Error failure) {
+                        recordFailure(journal, failure);
+                        throw failure;
+                    }
                 }
+                assertFalse(a.alive() || b.alive(), "both R08 JVMs must have exited");
+                finalObservation = observe.sample("after-JVM-shutdown");
             }
-            a.awaitReady();
-            b.awaitReady();
-            assertHealthy(a);
-            assertHealthy(b);
-            assertThat(List.of(a.pid(), b.pid(), ProcessHandle.current().pid())).doesNotHaveDuplicates();
-            assertThat(List.of(a.port(), b.port(), dbPort, inference.port())).doesNotHaveDuplicates();
-            assertNotEquals(a.id(), b.id());
-            assertTrue(a.instanceId().matches("[a-f0-9-]{36}") && b.instanceId().matches("[a-f0-9-]{36}"));
-            assertNotEquals(a.instanceId(), b.instanceId());
-            a.assertIndependentProof(b);
-            b.assertIndependentProof(a);
-            if (mysql != null) assertEquals(a.configDigest(), b.configDigest());
-            System.out.printf("R08 %s A nodeId=%s pid=%d port=%d; B nodeId=%s pid=%d port=%d; DB_TCP=%d synthetic_HTTP=%d%n",
-                    h2 != null ? "E1/H2" : "A2/MySQL", a.id(), a.pid(), a.port(), b.id(), b.pid(), b.port(),
-                    dbPort, inference.port());
-            assertTrue(POOL_SIZE >= 2 * MAX_CONCURRENT_T2 + POOL_MARGIN);
-            samplePools(a, b, "before");
-
-            User owner = data.owner;
-            var ownerJwt = password(a, owner);
-            var initial = expect(b.upload(FACE + "/enroll", ownerJwt, null, reauth(a, owner, ownerJwt, "ENROLL")), 200);
-            assertEquals("ACTIVE", initial.path("status").asText()); // 01
-            var across = token(b.upload(LOGIN, null, owner.name(), issue(a, owner.name())));
-            expect(a.get(ME, across), 200); // 02
-
-            var raceJwt = password(a, data.race);
-            race(a, b, data, inference, data.race, raceJwt, true);
-            race(a, b, data, inference, data.race, null, false); // 03 (both)
-
-            User rotate = data.rotate;
-            var rotateJwt = password(a, rotate);
-            var rotateInitial = expect(a.upload(FACE + "/enroll", rotateJwt, null,
-                    reauth(a, rotate, rotateJwt, "ENROLL")), 200);
-            assertEquals("ACTIVE", expect(b.get(STATUS, rotateJwt), 200).path("status").asText()); // 04
-            var rotated = expect(a.upload(FACE + "/template/update", rotateJwt, null,
-                    reauth(a, rotate, rotateJwt, "UPDATE")), 200);
-            var visible = expect(b.get(STATUS, rotateJwt), 200);
-            assertFalse(rotateInitial.path("enrolledAt").isMissingNode() || rotateInitial.path("enrolledAt").isNull());
-            assertNotEquals(rotateInitial.path("templateVersion"), rotated.path("templateVersion"));
-            assertEquals(rotated.path("templateVersion"), visible.path("templateVersion"));
-            assertEquals(rotateInitial.path("enrolledAt"), visible.path("enrolledAt")); // 05
-
-            changeWhileLoginIsPaused(a, b, data, inference, rotate, rotateJwt, false);
-            changeWhileLoginIsPaused(a, b, data, inference, rotate, rotateJwt, true); // 06 (both)
-
-            var jwt = token(a.upload(LOGIN, null, owner.name(), issue(a, owner.name())));
-            assertTrue(owner.name().equals(expect(b.get(ME, jwt), 200).path("username").asText())); // 07
-            expect(b.postJson(AUTH + "/logout", jwt, null), 200);
-            assertEquals(b.id(), db.queryForObject("""
-                    SELECT instance_id FROM jwt_revocation WHERE user_id=? AND revocation_reason='LOGOUT'
-                    """, String.class, owner.id()));
-            expect(a.get(ME, jwt), 401);
-            expect(b.get(ME, jwt), 401); // 08
-
-            disableAccountAndRole(a, b, data); // 09: frozen password code is 403 for known disabled credentials
-            sampleBoundedReads(a, b, ownerJwt, observe);
-            describeNegativeTiming(a, b, data);
-            sharedLimits(a, b, data, inference); // 10
-
-            assertHealthy(a);
-            assertHealthy(b); // 11; startup additionally requires no replica datasource
-            for (var node : List.of(a, b)) {
-                String credentials = password(node, owner);
-                expect(node.get("/api/persons?page=0&size=1", credentials), 200);
-                expect(node.get("/api/approvals/pending", credentials), 403);
-                expect(node.get("/api/persons?page=0&size=1", null), 401);
-            } // 12
-            samplePools(a, b, "after");
-            observe.snapshot("after");
-            assertEquals(0, inference.errors(), "invalid synthetic provider calls");
+            if (journal != null) journal.complete(true, finalObservation.transactions(), finalObservation.appSessions(), data::cleanup);
+        } catch (Exception | Error failure) {
+            recordFailure(journal, failure);
+            throw failure;
         }
+    }
+
+    private static void recordFailure(FaceR08StageARecovery journal, Throwable failure) {
+        if (journal != null) {
+            try {
+                journal.abnormal(failure);
+            } catch (Exception unavailable) {
+                // Preserve the original matrix failure; an unchanged RUNNING marker/pending file still blocks a rerun.
+                failure.addSuppressed(new IllegalStateException(FaceR08StageARecovery.REQUIRED));
+            }
+        }
+    }
+
+    private static void phase(FaceR08StageARecovery journal, String phase) throws IOException {
+        if (journal != null) journal.phase(phase);
+    }
+
+    private static void pass(FaceR08StageARecovery journal, String phase) throws IOException {
+        if (journal != null) journal.pass(phase);
+    }
+
+    private static void exerciseMatrix(int dbPort, JdbcTemplate db, NodeDatabase h2,
+                                       FaceP1MySql84TestDb.D2Settings mysql, FixtureKeys keys, Fixture data,
+                                       FaceR08StageARecovery journal, Observation observe, InferenceFixture inference,
+                                       R08Node a, R08Node b) throws Exception {
+        phase(journal, "FIXTURE");
+        data.seed();
+        phase(journal, "NODES");
+        if (h2 != null) {
+            a.start(h2, inference.port(), keys);
+            b.start(h2, inference.port(), keys);
+        } else {
+            byte[] inputA = a.r08MysqlInput(mysql, inference.port(), keys);
+            byte[] inputB = b.r08MysqlInput(mysql, inference.port(), keys);
+            try {
+                IsolatedMySqlBusinessHarnessMain.verifyR08Pair(
+                        IsolatedMySqlBusinessHarnessMain.readConfig(new ByteArrayInputStream(inputA)),
+                        IsolatedMySqlBusinessHarnessMain.readConfig(new ByteArrayInputStream(inputB)));
+                a.startR08MySql(inputA, journal);
+                b.startR08MySql(inputB, journal);
+            } finally {
+                Arrays.fill(inputA, (byte) 0);
+                Arrays.fill(inputB, (byte) 0);
+            }
+        }
+        a.awaitReady();
+        if (journal != null) journal.node(a.receipt());
+        b.awaitReady();
+        if (journal != null) journal.node(b.receipt());
+        assertHealthy(a);
+        assertHealthy(b);
+        assertThat(List.of(a.pid(), b.pid(), ProcessHandle.current().pid())).doesNotHaveDuplicates();
+        assertThat(List.of(a.port(), b.port(), dbPort, inference.port())).doesNotHaveDuplicates();
+        assertNotEquals(a.id(), b.id());
+        assertTrue(a.instanceId().matches("[a-f0-9-]{36}") && b.instanceId().matches("[a-f0-9-]{36}"));
+        assertNotEquals(a.instanceId(), b.instanceId());
+        a.assertIndependentProof(b);
+        b.assertIndependentProof(a);
+        if (mysql != null) {
+            assertEquals(a.configDigest(), b.configDigest());
+            assertEquals(a.sharedConfigDigest(), b.sharedConfigDigest());
+            verifyWindowsOwners(a, b);
+            for (var node : List.of(a, b)) {
+                System.out.printf("R08 READY nodeId=%s instanceId=%s pid=%d port=%d configDigest=%s sharedConfigDigest=%s%n",
+                        node.id(), node.instanceId(), node.pid(), node.port(), node.configDigest(), node.sharedConfigDigest());
+            }
+        }
+        System.out.printf("R08 %s A nodeId=%s pid=%d port=%d; B nodeId=%s pid=%d port=%d; DB_TCP=%d synthetic_HTTP=%d%n",
+                h2 != null ? "E1/H2" : "A2/MySQL", a.id(), a.pid(), a.port(), b.id(), b.pid(), b.port(),
+                dbPort, inference.port());
+        samplePools(a, b, "before");
+
+        phase(journal, "01");
+        User owner = data.owner;
+        var ownerJwt = password(a, owner);
+        var initial = expect(b.upload(FACE + "/enroll", ownerJwt, null, reauth(a, owner, ownerJwt, "ENROLL")), 200);
+        assertEquals("ACTIVE", initial.path("status").asText());
+        pass(journal, "01");
+        phase(journal, "02");
+        var across = token(b.upload(LOGIN, null, owner.name(), issue(a, owner.name())));
+        expect(a.get(ME, across), 200);
+        pass(journal, "02");
+
+        phase(journal, "03");
+        var raceJwt = password(a, data.race);
+        race(a, b, data, inference, data.race, raceJwt, true);
+        race(a, b, data, inference, data.race, null, false);
+        pass(journal, "03");
+
+        phase(journal, "04");
+        User rotate = data.rotate;
+        var rotateJwt = password(a, rotate);
+        var rotateInitial = expect(a.upload(FACE + "/enroll", rotateJwt, null,
+                reauth(a, rotate, rotateJwt, "ENROLL")), 200);
+        assertEquals("ACTIVE", expect(b.get(STATUS, rotateJwt), 200).path("status").asText());
+        pass(journal, "04");
+        phase(journal, "05");
+        var rotated = expect(a.upload(FACE + "/template/update", rotateJwt, null,
+                reauth(a, rotate, rotateJwt, "UPDATE")), 200);
+        var visible = expect(b.get(STATUS, rotateJwt), 200);
+        assertFalse(rotateInitial.path("enrolledAt").isMissingNode() || rotateInitial.path("enrolledAt").isNull());
+        assertNotEquals(rotateInitial.path("templateVersion"), rotated.path("templateVersion"));
+        assertEquals(rotated.path("templateVersion"), visible.path("templateVersion"));
+        assertEquals(rotateInitial.path("enrolledAt"), visible.path("enrolledAt"));
+        pass(journal, "05");
+
+        phase(journal, "06");
+        changeWhileLoginIsPaused(a, b, data, inference, rotate, rotateJwt, false);
+        changeWhileLoginIsPaused(a, b, data, inference, rotate, rotateJwt, true);
+        pass(journal, "06");
+
+        phase(journal, "07");
+        var jwt = token(a.upload(LOGIN, null, owner.name(), issue(a, owner.name())));
+        assertTrue(owner.name().equals(expect(b.get(ME, jwt), 200).path("username").asText()));
+        pass(journal, "07");
+        phase(journal, "08");
+        expect(b.postJson(AUTH + "/logout", jwt, null), 200);
+        assertEquals(b.id(), db.queryForObject("""
+                SELECT instance_id FROM jwt_revocation WHERE user_id=? AND revocation_reason='LOGOUT'
+                """, String.class, owner.id()));
+        expect(a.get(ME, jwt), 401);
+        expect(b.get(ME, jwt), 401);
+        pass(journal, "08");
+
+        phase(journal, "09");
+        disableAccountAndRole(a, b, data); // 09: frozen password code is 403 for known disabled credentials
+        pass(journal, "09");
+        phase(journal, "10");
+        sampleBoundedReads(a, b, ownerJwt, observe);
+        describeNegativeTiming(a, b, data);
+        sharedLimits(a, b, data, inference);
+        pass(journal, "10");
+
+        phase(journal, "11");
+        assertHealthy(a);
+        assertHealthy(b); // Startup additionally requires no replica datasource.
+        pass(journal, "11");
+        phase(journal, "12");
+        for (var node : List.of(a, b)) {
+            String credentials = password(node, owner);
+            expect(node.get("/api/persons?page=0&size=1", credentials), 200);
+            expect(node.get("/api/approvals/pending", credentials), 403);
+            expect(node.get("/api/persons?page=0&size=1", null), 401);
+        }
+        pass(journal, "12");
+        phase(journal, "TEARDOWN");
+        samplePools(a, b, "after");
+        observe.sample("after");
+        assertEquals(0, inference.errors(), "invalid synthetic provider calls");
+    }
+
+    private static void verifyWindowsOwners(R08Node a, R08Node b) throws IOException {
+        String rows = FaceR08StageARecovery.powershell(String.format(java.util.Locale.ROOT, """
+                $rows = @(Get-NetTCPConnection -State Listen -LocalPort %d,%d)
+                foreach ($row in $rows) { '{0}|{1}|{2}' -f $row.LocalAddress,$row.LocalPort,$row.OwningProcess }
+                """, a.port(), b.port()), null);
+        assertThat(rows.lines().toList()).containsExactlyInAnyOrder(
+                LOOPBACK + "|" + a.port() + "|" + a.pid(), LOOPBACK + "|" + b.port() + "|" + b.pid());
     }
 
     private static void race(Node a, Node b, Fixture data, InferenceFixture inference, User user,
@@ -269,17 +366,14 @@ class FaceR08DualInstanceConsistencyTest {
         expect(a.upload(FACE + "/enroll", jwt, null, reauth(a, user, jwt, "ENROLL")), 200);
         for (boolean role : List.of(false, true)) {
             data.setEnabled(user, role, false);
-            try {
-                for (var node : List.of(a, b)) {
-                    expect(node.postJson(AUTH + "/login", null, user.credentials()), 403);
-                    expect(node.get(ME, jwt), 403);
-                    expect(node.get(STATUS, jwt), 403);
-                    expectError(node.upload(LOGIN, null, user.name(), issue(node, user.name())),
-                            401, "FACE_AUTH_FAILED");
-                }
-            } finally {
-                data.setEnabled(user, role, true);
+            for (var node : List.of(a, b)) {
+                expect(node.postJson(AUTH + "/login", null, user.credentials()), 403);
+                expect(node.get(ME, jwt), 403);
+                expect(node.get(STATUS, jwt), 403);
+                expectError(node.upload(LOGIN, null, user.name(), issue(node, user.name())),
+                        401, "FACE_AUTH_FAILED");
             }
+            data.setEnabled(user, role, true);
         }
     }
 
@@ -343,19 +437,20 @@ class FaceR08DualInstanceConsistencyTest {
     }
 
     private static void sampleBoundedReads(R08Node a, R08Node b, String jwt, Observation observe) throws Exception {
-        var executor = Executors.newFixedThreadPool(2 * MAX_CONCURRENT_T2);
+        var executor = Executors.newFixedThreadPool(2 * CONCURRENT_READS_PER_NODE);
         try {
-            var ready = new CountDownLatch(2 * MAX_CONCURRENT_T2);
+            var ready = new CountDownLatch(2 * CONCURRENT_READS_PER_NODE);
             var start = new CountDownLatch(1);
             var reads = new ArrayList<CompletableFuture<Reply>>();
-            for (int i = 0; i < 2 * MAX_CONCURRENT_T2; i++) {
+            for (int i = 0; i < 2 * CONCURRENT_READS_PER_NODE; i++) {
                 var node = i % 2 == 0 ? a : b;
                 reads.add(submit(executor, ready, start, () -> node.get(ME, jwt)));
             }
             assertTrue(ready.await(5, TimeUnit.SECONDS));
             start.countDown();
-            samplePools(a, b, "bounded-requests");
-            observe.snapshot("bounded-requests");
+            System.out.println("R08 bounded read snapshots: 4 GET requests per JVM; four concurrent T2 writes NOT_RUN");
+            samplePools(a, b, "bounded-reads");
+            observe.sample("bounded-reads");
             for (var read : reads) expect(read.get(8, TimeUnit.SECONDS), 200);
         } finally {
             stop(executor);
@@ -409,7 +504,7 @@ class FaceR08DualInstanceConsistencyTest {
         @Override public String toString() { return "R08 synthetic user"; }
     }
 
-    private static final class Fixture implements AutoCloseable {
+    private static final class Fixture {
         private final JdbcTemplate db;
         private final TransactionTemplate cleanup;
         private final String prefix;
@@ -491,11 +586,18 @@ class FaceR08DualInstanceConsistencyTest {
             return hmac.doFinal(subject.getBytes(StandardCharsets.UTF_8));
         }
 
-        @Override
-        public void close() {
-            if (cleanup == null || !roleCreated) return; // H2 is discarded when its final connection closes.
+        void cleanup() {
+            assertTrue(cleanup != null && roleCreated && users.size() == 5, "R08 attributable fixture must be complete");
             cleanup.executeWithoutResult(status -> {
                 try {
+                    assertEquals(List.of(keyBase), db.queryForList("""
+                            SELECT role_id FROM sys_role WHERE role_id=? AND role_code=? FOR UPDATE
+                            """, Long.class, keyBase, roleCode));
+                    for (var user : users) {
+                        assertEquals(List.of(user.id()), db.queryForList("""
+                                SELECT user_id FROM sys_user WHERE user_id=? AND username=? AND role_id=? FOR UPDATE
+                                """, Long.class, user.id(), user.name(), keyBase));
+                    }
                     var subjects = new ArrayList<>(List.of(missing, limited, padding + "ip"));
                     for (int i = 0; i < IP_MAX; i++) subjects.add(padding + i);
                     for (var user : users) {
@@ -506,7 +608,7 @@ class FaceR08DualInstanceConsistencyTest {
                                 "jwt_revocation", "operation_log")) {
                             db.update("DELETE FROM " + table + " WHERE user_id=?", user.id());
                         }
-                        db.update("DELETE FROM sys_user WHERE user_id=? AND username=?", user.id(), user.name());
+                        assertEquals(1, db.update("DELETE FROM sys_user WHERE user_id=? AND username=?", user.id(), user.name()));
                     }
                     for (var subject : subjects) {
                         db.update("DELETE FROM face_challenge WHERE normalized_username=?", subject);
@@ -517,7 +619,7 @@ class FaceR08DualInstanceConsistencyTest {
                     deleteRate(Scope.LOGIN_ATTEMPT_IP, "127.0.0.1");
                     // Generic public failure audit records are not attributable to one run. Leave them intact.
                     db.update("DELETE FROM sys_role_permission WHERE role_id=?", keyBase);
-                    db.update("DELETE FROM sys_role WHERE role_id=? AND role_code=?", keyBase, roleCode);
+                    assertEquals(1, db.update("DELETE FROM sys_role WHERE role_id=? AND role_code=?", keyBase, roleCode));
                 } catch (Exception failure) {
                     throw new IllegalStateException("R08 dedicated fixture cleanup failed: "
                             + failure.getClass().getSimpleName());
@@ -570,14 +672,34 @@ class FaceR08DualInstanceConsistencyTest {
             return (JSON.writeValueAsString(fields) + "\n").getBytes(StandardCharsets.UTF_8);
         }
 
-        void startR08MySql(byte[] input) throws IOException {
+        void startR08MySql(byte[] input, FaceR08StageARecovery journal) throws IOException {
             mysqlR08 = true;
-            launch(child(IsolatedMySqlBusinessHarnessMain.class, true), input);
+            try {
+                launch(child(IsolatedMySqlBusinessHarnessMain.class, true), input);
+            } finally {
+                // A failed bootstrap write can leave an already-launched child to be accounted for.
+                long startedPid = launchedPid();
+                if (startedPid > 0) journal.node(new FaceR08StageARecovery.Node(id(), null, startedPid, 0, null, null));
+            }
+        }
+
+        private long launchedPid() {
+            try {
+                return pid();
+            } catch (NullPointerException unlaunched) {
+                return 0; // The shared launcher has no Process until ProcessBuilder.start succeeds.
+            }
         }
 
         String instanceId() { return readyFields.path("instanceId").asText(); }
 
         String configDigest() { return readyFields.path("configDigest").asText(); }
+
+        String sharedConfigDigest() { return readyFields.path("sharedConfigDigest").asText(); }
+
+        FaceR08StageARecovery.Node receipt() {
+            return new FaceR08StageARecovery.Node(id(), instanceId(), pid(), port(), configDigest(), sharedConfigDigest());
+        }
 
         void assertIndependentProof(R08Node other) throws Exception {
             assertFalse(proof.equals(other.proof), "each node must have a different proof key");
@@ -595,7 +717,8 @@ class FaceR08DualInstanceConsistencyTest {
             assertEquals(profile, json.path("profile").asText());
             assertEquals("NONE", json.path("operationState").asText());
             if (mysqlR08) {
-                assertTrue(configDigest().matches("[a-f0-9]{64}"), "READY config digest is present");
+                assertTrue(configDigest().matches("[a-f0-9]{64}") && sharedConfigDigest().matches("[a-f0-9]{64}"),
+                        "R08 READY digests are present");
                 assertEquals(configDigest(), json.path("configDigest").asText());
             }
             var common = List.of(nonce, instanceId(), Long.toString(pid()), LOOPBACK, Integer.toString(port()), profile);

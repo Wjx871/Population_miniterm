@@ -1,0 +1,320 @@
+"""Offline tests: no subprocesses, Docker daemon, SSH, or application."""
+
+import base64
+import importlib.util
+import json
+import os
+from pathlib import Path
+import socket
+import stat
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+
+FILE = Path(__file__).with_name('r08-remote-agent.py')
+SPEC = importlib.util.spec_from_file_location('r08_test_agent', FILE)
+agent = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(agent)
+ROOT = FILE.resolve().parents[3]
+TEMPLATE = ROOT / 'config/nginx/face-auth-https-linux-r08-dual-isolated.conf.template'
+RUN_ID = '01234567abcdef00'
+
+
+@pytest.fixture(autouse=True)
+def prohibit_external_commands(monkeypatch):
+    def prohibited(*args, **kwargs):
+        pytest.fail('An offline test attempted to run a subprocess')
+
+    monkeypatch.setattr(agent.subprocess, 'run', prohibited)
+    monkeypatch.setattr(agent.subprocess, 'Popen', prohibited)
+
+
+def configuration(mode='active-active', workers=1):
+    return (TEMPLATE.read_text('utf-8').replace('@@WORKER_PROCESSES@@', str(workers))
+            .replace('@@HTTPS_PORT@@', '8443')
+            .replace(' @@UPSTREAM_2_FLAGS@@', ' backup' if mode == 'active-backup' else ''))
+
+
+def pem(label):
+    # Structural DER sentinel; only live native nginx -t checks the real key pair.
+    body = base64.b64encode(b'\x30' + b'\x00' * 31).decode('ascii')
+    return f'-----BEGIN {label}-----\n{body}\n-----END {label}-----\n'
+
+
+def start_input(mode='active-active', workers=1):
+    return {'config': configuration(mode, workers), 'mode': mode, 'workerProcesses': workers,
+            'cert': pem('CERTIFICATE'), 'key': pem('PRIVATE KEY')}
+
+
+@pytest.mark.parametrize('mode', ('active-active', 'active-backup'))
+@pytest.mark.parametrize('workers', (1, 2))
+def test_template_and_tls_canonical_variants(mode, workers):
+    inputs = start_input(mode, workers)
+    inputs['config'] = inputs['config'].replace('\n', '\r\n')
+    inputs['key'] = inputs['key'].replace('\n', '\r\n')
+    actual = agent.start_params(inputs)
+    assert actual[:3] == (mode, workers, False)
+    assert actual[3] == configuration(mode, workers).encode('ascii')
+    assert actual[5] == pem('PRIVATE KEY').encode('ascii')
+
+
+@pytest.mark.parametrize('changes,code', [
+    ({'primaryDown': True}, 'R08_START_TOPOLOGY'),
+    ({'workerProcesses': True}, 'R08_START_TOPOLOGY'),
+    ({'workerProcesses': 2}, 'R08_CONFIG_PIN'),
+    ({'hostPort': 18444}, 'R08_START_FIELDS'),
+    ({'key': pem('ENCRYPTED PRIVATE KEY')}, 'R08_TLS_FORMAT'),
+    ({'cert': pem('CERTIFICATE') + pem('CERTIFICATE')}, 'R08_TLS_FORMAT'),
+    ({'config': configuration() + 'include /etc/nginx/conf.d/*.conf;\n'}, 'R08_CONFIG_PIN'),
+    ({'config': configuration().replace('max_fails=0;', 'max_fails=1;')}, 'R08_CONFIG_PIN'),
+])
+def test_rejects_changed_exec_configuration_or_private_material(changes, code):
+    with pytest.raises(agent.Blocked, match=code):
+        agent.start_params({**start_input(), **changes})
+
+
+def test_transport_documentation_is_required_for_fallback():
+    assert agent.prepare_params({}) == 'A'
+    assert agent.prepare_params({'scheme': 'A'}) == 'A'
+    for params in ({'scheme': 'B'}, {'scheme': 'B', 'streamLocalUnsupported': True},
+                   {'scheme': 'A', 'streamLocalUnsupported': False},
+                   {'scheme': 'B', 'streamLocalUnsupported': True, 'streamLocalDiagnostic': 'TIMEOUT'}):
+        with pytest.raises(agent.Blocked, match='R08_STREAMLOCAL_PREFLIGHT_REQUIRED'):
+            agent.prepare_params(params)
+    assert agent.prepare_params({'scheme': 'B', 'streamLocalUnsupported': True,
+                                 'streamLocalDiagnostic': 'REMOTE_STREAMLOCAL_UNSUPPORTED'}) == 'B'
+    assert agent.start_params({**start_input('active-backup'), 'primaryDown': True})[2] is True
+
+
+def test_reuse_support_is_pinned_and_lazy(monkeypatch):
+    assert agent.support().NGINX.startswith('docker.io/library/nginx@sha256:')
+    assert agent.support().PYTHON.startswith('docker.io/library/python@sha256:')
+    monkeypatch.setattr(agent, 'R07_SOURCE', agent.support_bytes() + b'\n', raising=False)
+    with pytest.raises(agent.Blocked, match='R08_R07_SOURCE_PIN'):
+        agent.support_bytes()
+
+
+def test_in_memory_loader_rejects_unknown_action_before_host_dispatch(monkeypatch, capsys):
+    monkeypatch.setattr(sys, 'argv', ['-c', 'not-permitted', RUN_ID])
+    source = FILE.read_bytes()
+    with pytest.raises(SystemExit) as raised:
+        exec(compile(source, '<r08a>', 'exec'), {'__name__': '__main__', 'AGENT_SOURCE': source,
+                                               'R07_SOURCE': agent.support_bytes()})
+    assert raised.value.code == 2
+    assert json.loads(capsys.readouterr().out) == {'ok': False, 'error': 'R08_RPC_ACTION'}
+
+
+def sample_log(**updates):
+    row = {'time': '2026-12-10T00:00:00+00:00', 'method': 'GET', 'status': 200,
+           'requestTime': 0.032, 'traceId': '0' * 32,
+           'upstream': 'unix:/run/r08a/upstreams/u1.sock, unix:/run/r08a/upstreams/u2.sock',
+           'upstreamStatus': '502, 200', 'upstreamTime': '0.001, 0.031'}
+    row.update(updates)
+    return (json.dumps(row) + '\n').encode('ascii')
+
+
+def test_access_allowlist_accepts_retried_unix_and_rejected_routes():
+    rejected = sample_log(method='OTHER', status=405, upstream='', upstreamStatus='', upstreamTime='')
+    raw = rejected + sample_log()
+    assert agent.access_text(raw) == raw.decode('ascii')
+
+
+@pytest.mark.parametrize('raw,code', [
+    (sample_log()[:-1], 'R08_ACCESS_LOG_BOUND'),
+    (sample_log(uri='/img/fixture.jpg'), 'R08_ACCESS_LOG_SCHEMA'),
+    (sample_log(status=200.0), 'R08_ACCESS_LOG_SCHEMA'),
+    (sample_log(requestTime=float('nan')), 'R08_ACCESS_LOG_SCHEMA'),
+    (sample_log(upstream='127.0.0.1:8870', upstreamStatus='200', upstreamTime='0.001'), 'R08_ACCESS_LOG_UPSTREAM'),
+    (sample_log(upstreamStatus='200'), 'R08_ACCESS_LOG_UPSTREAM'),
+    (sample_log(upstream='-', upstreamStatus='200', upstreamTime='-'), 'R08_ACCESS_LOG_UPSTREAM'),
+    (sample_log(method='Bearer testing-value'), 'R08_ACCESS_LOG_SENSITIVE'),
+    (sample_log(method='Cookie: testing-value').replace(b'Cookie', b'Co\\u006fkie'), 'R08_ACCESS_LOG_SENSITIVE'),
+    (sample_log().replace(b'"status": 200', b'"status": 200, "status": 200'), 'R08_ACCESS_LOG_DUPLICATE'),
+    (b'\n', 'R08_ACCESS_LOG_JSON'),
+])
+def test_access_rejects_and_does_not_echo_raw_text(raw, code):
+    with pytest.raises(agent.Blocked) as raised:
+        agent.access_text(raw)
+    assert str(raised.value) == code
+
+
+def test_native_and_runtime_nginx_commands_are_strictly_scoped():
+    path = agent.run_path(RUN_ID)
+    state = dict(uid=1000, gid=1000, runId=RUN_ID, nonce='a' * 64)
+    run = agent.nginx_command(path, state)
+    validate = agent.nginx_command(path, state, test=True)
+    for args in (run, validate):
+        assert args[:2] == ['container', 'create']
+        assert {'--pull=never', '--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges:true'} <= set(args)
+        assert args[args.index('--pids-limit') + 1] == '128'
+        assert args[args.index('--memory') + 1] == args[args.index('--memory-swap') + 1] == '256m'
+        assert 'yixun.r08a.run=' + RUN_ID in args
+        assert f'type=bind,src={path / "upstreams"},dst=/run/r08a/upstreams,readonly' in args
+        assert '--add-host' not in args and 'host' not in args
+        assert args[args.index('-e') + 1] == '/run/r08a/logs/error.log'
+    assert run[run.index('--publish') + 1] == '127.0.0.1:18443:8443/tcp'
+    assert '--publish' not in validate and validate[-2:] == ['-t', '-q']
+    assert validate[validate.index('--network') + 1] == 'none'
+
+
+def test_bridge_has_fixed_user_unit_caps_and_loopback_ports(monkeypatch, tmp_path):
+    lib = agent.support()
+    (tmp_path / 'upstreams').mkdir()
+    state = dict(runId=RUN_ID, nonce='a' * 64, uid=1000, bridgeIntent=False)
+    calls = []
+    monkeypatch.setattr(lib, 'port_listeners', lambda port: [f'127.0.0.1:{port}'])
+    monkeypatch.setattr(lib, 'new_file', lambda *_: None)
+    monkeypatch.setattr(lib, 'save_state', lambda _, s: calls.append(('intent', s['bridgeIntent'])))
+    monkeypatch.setattr(agent.subprocess, 'Popen', lambda args, **kw: calls.append((tuple(args), kw)))
+    monkeypatch.setattr(agent, 'systemd_state', lambda _: {'LoadState': 'not-found'})
+    monkeypatch.setattr(agent, 'attested_bridge', lambda *args: {'attested': True})
+    assert agent.start_bridge(tmp_path, state, False) == {'attested': True}
+    assert calls[0] == ('intent', True)
+    launch, options = calls[1]
+    assert launch[:3] == ('/usr/bin/systemd-run', '--user', '--scope')
+    assert {'MemoryMax=64M', 'MemorySwapMax=0', 'TasksMax=32', '--unit=' + agent.bridge_unit(tmp_path)} <= set(launch)
+    assert agent.bridge_unit(tmp_path).endswith('.scope')
+    assert options['start_new_session'] and options['close_fds']
+    assert options['stdin'] == options['stdout'] == options['stderr'] == agent.subprocess.DEVNULL
+    assert launch[-6:] == ('/usr/bin/python3', '-I', '-B', str(tmp_path / 'bridge.py'), 'bridge', RUN_ID)
+    monkeypatch.setattr(lib, 'port_listeners', lambda port: [f'0.0.0.0:{port}'])
+    with pytest.raises(agent.Blocked, match='R08_RELAY_NOT_LOOPBACK'):
+        agent.start_bridge(tmp_path, state, False)
+
+
+def test_bridge_requires_its_own_user_cgroup_scope():
+    path = agent.run_path(RUN_ID)
+    group = f'/user.slice/user-1000.slice/user@1000.service/app.slice/{agent.bridge_unit(path)}'
+    assert agent.bridge_cgroup_path(path, 1000, group).name == agent.bridge_unit(path)
+    for foreign in (group.replace('1000', '2000'), group.replace('app.slice', '..'), group + '.other'):
+        with pytest.raises(agent.Blocked, match='R08_BRIDGE_CGROUP'):
+            agent.bridge_cgroup_path(path, 1000, foreign)
+
+
+def test_preflight_enforces_both_memory_measurements_and_cached_pins(monkeypatch):
+    lib = agent.support()
+    driver = dict(host='yixun-face-auth', arch='amd64', uid=1000, gid=1000, diskAvailableBytes=4 * 1024 ** 3,
+                  portFree=True, formal={'status': 'exited'}, nginxImageCached=True, swapEnabled=False,
+                  memAvailableBytes=2304 * agent.MIB, freeAvailableBytes=2304 * agent.MIB,
+                  swap={'procTotalBytes': 0}, pythonImage={'reference': lib.PYTHON})
+    monkeypatch.setattr(lib, 'preflight', lambda: driver.copy())
+    monkeypatch.setattr(lib, 'image_identity', lambda ref: {'reference': ref})
+    monkeypatch.setattr(agent, 'external_inventory', lambda: {})
+    card = agent.preflight()
+    assert card['availableMemoryBytes'] == 2304 * agent.MIB and card['images']['nginx']['reference'] == lib.NGINX
+    for key in ('memAvailableBytes', 'freeAvailableBytes'):
+        with monkeypatch.context() as patch:
+            patch.setitem(driver, key, 2304 * agent.MIB - 1)
+            with pytest.raises(agent.Blocked, match='R08_HOST_MEMORY_HEADROOM'):
+                agent.preflight()
+    driver['nginxImageCached'] = False
+    with pytest.raises(agent.Blocked, match='R08_NGINX_NOT_CACHED'):
+        agent.preflight()
+
+
+def test_socket_must_be_owned_real_and_0600():
+    meta = dict(st_uid=1234, st_gid=1234, st_nlink=1, st_ino=55, st_mode=stat.S_IFSOCK | 0o600)
+    fake_path = SimpleNamespace(lstat=lambda: SimpleNamespace(**meta))
+    assert agent.socket_identity(fake_path, 1234, 1234)['mode'] == '0600'
+    for mode in (stat.S_IFSOCK | 0o660, stat.S_IFLNK | 0o600, stat.S_IFREG | 0o600):
+        meta['st_mode'] = mode
+        with pytest.raises(agent.Blocked, match='R08_SOCKET_OWNERSHIP'):
+            agent.socket_identity(fake_path, 1234, 1234)
+
+
+def test_missing_u1_only_when_explicit_primary_down(monkeypatch, tmp_path):
+    upstreams = tmp_path / 'upstreams'
+    upstreams.mkdir()
+    (upstreams / 'u2.sock').touch()
+    monkeypatch.setattr(agent.support(), 'path_check', lambda *args: None)
+    monkeypatch.setattr(agent, 'unix_listeners', lambda: {str(upstreams / 'u2.sock')})
+
+    def sock(path, *_):
+        if not path.exists():
+            raise FileNotFoundError
+        return {'inode': 123, 'mode': '0600'}
+
+    monkeypatch.setattr(agent, 'socket_identity', sock)
+    state = dict(uid=1000, gid=1000)
+    assert agent.ready_sockets(tmp_path, state, False) is None
+    assert agent.ready_sockets(tmp_path, state, True) == [None, {'inode': 123, 'mode': '0600'}]
+
+
+def test_unknown_or_replaced_container_has_no_cleanup_dispatch(monkeypatch):
+    path = agent.run_path(RUN_ID)
+    state = {'owned': {'nginx': 'a' * 64}, 'removing': None}
+    side_effects = []
+    monkeypatch.setattr(agent.support(), 'save_state', lambda *args: side_effects.append('save'))
+    monkeypatch.setattr(agent, 'owned', lambda *args: side_effects.append('inspect'))
+    monkeypatch.setattr(agent, 'docker', lambda *args, **kw: side_effects.append('docker'))
+    monkeypatch.setattr(agent, 'discover', lambda _: {('container', path.name + '-nginx'): 'b' * 64})
+    with pytest.raises(agent.Blocked, match='R08_RESOURCE_ID_CHANGED'):
+        agent.validate_discovery(path, state)
+    monkeypatch.setattr(agent, 'discover', lambda _: {('container', path.name + '-unowned'): 'c' * 64})
+    with pytest.raises(agent.Blocked, match='R08_FOREIGN_RUN_RESOURCE'):
+        agent.validate_discovery(path, state)
+    assert side_effects == []
+
+
+def test_stop_never_changes_the_container_or_timeout(monkeypatch):
+    identity = 'a' * 64
+    calls = []
+    views = iter([{'status': 'running', 'pid': 412}, {'status': 'exited', 'pid': 0}])
+    monkeypatch.setattr(agent, 'inspect', lambda *args: next(views))
+    monkeypatch.setattr(agent, 'owned', lambda *args: calls.append(('owned', args[-1])))
+
+    def fake_docker(code, *args):
+        calls.append(args)
+        return (identity + '\n').encode('ascii')
+
+    monkeypatch.setattr(agent, 'docker', fake_docker)
+    result = agent.stop_owned(agent.run_path(RUN_ID), {}, 'nginx', identity)
+    assert calls == [('owned', identity), ('container', 'stop', '--timeout', '4', identity), ('owned', identity)]
+    assert result == {'status': 'exited', 'pid': 0, 'timeoutSeconds': 4}
+
+
+def test_even_failed_snapshot_stops_owned_nginx_before_returning_error(monkeypatch, tmp_path):
+    state = dict(stage='running', owned={'nginx': 'a' * 64})
+    calls = []
+
+    def fail_snapshot(*args):
+        raise agent.Blocked('R08_NGINX_ERROR_LOG_NONEMPTY')
+
+    monkeypatch.setattr(agent, 'snapshot', fail_snapshot)
+    monkeypatch.setattr(agent, 'stop_owned', lambda *args: calls.append(('stop', args[-1])))
+    monkeypatch.setattr(agent.support(), 'save_state', lambda _, current: calls.append(('save', current['stage'])))
+    monkeypatch.setattr(agent, 'port_free', lambda: True)
+    with pytest.raises(agent.Blocked, match='R08_NGINX_ERROR_LOG_NONEMPTY'):
+        agent.stop(tmp_path, state)
+    assert calls == [('stop', 'a' * 64), ('save', 'stopped')]
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='Linux AF_UNIX and inotify kernel evidence')
+def test_linux_observer_tracks_transient_writes_and_socket(tmp_path):
+    stage = tmp_path / 'upstreams'
+    stage.mkdir(mode=0o700)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        path = stage / 'u1.sock'
+        sock.bind(str(path))
+        path.chmod(0o600)
+        sock.listen(1)
+        assert str(path) in agent.unix_listeners()
+        assert agent.socket_identity(path, os.getuid(), os.getgid())['mode'] == '0600'
+    temporary = tmp_path / 'temp'
+    temporary.mkdir()
+    (temporary / 'client').mkdir()
+    sampler = agent.support().TempSampler(temporary)
+    try:
+        assert agent.no_temp_writes(sampler.snapshot())
+        transient = temporary / 'client' / 'test.fixture'
+        transient.write_bytes(b'fixture')
+        transient.unlink()
+        sampler.drain()
+        sampler.sample()
+        proof = sampler.snapshot()
+        assert proof['finalFiles'] == 0 and proof['events']['write'] > 0
+        assert not agent.no_temp_writes(proof)
+    finally:
+        os.close(sampler.fd)

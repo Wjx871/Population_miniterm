@@ -22,6 +22,8 @@ class FaceR08DualInstanceMySql84IT {
         if (!Boolean.getBoolean(IsolatedMySqlBusinessHarnessMain.R08_MYSQL_OPT_IN)) {
             throw new IllegalStateException("R08 MySQL IT requires the explicit A2 opt-in");
         }
+        var journal = FaceR08StageARecovery.open();
+        journal.requireStartPermitted();
         var settings = IsolatedMySqlBusinessHarnessMain.requireR08Database(true,
                 new FaceP1MySql84TestDb.D2Settings(env("DB_URL"), env("DB_USERNAME"), env("DB_PASSWORD"),
                         env("EXPECTED_SCHEMA"), env("EXPECTED_SERVER_UUID"), env("EXPECTED_DATADIR")));
@@ -30,14 +32,13 @@ class FaceR08DualInstanceMySql84IT {
                 settings.expectedDatadir());
         observer.port();
         assertNotEquals(settings.username(), observer.username(), "observer is a separate principal");
-        FaceP1MySql84TestDb.verifyD2(settings);
         var source = new DriverManagerDataSource(settings.url(), settings.username(), settings.password());
         var transactions = new TransactionTemplate(new DataSourceTransactionManager(source));
-        try (var monitor = ReadOnlyObserver.open(observer, settings.username())) {
-            FaceR08DualInstanceConsistencyTest.runMySqlMatrix(settings, new JdbcTemplate(source), transactions,
-                    monitor::sample);
-            monitor.sample("after-JVM-shutdown");
-        }
+        FaceR08DualInstanceConsistencyTest.runMySqlMatrix(settings, new JdbcTemplate(source), transactions, journal,
+                () -> {
+                    FaceP1MySql84TestDb.verifyD2(settings);
+                    return ReadOnlyObserver.open(observer, settings.username());
+                });
     }
 
     private static String env(String suffix) {
@@ -47,7 +48,8 @@ class FaceR08DualInstanceMySql84IT {
         return value;
     }
 
-    private record ReadOnlyObserver(Connection connection, String schema, String appUser) implements AutoCloseable {
+    private record ReadOnlyObserver(Connection connection, String appUser)
+            implements FaceR08DualInstanceConsistencyTest.Observation {
         static ReadOnlyObserver open(FaceP1MySql84TestDb.D2Settings observer, String appUser) {
             var properties = new Properties();
             properties.setProperty("user", observer.username());
@@ -71,7 +73,17 @@ class FaceR08DualInstanceMySql84IT {
                         verified = !rows.next();
                     }
                     if (!verified) throw new IllegalStateException("R08 observer unexpected fingerprint");
-                    return new ReadOnlyObserver(connection, observer.expectedSchema(), appUser);
+                    verified = false;
+                    var result = new ReadOnlyObserver(connection, appUser);
+                    // Without PROCESS the observer may see only its own session and report a false zero.
+                    if (result.count("""
+                            SELECT COUNT(*) FROM information_schema.USER_PRIVILEGES
+                            WHERE GRANTEE=CONCAT(QUOTE(SUBSTRING_INDEX(CURRENT_USER(), '@', 1)), '@',
+                                                 QUOTE(SUBSTRING_INDEX(CURRENT_USER(), '@', -1)))
+                                  AND PRIVILEGE_TYPE='PROCESS'
+                            """) != 1) throw new IllegalStateException("R08 observer lacks explicit PROCESS visibility");
+                    verified = true;
+                    return result;
                 } finally {
                     if (!verified) connection.close();
                 }
@@ -80,34 +92,37 @@ class FaceR08DualInstanceMySql84IT {
             }
         }
 
-        void sample(String phase) {
+        @Override
+        public FaceR08DualInstanceConsistencyTest.DatabaseSnapshot sample(String phase) {
             try {
                 long active = count("""
                         SELECT COUNT(*) FROM information_schema.PROCESSLIST
-                        WHERE DB=? AND USER=? AND COMMAND <> 'Sleep'
-                        """, schema, appUser);
+                        WHERE USER=? AND COMMAND <> 'Sleep'
+                        """, appUser);
+                long appSessions = count("""
+                        SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE USER=?
+                        """, appUser);
                 long transactions = count("""
                         SELECT COUNT(*) FROM information_schema.INNODB_TRX trx
                         JOIN information_schema.PROCESSLIST p ON p.ID=trx.trx_mysql_thread_id
-                        WHERE p.DB=? AND p.USER=?
-                        """, schema, appUser);
+                        WHERE p.USER=?
+                        """, appUser);
                 long lockWaits = count("""
                         SELECT COUNT(*) FROM information_schema.INNODB_TRX trx
                         JOIN information_schema.PROCESSLIST p ON p.ID=trx.trx_mysql_thread_id
-                        WHERE p.DB=? AND p.USER=? AND trx.trx_state='LOCK WAIT'
-                        """, schema, appUser);
+                        WHERE p.USER=? AND trx.trx_state='LOCK WAIT'
+                        """, appUser);
                 long deadlocks = count("""
                         SELECT COUNT FROM information_schema.INNODB_METRICS
                         WHERE NAME='lock_deadlocks' AND STATUS='enabled'
                         """);
-                System.out.printf("R08 MySQL %s active=%d innodbTransactions=%d lockWaits=%d globalDeadlocks=%d%n",
-                        phase, active, transactions, lockWaits, deadlocks);
+                System.out.printf("R08 MySQL %s appSessions=%d active=%d innodbTransactions=%d lockWaits=%d globalDeadlocks=%d%n",
+                        phase, appSessions, active, transactions, lockWaits, deadlocks);
                 if ("after-JVM-shutdown".equals(phase)) {
                     assertEquals(0, transactions, "R08-owned transactions remain");
-                    assertEquals(0, count("""
-                            SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE DB=? AND USER=?
-                            """, schema, appUser), "R08-owned app sessions remain");
+                    assertEquals(0, appSessions, "R08-owned app sessions remain");
                 }
+                return new FaceR08DualInstanceConsistencyTest.DatabaseSnapshot(transactions, appSessions);
             } catch (SQLException failure) {
                 throw sanitized(failure);
             }
