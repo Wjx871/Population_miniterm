@@ -10,9 +10,10 @@ import http.server
 import ipaddress
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import secrets
+import signal
 import socket
 import stat
 import subprocess
@@ -47,6 +48,11 @@ SCRIPT = '/agent.py'
 FORMAL = 'yixun-face-auth-p2-c'
 LABEL = 'com.yixun.r07a3'
 PHASES = ('nginx', 'primary', 'secondary', 'watcher', 'setup')
+MOUNT_STUB_TARGETS = {
+    'setup': {WATCH}, 'watcher': {SCRIPT, WATCH, CONTROL_DIR},
+    'primary': {SCRIPT, CONTROL_DIR}, 'secondary': {SCRIPT, CONTROL_DIR},
+    'nginx': {CONF, TLS + '/server.crt', TLS + '/server.key', TEMP, RUNTIME, LOGS},
+}
 BUDGET = {'nginx': (1, 256, 64), 'primary': (.5, 128, 64),
           'secondary': (.5, 128, 64), 'watcher': (.25, 64, 32), 'setup': (.25, 64, 32)}
 SAFE_METHODS = {'GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'}
@@ -936,6 +942,27 @@ def nginx_container_args(path, state, network, volume):
             NGINX, '-e', LOGS + '/error.log', '-c', CONF, '-g', 'daemon off;']
 
 
+def allowed_mount_stub_diff(targets):
+    """Containerd may create an exact mount stub and its parent directories."""
+    return {'A ' + target for target in targets} | {
+        kind + ' ' + str(parent) for target in targets for parent in PurePosixPath(target).parents
+        if parent != PurePosixPath('/') for kind in ('A', 'C')
+    }
+
+
+def checked_container_diff(identity, role, code='CONTAINER_WRITABLE_LAYER_CHANGED'):
+    diff = sorted(docker(code, 'container', 'diff', identity, limit=LOG_LIMIT).decode('utf-8').splitlines())
+    need(set(diff) <= allowed_mount_stub_diff(MOUNT_STUB_TARGETS[role]), code)
+    return diff
+
+
+def runtime_container_diff(identity, state, role):
+    diff = checked_container_diff(identity, role)
+    baseline = state.get('baselineDiff')
+    need(isinstance(baseline, dict) and diff == baseline.get(role), 'CONTAINER_WRITABLE_LAYER_CHANGED')
+    return diff
+
+
 def start_run(path, run_id, params):
     config, cert, key, workers = start_params(params)
     source = source_bytes()
@@ -943,7 +970,8 @@ def start_run(path, run_id, params):
         uid, gid = check_host()
         state = dict(runId=run_id, nonce=secrets.token_hex(32), uid=uid, gid=gid,
                      formal=None, foreign=None, images=None, dual=params['dual'],
-                     primaryDown=params['primaryDown'], workers=workers, owned={}, stage='starting', removing=None)
+                     primaryDown=params['primaryDown'], workers=workers, owned={}, baselineDiff={},
+                     stage='starting', removing=None)
         save_state(path, state)
         host = preflight()
         images = {'nginx': image_identity(NGINX), 'python': host['pythonImage']}
@@ -964,7 +992,7 @@ def start_run(path, run_id, params):
         # Keep one mount alive from directory creation through watcher startup.
         # Docker unmounts a local tmpfs volume when its last container stops.
         # This nonroot setup has no other mounts/network and never holds data.
-        prepare = ('import os,time;from pathlib import Path;'
+        prepare = ('import os,signal,time;signal.signal(signal.SIGTERM,lambda *_:os._exit(0));'
                    '[os.mkdir("/watch/"+p,0o700) for p in ("client","proxy","fastcgi","uwsgi","scgi")];'
                    'time.sleep(120)')
         setup = start_container(path, state, 'setup', [*container_args(path, state, 'setup', 'none'),
@@ -980,7 +1008,8 @@ def start_run(path, run_id, params):
         before = wait_until(lambda: control_in(watcher), 'WATCHER_START')
         need(before['healthy'] and not before['overflow'] and before['capacityBytes'] == 16 * MIB and
              before['watchedDirectories'] == 6 and before['peakFiles'] == before['fileEvents'] == 0, 'WATCHER_BASELINE')
-        need(not docker('SETUP_WRITABLE_LAYER', 'container', 'diff', setup).strip(), 'SETUP_WRITABLE_LAYER')
+        checked_container_diff(setup, 'setup', 'SETUP_WRITABLE_LAYER')
+        state['baselineDiff']['watcher'] = checked_container_diff(watcher, 'watcher')
         retire(path, state, 'setup', setup)
         for role, alias in [('primary','r07a3-u1')] + ([('secondary','r07a3-u2')] if params['dual'] else []):
             upstream = start_container(path, state, role, [*container_args(path, state, role, network),
@@ -989,8 +1018,10 @@ def start_run(path, run_id, params):
                          '-B', SCRIPT, 'upstream', role])
             ready = wait_until(lambda: control_in(upstream), 'UPSTREAM_START')
             need(ready == {'healthy': True, 'rows': []}, 'UPSTREAM_BASELINE')
+            state['baselineDiff'][role] = checked_container_diff(upstream, role)
         nginx = start_container(path, state, 'nginx', nginx_container_args(path, state, network, volume))
         wait_until(lambda: try_connect(HOST_PORT), 'INGRESS_START')
+        state['baselineDiff']['nginx'] = checked_container_diff(nginx, 'nginx')
         sampler = wait_until(lambda: (s if s['watchedDirectories'] >= 6 else None)
                              if (s := control_in(watcher)) else None, 'WATCHER_DIRECTORIES')
         need(sampler['healthy'] and sampler['fileEvents'] == 0, 'WATCHER_STARTUP_FILE_EVENTS')
@@ -1177,10 +1208,10 @@ def container_runtime(path, state, role):
     need(cgroups['memoryMax'] == memory * MIB and cgroups['memorySwapMax'] == 0 and
          quota == period * cpu and cgroups['pidsMax'] == pids and cgroups['oomKills'] == cgroups['memorySwapCurrent'] == 0 and
          0 < cgroups['memoryCurrent'] <= cgroups['memoryPeak'] <= cgroups['memoryMax'], 'CONTAINER_CGROUP_ATTESTATION')
-    diff = docker('CONTAINER_DIFF', 'container', 'diff', identity, limit=LOG_LIMIT).decode('utf-8').splitlines()
-    need(not diff, 'CONTAINER_WRITABLE_LAYER_CHANGED')
+    diff = runtime_container_diff(identity, state, role)
     ro = erofs_probe(identity, ('/', '/tmp', '/etc/nginx', '/var/cache/nginx') if role == 'nginx' else ('/', '/tmp'))
-    obj.update(mounts=mounts, cgroups=cgroups, diff=diff, erofs=set(ro.values()) == {'EROFS'}, roProbes=ro,
+    obj.update(mounts=mounts, cgroups=cgroups, diff=diff, mountpointStubDiffEntries=diff, runtimeWritableLayerDelta=0,
+               erofs=set(ro.values()) == {'EROFS'}, roProbes=ro,
                daemonLog=quiet_log(identity, 'daemon'))
     need(obj['erofs'], 'CONTAINER_EROFS')
     if role == 'nginx':
@@ -1218,14 +1249,18 @@ def snapshot_run(path, state, full):
 
 def stop_container(path, state, role, identity):
     check_ownership(path, state, role, identity)
-    view = inspect_docker('container', identity, format_fields({'status':'State.Status', 'pid':'State.Pid'}))
+    view_fields = format_fields({'status':'State.Status', 'pid':'State.Pid'})
+    view = inspect_docker('container', identity, view_fields)
     need(view['status'] in ('running', 'exited', 'created'), 'CONTAINER_STOP_STATE')
     if view['status'] == 'running':
         need(docker('CONTAINER_STOP', 'container', 'stop', '--time', '4', identity).strip() == identity.encode(),
              'CONTAINER_STOP_RECEIPT')
         check_ownership(path, state, role, identity)
-        final = inspect_docker('container', identity, format_fields({'status':'State.Status', 'pid':'State.Pid'}))
-        need(final == {'status':'exited','pid':0}, 'CONTAINER_STOP_VERIFY')
+        wait_until(lambda: inspect_docker('container', identity, view_fields) == {'status':'exited','pid':0},
+                   'CONTAINER_STOP_VERIFY', timeout=3)
+    elif view['pid'] != 0:
+        wait_until(lambda: inspect_docker('container', identity, view_fields) == {'status':view['status'],'pid':0},
+                   'CONTAINER_STOP_VERIFY', timeout=3)
 
 
 def retire(path, state, role, identity):
@@ -1359,11 +1394,13 @@ def json_input(stream):
 
 def main(argv):
     if argv == ['watcher']:
+        signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
         watcher = TempSampler(WATCH)
         control_listener(watcher.snapshot)
         watcher.run()
         return 0
     if len(argv) == 2 and argv[0] == 'upstream' and argv[1] in ('primary','secondary'):
+        signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
         with SyntheticServer(('0.0.0.0', UPSTREAM_PORT), secondary=argv[1] == 'secondary') as server:
             control_listener(server.observations.snapshot, server.release)
             server.serve_forever()

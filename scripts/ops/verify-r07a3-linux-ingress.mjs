@@ -22,6 +22,13 @@ const NORMALIZED = ['/api/auth/face/%6cogin', '//api//auth//face//login', '/api/
 const BLOCKED = ['/api/auth/face/LOGIN', '/api/me/face/enroll/', '/api/me/face/enroll/extra',
   '/api/auth/face/login;v=1', '/api/auth/face/login%3bv=1', '/internal/v1/health', '/diag/v1/health',
   '/diagnostics/health', '/actuator/health', '/api/internal/health', '/api/diag/health'];
+const ROLE_MOUNT_TARGETS = {
+  watcher: ['/agent.py', '/watch', '/run/r07-control'],
+  primary: ['/agent.py', '/run/r07-control'],
+  secondary: ['/agent.py', '/run/r07-control'],
+  nginx: ['/etc/r07a3/nginx.conf', '/etc/r07a3/tls/server.crt', '/etc/r07a3/tls/server.key',
+    '/run/r07a3/temp', '/run/r07a3/runtime', '/run/r07a3/logs'],
+};
 const DELIVERABLES = [
   'config/nginx/face-auth-https-linux-isolated.conf.template', 'config/nginx/face-auth-https-linux-dual-isolated.conf.template',
   'scripts/ops/verify-r07a3-linux-ingress.mjs', 'scripts/ops/r07a/linux-config.mjs', 'scripts/ops/r07a/linux-remote-agent.py',
@@ -154,6 +161,31 @@ export async function probeChunkedOverlimit(ctx) {
   } finally { req.destroy(); }
 }
 
+export function assertWritableLayer(role, { diff, mountpointStubDiffEntries, runtimeWritableLayerDelta }) {
+  assert(Object.hasOwn(ROLE_MOUNT_TARGETS, role), 'UNKNOWN_WRITABLE_LAYER_ROLE');
+  const allowed = new Set();
+  for (const target of ROLE_MOUNT_TARGETS[role]) {
+    allowed.add('A ' + target);
+    const parts = target.split('/');
+    while (parts.length > 2) {
+      parts.pop();
+      const ancestor = parts.join('/');
+      allowed.add('A ' + ancestor);
+      allowed.add('C ' + ancestor);
+    }
+  }
+  assert(Array.isArray(diff) && diff.every((entry) => allowed.has(entry)), 'UNEXPECTED_WRITABLE_LAYER_ENTRY');
+  assert.deepEqual(mountpointStubDiffEntries, diff, 'INCONSISTENT_MOUNTPOINT_STUB_RECEIPT');
+  assert.equal(runtimeWritableLayerDelta, 0, 'NONZERO_RUNTIME_WRITABLE_LAYER_DELTA');
+  return { rootfsDiffEntries: diff.length, mountpointStubDiffEntries, runtimeWritableLayerDelta };
+}
+
+export function cleanupFailureCode(error) {
+  const code = error?.code ?? error?.name;
+  return typeof code === 'string' && /^(?:[A-Z][A-Z0-9_]{0,63}|[A-Za-z]{0,48}Error)$/u.test(code)
+    ? code : 'UNCLASSIFIED_CLEANUP_ERROR';
+}
+
 function assertRuntime(snapshot, options, markers) {
   const { runtime, sampler } = snapshot;
   const nginx = runtime.nginx;
@@ -183,7 +215,6 @@ function assertRuntime(snapshot, options, markers) {
     assert.equal(mount.capacityBytes, size * MIB);
     for (const option of ['noexec', 'nosuid', 'nodev']) assert(mount.options.includes(option) || mount.superOptions.includes(option));
   }
-  assert.deepEqual(nginx.diff, []);
   const rows = validateAccessLog(nginx.accessLog, markers);
   assertReportSafe(nginx.daemonLog + '\n' + nginx.errorLog, markers);
   assert.equal(sampler.healthy, true);
@@ -204,7 +235,7 @@ function assertRuntime(snapshot, options, markers) {
       networkMode: value.networkMode, ports: value.ports, readOnlyRootfs: value.readOnlyRootfs,
       capDrop: value.capDrop, securityOpt: value.securityOpt, memorySwap: value.memorySwap,
       cgroups: value.cgroups, mounts: value.mounts, roProbes: value.roProbes,
-      rootfsDiffEntries: value.diff.length, logSettings: value.logSettings,
+      ...assertWritableLayer(role, value), logSettings: value.logSettings,
     },
   ]));
   return { nginxVersion: nginx.version, openssl: nginx.openssl, workers: nginx.workers, accessRows: rows.length,
@@ -501,7 +532,10 @@ async function runAzure() {
           cleanup.remote = true;
           cleanup.removed = retired.removed;
         } catch (error) { cleanupErrors.push(error); }
-        if (cleanupErrors.length) cleanup.failure = 'RUN_CLEANUP_UNVERIFIED';
+        if (cleanupErrors.length) {
+          cleanup.failure = 'RUN_CLEANUP_UNVERIFIED';
+          cleanup.failureCode = cleanupFailureCode(cleanupErrors[0]);
+        }
       }
       if (originalFailure) throw originalFailure;
       if (cleanup.failure) throw new Error(cleanup.failure);

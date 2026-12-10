@@ -313,6 +313,79 @@ class MockedLinuxDriverTests(unittest.TestCase):
                           '-c', agent.CONF, '-g', 'daemon off;'])
         self.assertIn(agent.LOGS + ':' + agent.tmpfs(8, 1000, 1000), args)
 
+    def test_mount_stub_allowlist_only_contains_exact_targets_and_parents(self):
+        observations = {
+            'setup': ['A /watch'],
+            'watcher': ['C /run', 'A /run/r07-control', 'A /watch', 'A /agent.py'],
+            'nginx': ['C /etc', 'A /etc/r07a3', 'A /etc/r07a3/nginx.conf', 'A /etc/r07a3/tls',
+                      'A /etc/r07a3/tls/server.crt', 'A /etc/r07a3/tls/server.key', 'C /run',
+                      'A /run/r07a3', 'A /run/r07a3/logs', 'A /run/r07a3/runtime', 'A /run/r07a3/temp'],
+            'primary': ['A /agent.py', 'A /run/r07-control', 'C /run'],
+            'secondary': ['A /agent.py', 'A /run/r07-control', 'C /run'],
+        }
+        for role, diff in observations.items():
+            with self.subTest(role=role), patch.object(agent, 'docker', return_value=('\n'.join(diff) + '\n').encode()):
+                allowed = agent.allowed_mount_stub_diff(agent.MOUNT_STUB_TARGETS[role])
+                self.assertTrue(set(diff) <= allowed)
+                self.assertTrue(allowed.isdisjoint({'C /', 'A /tmp/x', 'C /etc/nginx/nginx.conf',
+                                                   'D /watch', 'A /var/cache/nginx/x', 'C /agent.py'}))
+                self.assertEqual(agent.checked_container_diff(self.CONTAINER_ID, role), sorted(diff))
+        self.assertEqual(agent.allowed_mount_stub_diff({agent.WATCH}), {'A /watch'})
+        for row in ('A /tmp/x', 'D /watch', 'C /watch'):
+            with self.subTest(row=row), patch.object(agent, 'docker', return_value=row.encode()):
+                with self.assertRaisesRegex(agent.Blocked, 'SETUP_WRITABLE_LAYER'):
+                    agent.checked_container_diff(self.CONTAINER_ID, 'setup', 'SETUP_WRITABLE_LAYER')
+
+    def test_runtime_diff_rejects_even_whitelisted_additions_and_missing_baseline(self):
+        state = {**self.keys(), 'baselineDiff': {'nginx':['A /etc/r07a3/tls', 'C /etc']}}
+        with patch.object(agent, 'docker', return_value=b'C /etc\nA /etc/r07a3/tls\n'):
+            self.assertEqual(agent.runtime_container_diff(self.CONTAINER_ID, state, 'nginx'),
+                             state['baselineDiff']['nginx'])
+            with self.assertRaisesRegex(agent.Blocked, 'CONTAINER_WRITABLE_LAYER_CHANGED'):
+                agent.runtime_container_diff(self.CONTAINER_ID, self.keys(), 'nginx')
+        for actual in (b'C /etc\nA /etc/r07a3/tls\nA /run/r07a3/logs\n', b'C /etc\n',
+                       b'A /etc\nA /etc/r07a3/tls\n', b'C /etc\nA /etc/r07a3/tls\nA /var/cache/nginx/x\n'):
+            with self.subTest(actual=actual), patch.object(agent, 'docker', return_value=actual):
+                with self.assertRaisesRegex(agent.Blocked, 'CONTAINER_WRITABLE_LAYER_CHANGED'):
+                    agent.runtime_container_diff(self.CONTAINER_ID, state, 'nginx')
+
+    def test_container_stop_waits_for_exited_state_and_zero_pid(self):
+        path = Path('/tmp/yixun-r07a3-' + self.RUN_ID)
+        views = [{'status':'running', 'pid':120}, {'status':'running', 'pid':120},
+                 {'status':'exited', 'pid':120}, {'status':'exited', 'pid':0}]
+        with patch.object(agent, 'check_ownership') as owned, patch.object(agent, 'inspect_docker', side_effect=views) as inspect, \
+             patch.object(agent, 'docker', return_value=self.CONTAINER_ID.encode()) as docker, patch.object(agent.time, 'sleep'):
+            agent.stop_container(path, self.keys(), 'nginx', self.CONTAINER_ID)
+            docker.assert_called_once_with('CONTAINER_STOP', 'container', 'stop', '--time', '4', self.CONTAINER_ID)
+            self.assertEqual(owned.call_count, 2)
+            self.assertEqual(inspect.call_count, 4)
+        for status in ('exited', 'created'):
+            with self.subTest(status=status), patch.object(agent, 'check_ownership'), \
+                 patch.object(agent, 'inspect_docker', return_value={'status':status, 'pid':0}), patch.object(agent, 'docker') as docker:
+                agent.stop_container(path, self.keys(), 'nginx', self.CONTAINER_ID)
+                docker.assert_not_called()
+
+    def test_container_stop_blocks_if_exit_receipt_never_arrives(self):
+        path = Path('/tmp/yixun-r07a3-' + self.RUN_ID)
+        with patch.object(agent, 'check_ownership'), patch.object(agent, 'inspect_docker', return_value={'status':'running', 'pid':120}), \
+             patch.object(agent, 'docker', return_value=self.CONTAINER_ID.encode()) as docker, \
+             patch.object(agent.time, 'sleep'), patch.object(agent.time, 'monotonic', side_effect=[0, 0, 3]):
+            with self.assertRaisesRegex(agent.Blocked, 'CONTAINER_STOP_VERIFY'):
+                agent.stop_container(path, self.keys(), 'nginx', self.CONTAINER_ID)
+            docker.assert_called_once_with('CONTAINER_STOP', 'container', 'stop', '--time', '4', self.CONTAINER_ID)
+
+    def test_container_main_handles_sigterm_with_clean_exit(self):
+        for args in (['watcher'], ['upstream', 'primary'], ['upstream', 'secondary']):
+            with self.subTest(args=args), patch.object(agent, 'TempSampler'), patch.object(agent, 'SyntheticServer'), \
+                 patch.object(agent, 'control_listener'), patch.object(agent.signal, 'signal') as sig, \
+                 patch.object(agent.os, '_exit') as clean_exit:
+                self.assertEqual(agent.main(args), 0)
+                sig.assert_called_once()
+                signum, handler = sig.call_args.args
+                self.assertEqual(signum, agent.signal.SIGTERM)
+                handler(signum, None)
+                clean_exit.assert_called_once_with(0)
+
     def test_cleanup_blocks_foreign_formal_resource_even_when_tagged(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / ('yixun-r07a3-' + self.RUN_ID)

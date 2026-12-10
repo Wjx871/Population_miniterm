@@ -11,7 +11,7 @@ import {
   renderLinuxConfig, validateAccessLog,
 } from './linux-config.mjs';
 import { buildMultipart, issueCertificates, recycleRunChild, RUNTIME_ROOT, run, sha256 } from './linux-ssh-harness.mjs';
-import { probeChunkedOverlimit } from '../verify-r07a3-linux-ingress.mjs';
+import { assertWritableLayer, cleanupFailureCode, probeChunkedOverlimit } from '../verify-r07a3-linux-ingress.mjs';
 
 const root = new URL('../../../', import.meta.url);
 const cli = fileURLToPath(new URL('scripts/ops/verify-r07a3-linux-ingress.mjs', root));
@@ -313,6 +313,31 @@ test('chunked over-limit probe requires HTTP 413 and counts bounded dispatch', a
   await assert.rejects(exercise({ status: 200 }), { code: 'ERR_ASSERTION' });
   await assert.rejects(exercise({ type: 'application/json' }), { code: 'ERR_ASSERTION' });
   await assert.rejects(exercise({ dispatches: 2 }), /CHUNKED_OVERLIMIT_REPLAYED/u);
+});
+
+test('runtime receipt reports only role-specific mount stubs with zero writable-layer delta', () => {
+  const receipt = (diff, runtimeWritableLayerDelta = 0) => ({ diff, mountpointStubDiffEntries: diff, runtimeWritableLayerDelta });
+  const watcher = ['A /agent.py', 'A /run/r07-control', 'A /watch', 'C /run'];
+  const nginx = ['A /etc/r07a3/nginx.conf', 'A /etc/r07a3/tls/server.crt', 'A /run/r07a3/runtime', 'C /etc', 'C /etc/r07a3/tls'];
+  assert.deepEqual(assertWritableLayer('watcher', receipt(watcher)), {
+    rootfsDiffEntries: 4, mountpointStubDiffEntries: watcher, runtimeWritableLayerDelta: 0,
+  });
+  assert.equal(assertWritableLayer('nginx', receipt(nginx)).rootfsDiffEntries, nginx.length);
+  assert.equal(assertWritableLayer('secondary', receipt([])).rootfsDiffEntries, 0);
+  for (const forbidden of ['A /tmp/x', 'C /etc/nginx/nginx.conf', 'D /run/r07a3/temp', 'C /run/r07a3/temp', 'C /']) {
+    assert.throws(() => assertWritableLayer('nginx', receipt([forbidden])), /UNEXPECTED_WRITABLE_LAYER_ENTRY/u);
+  }
+  assert.throws(() => assertWritableLayer('primary', receipt(['A /watch'])), /UNEXPECTED_WRITABLE_LAYER_ENTRY/u);
+  assert.throws(() => assertWritableLayer('nginx', receipt(nginx, 1)), /NONZERO_RUNTIME_WRITABLE_LAYER_DELTA/u);
+  assert.throws(() => assertWritableLayer('watcher', { ...receipt(watcher), mountpointStubDiffEntries: [] }),
+    /INCONSISTENT_MOUNTPOINT_STUB_RECEIPT/u);
+});
+
+test('cleanup receipt only includes the sanitized failure code or class', () => {
+  assert.equal(cleanupFailureCode(Object.assign(new Error('private detail'), { code: 'CONTAINER_STOP_VERIFY' })),
+    'CONTAINER_STOP_VERIFY');
+  assert.equal(cleanupFailureCode(new TypeError('private detail')), 'TypeError');
+  assert.equal(cleanupFailureCode({ code: 'path with private details' }), 'UNCLASSIFIED_CLEANUP_ERROR');
 });
 
 test('pinned Windows Nginx parses single, dual and control syntax only', { skip: process.platform !== 'win32' }, async (t) => {
