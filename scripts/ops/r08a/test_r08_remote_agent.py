@@ -265,10 +265,18 @@ def test_dump_rpc_rejects_other_fields_before_host_dispatch(monkeypatch, params)
         agent.rpc('dump_audit', RUN_ID, params)
 
 
+DUMP_UNAVAILABLE = 'UNAVAILABLE'
+UNKNOWN_DEVICE = {'type': DUMP_UNAVAILABLE, 'major': DUMP_UNAVAILABLE, 'minor': DUMP_UNAVAILABLE,
+                  'isChar1_3': DUMP_UNAVAILABLE}
+NULL_DEVICE = {'type': 'CHARACTER', 'major': 1, 'minor': 3, 'isChar1_3': True}
+
+
 def test_dump_host_only_reports_piped_and_distinguishes_missing_and_unavailable(monkeypatch):
-    raw = {'core_pattern': '|/usr/lib/systemd/systemd-coredump %P\n', 'suid_dumpable': '2\n'}
+    raw = {'core_pattern': '|/usr/lib/systemd/systemd-coredump %P\n', 'core_uses_pid': '1\n',
+           'suid_dumpable': '2\n'}
     monkeypatch.setattr(agent, 'dump_text', lambda path: raw[path.name])
     monkeypatch.setattr(agent, 'dump_directory', lambda path: {'exists': False, 'entries': 'NOT_FOUND'})
+    monkeypatch.setattr(agent, 'dump_null_device', lambda: NULL_DEVICE)
     monkeypatch.setattr(agent, 'support', lambda: pytest.fail('host-only audit attempted run access'))
 
     def systemctl(args, **kwargs):
@@ -281,15 +289,106 @@ def test_dump_host_only_reports_piped_and_distinguishes_missing_and_unavailable(
     monkeypatch.setattr(agent.subprocess, 'run', systemctl)
     report = agent.dump_audit(agent.run_path(RUN_ID), host_only=True)
     assert report['hostOnly'] and report['processes'] == []
+    assert report['declaredCoreLimit'] == {'state': DUMP_UNAVAILABLE, 'soft': DUMP_UNAVAILABLE, 'hard': DUMP_UNAVAILABLE}
     host = report['host']
     assert host['corePattern'] == '|/usr/lib/systemd/systemd-coredump %P'
     assert host['isPiped'] is True and host['suidDumpable'] == 2
+    assert host['corePatternIsDevNull'] is False and host['coreUsesPid'] == 1 and host['devNull'] == NULL_DEVICE
     assert set(host['directories']) == {'/var/lib/systemd/coredump', '/var/crash'}
     assert host['services'] == {'systemd-coredump.socket': {'loadState': 'NOT_FOUND', 'activeState': 'inactive', 'active': False},
                                 'apport.service': {'loadState': 'UNAVAILABLE', 'activeState': 'UNAVAILABLE', 'active': 'UNAVAILABLE'}}
     assert report['assessment'] == {'effectiveCoreLimitZero': 'UNAVAILABLE', 'corePatternPiped': True,
                                     'dumpableState': 'NO_PROCESSES', 'coredumpServiceActive': 'UNAVAILABLE',
                                     'pipedCorePatternCaveat': True, 'hardeningRequired': True}
+
+
+@pytest.mark.parametrize(('pattern', 'uses_pid', 'target', 'pid_suffix'), [
+    ('/dev/null\n', '0\n', True, 0),
+    ('/dev/null \n', '1\n', False, 1),
+    ('/dev/null.%p\n', '2\n', False, DUMP_UNAVAILABLE),
+    (' /dev/null\n', '0 1\n', False, DUMP_UNAVAILABLE),
+    (None, None, DUMP_UNAVAILABLE, DUMP_UNAVAILABLE),
+])
+def test_dump_host_pattern_is_exact_and_pid_suffix_is_independent(monkeypatch, pattern, uses_pid, target, pid_suffix):
+    raw = {Path('/proc/sys/kernel/core_pattern'): pattern, Path('/proc/sys/kernel/core_uses_pid'): uses_pid,
+           Path('/proc/sys/fs/suid_dumpable'): '0\n'}
+    monkeypatch.setattr(agent, 'dump_text', lambda path: raw[path])
+    monkeypatch.setattr(agent, 'dump_service', lambda unit: {})
+    monkeypatch.setattr(agent, 'dump_directory', lambda path: {})
+    monkeypatch.setattr(agent, 'dump_null_device', lambda: UNKNOWN_DEVICE)
+    host = agent.host_dump_view()
+    assert host['corePattern'] == (pattern.removesuffix('\n') if pattern is not None else DUMP_UNAVAILABLE)
+    assert host['corePatternIsDevNull'] == target and host['coreUsesPid'] == pid_suffix
+    assert host['devNull'] == UNKNOWN_DEVICE
+
+
+@pytest.mark.parametrize(('mode', 'rdev', 'expected'), [
+    (stat.S_IFCHR, (1, 3), NULL_DEVICE),
+    (stat.S_IFCHR, (1, 5), {'type': 'CHARACTER', 'major': 1, 'minor': 5, 'isChar1_3': False}),
+    (stat.S_IFBLK, (1, 3), {'type': 'BLOCK', 'major': 1, 'minor': 3, 'isChar1_3': False}),
+    (stat.S_IFREG, None, {**UNKNOWN_DEVICE, 'type': 'REGULAR', 'isChar1_3': False}),
+    (stat.S_IFLNK, None, {**UNKNOWN_DEVICE, 'type': 'SYMLINK'}),
+    (None, None, UNKNOWN_DEVICE),
+])
+def test_dump_host_null_device_requires_character_1_3(monkeypatch, mode, rdev, expected):
+    def lstat(path):
+        assert path == Path('/dev/null')
+        if mode is None:
+            raise FileNotFoundError
+        return SimpleNamespace(st_mode=mode | 0o666, st_rdev=rdev)
+
+    monkeypatch.setattr(Path, 'lstat', lstat)
+    monkeypatch.setattr(agent, 'os', SimpleNamespace(major=lambda rdev: rdev[0], minor=lambda rdev: rdev[1]))
+    assert agent.dump_null_device() == expected
+
+
+@pytest.mark.parametrize('failure', [None, 'root', 'dev', 'null'])
+def test_dump_process_null_device_uses_only_the_pid_mount_namespace(monkeypatch, failure):
+    calls = []
+
+    def open_dir(path, flags, *, dir_fd=None):
+        calls.append((path, flags, dir_fd))
+        if Path(path).name == failure:
+            raise PermissionError
+        return 11 if dir_fd is None else 12
+
+    def lstat(path, *, follow_symlinks, dir_fd):
+        calls.append((path, follow_symlinks, dir_fd))
+        if path == failure:
+            raise FileNotFoundError
+        return SimpleNamespace(st_mode=stat.S_IFCHR | 0o666, st_rdev=(1, 3))
+
+    monkeypatch.setattr(agent, 'os', SimpleNamespace(O_PATH=1, O_DIRECTORY=2, O_NOFOLLOW=4, open=open_dir,
+                        stat=lstat, close=lambda fd: calls.append(('close', fd)),
+                        major=lambda rdev: rdev[0], minor=lambda rdev: rdev[1]))
+    monkeypatch.setattr(Path, 'lstat', lambda path: pytest.fail('PID inspection fell back to the host null device'))
+    assert agent.dump_null_device(Path('/proc/521')) == (NULL_DEVICE if failure is None else UNKNOWN_DEVICE)
+    expected = [(Path('/proc/521/root'), 3, None)]
+    if failure != 'root':
+        expected += [('dev', 7, 11)]
+        if failure != 'dev':
+            expected += [('null', False, 12), ('close', 12)]
+        expected += [('close', 11)]
+    assert calls == expected
+
+
+@pytest.mark.parametrize(('ulimits', 'state', 'soft', 'hard'), [
+    ([{'Name': 'core', 'Soft': 0, 'Hard': 0}], 'ZERO', '0', '0'),
+    ([{'Name': 'core', 'Soft': 0, 'Hard': -1}], 'NONZERO', '0', '-1'),
+    ([{'Name': 'core', 'Soft': 4096, 'Hard': 2**63 - 1}], 'NONZERO', '4096', '9223372036854775807'),
+    (None, 'NOT_FOUND', DUMP_UNAVAILABLE, DUMP_UNAVAILABLE),
+    ([], 'NOT_FOUND', DUMP_UNAVAILABLE, DUMP_UNAVAILABLE),
+    ([{'Name': 'nofile', 'Soft': 1024, 'Hard': 1024}], 'NOT_FOUND', DUMP_UNAVAILABLE, DUMP_UNAVAILABLE),
+    ({'Name': 'core', 'Soft': 0, 'Hard': 0}, 'MALFORMED', DUMP_UNAVAILABLE, DUMP_UNAVAILABLE),
+    ([False], 'MALFORMED', DUMP_UNAVAILABLE, DUMP_UNAVAILABLE),
+    ([{'Name': 'core', 'Soft': False, 'Hard': 0}], 'MALFORMED', DUMP_UNAVAILABLE, DUMP_UNAVAILABLE),
+    ([{'Name': 'core', 'Soft': '0', 'Hard': 0}], 'MALFORMED', DUMP_UNAVAILABLE, DUMP_UNAVAILABLE),
+    ([{'Name': 'core', 'Soft': 0}], 'MALFORMED', DUMP_UNAVAILABLE, DUMP_UNAVAILABLE),
+    ([{'Name': 'core', 'Soft': 1024, 'Hard': 0}], 'MALFORMED', DUMP_UNAVAILABLE, DUMP_UNAVAILABLE),
+    ([{'Name': 'core', 'Soft': 0, 'Hard': 0}] * 2, 'MALFORMED', DUMP_UNAVAILABLE, DUMP_UNAVAILABLE),
+])
+def test_dump_normalizes_docker_core_declaration_without_returning_inspect_details(ulimits, state, soft, hard):
+    assert agent.declared_core_limit({'ulimits': ulimits}) == {'state': state, 'soft': soft, 'hard': hard}
 
 
 def test_dump_directory_distinguishes_empty_populated_missing_and_unreadable(monkeypatch, tmp_path):
@@ -312,9 +411,10 @@ def dump_run(monkeypatch):
     identity = 'a' * 64
     state = {'runId': RUN_ID, 'nonce': 'b' * 64, 'owned': {'nginx': identity}, 'stage': 'running',
              'removing': None, 'workers': 2}
-    event = SimpleNamespace(locked=False, proc_reads=[], tops=0, host_pid=510, running=True,
+    event = SimpleNamespace(locked=False, proc_reads=[], device_reads=[], declared_reads=0, tops=0, host_pid=510, running=True,
                             labels=agent.labels(state, 'nginx'), worker_parent=510, changed=False,
-                            core_pattern='core.%P\n', active=False, limits={}, status={})
+                            core_pattern='core.%P\n', ulimits=[{'Name': 'core', 'Soft': 0, 'Hard': 0}],
+                            active=False, limits={}, status={}, devices={})
 
     @contextmanager
     def lock(actual, create=False):
@@ -331,6 +431,11 @@ def dump_run(monkeypatch):
 
     def inspect(kind, actual, fields):
         assert event.locked and kind == 'container' and actual == identity
+        if fields == {'ulimits': 'HostConfig.Ulimits'}:
+            event.declared_reads += 1
+            if isinstance(event.ulimits, Exception):
+                raise event.ulimits
+            return {'ulimits': event.ulimits}
         rows = {'id': identity, 'name': '/' + agent.name(path, 'nginx'), 'labels': event.labels,
                 'running': event.running, 'status': 'running' if event.running else 'exited', 'pid': event.host_pid}
         return {field: rows[field] for field in fields}
@@ -348,7 +453,7 @@ def dump_run(monkeypatch):
     def read(target):
         if target.name == 'core_pattern':
             return event.core_pattern
-        if target.name == 'suid_dumpable':
+        if target.name in ('core_uses_pid', 'suid_dumpable'):
             return '0\n'
         assert event.locked and target.parent.parent == Path('/proc') and target.name in ('limits', 'status')
         event.proc_reads.append((target.parent.name, target.name))
@@ -356,11 +461,19 @@ def dump_run(monkeypatch):
         default = 'Max core file size   0    0     bytes\n' if target.name == 'limits' else 'Dumpable:\t0\n'
         return cache.get(int(target.parent.name), default)
 
+    def null_device(proc=None):
+        if proc is None:
+            return NULL_DEVICE
+        assert event.locked and proc.parent == Path('/proc')
+        event.device_reads.append(int(proc.name))
+        return event.devices.get(int(proc.name), NULL_DEVICE)
+
     lib = agent.support()
     monkeypatch.setattr(lib, 'locked_run', lock)
     monkeypatch.setattr(lib, 'save_state', lambda *a: pytest.fail('read-only audit wrote state'))
     monkeypatch.setattr(agent, 'load_state', load)
     monkeypatch.setattr(agent, 'dump_text', read)
+    monkeypatch.setattr(agent, 'dump_null_device', null_device)
     monkeypatch.setattr(agent, 'dump_directory', lambda p: {'exists': True, 'entries': 0})
     monkeypatch.setattr(agent.subprocess, 'run', lambda *a, **k: SimpleNamespace(returncode=0,
                         stdout=b'LoadState=loaded\nActiveState=active\n' if event.active else b'LoadState=loaded\nActiveState=inactive\n'))
@@ -374,23 +487,47 @@ def test_dump_full_reports_each_owned_nginx_pid_and_nonzero_bounds(dump_run):
     event.limits[521] = 'Max core file size  4096    unlimited   bytes\n'
     event.status[521] = 'CoreDumping:\t0\n'
     event.status[522] = 'Dumpable:\t2\n'
+    event.devices[521] = UNKNOWN_DEVICE
+    event.devices[522] = {**NULL_DEVICE, 'minor': 5, 'isChar1_3': False}
     event.active = True
     report = agent.dump_audit(path, host_only=False)
     assert report['hostOnly'] is False
+    assert report['declaredCoreLimit'] == {'state': 'ZERO', 'soft': '0', 'hard': '0'}
+    assert report['containerAndProcessCoreLimitZero'] is False
     assert report['processes'] == [
-        {'role': 'master', 'pid': 510, 'coreSoft': '0', 'coreHard': '0', 'dumpable': 0},
-        {'role': 'worker', 'pid': 521, 'coreSoft': '4096', 'coreHard': 'unlimited', 'dumpable': 'UNAVAILABLE'},
-        {'role': 'worker', 'pid': 522, 'coreSoft': '0', 'coreHard': '0', 'dumpable': 2}]
+        {'role': 'master', 'pid': 510, 'coreSoft': '0', 'coreHard': '0', 'dumpable': 0, 'devNull': NULL_DEVICE},
+        {'role': 'worker', 'pid': 521, 'coreSoft': '4096', 'coreHard': 'unlimited', 'dumpable': 'UNAVAILABLE',
+         'devNull': UNKNOWN_DEVICE},
+        {'role': 'worker', 'pid': 522, 'coreSoft': '0', 'coreHard': '0', 'dumpable': 2, 'devNull': event.devices[522]}]
     assert event.tops == 2 and len(event.proc_reads) == 6 and not event.locked
+    assert event.declared_reads == 1 and event.device_reads == [510, 521, 522]
     assert report['assessment'] == {'effectiveCoreLimitZero': False, 'corePatternPiped': False,
                                     'dumpableState': 'NONZERO', 'coredumpServiceActive': True,
                                     'pipedCorePatternCaveat': False, 'hardeningRequired': True}
+
+
+@pytest.mark.parametrize(('declaration', 'expected'), [
+    ([{'Name': 'core', 'Soft': 1024, 'Hard': 4096}], 'NONZERO'),
+    (None, 'NOT_FOUND'),
+    ([{'Name': 'core', 'Soft': 0}], 'MALFORMED'),
+    (agent.Blocked('DOCKER_INSPECT_CONTAINER'), DUMP_UNAVAILABLE),
+])
+def test_dump_disagrees_with_docker_declaration_without_altering_effective_assessment(dump_run, declaration, expected):
+    path, _, event = dump_run
+    event.ulimits = declaration
+    report = agent.dump_audit(path, host_only=False)
+    assert report['declaredCoreLimit']['state'] == expected
+    assert report['containerAndProcessCoreLimitZero'] == (
+        False if expected in ('NONZERO', 'NOT_FOUND') else DUMP_UNAVAILABLE)
+    assert report['assessment']['effectiveCoreLimitZero'] is True
+    assert report['assessment']['hardeningRequired'] is False
 
 
 def test_dump_piped_host_still_requires_hardening_when_every_limit_is_zero(dump_run):
     path, _, event = dump_run
     event.core_pattern = '|/usr/share/apport/apport %p\n'
     report = agent.dump_audit(path, host_only=False)
+    assert report['containerAndProcessCoreLimitZero'] is True  # Only the limits, not the piped host, pass this check.
     assert report['assessment'] == {'effectiveCoreLimitZero': True, 'corePatternPiped': True,
                                     'dumpableState': 'ALL_ZERO', 'coredumpServiceActive': False,
                                     'pipedCorePatternCaveat': True, 'hardeningRequired': True}
@@ -410,7 +547,7 @@ def test_dump_unknown_proc_fields_and_host_settings_are_not_zero(dump_run):
     event.status[510] = 'CoreDumping:\t0\n'
     report = agent.dump_audit(path, host_only=False)
     assert report['processes'][0] == {'role': 'master', 'pid': 510, 'coreSoft': 'UNAVAILABLE',
-                                      'coreHard': 'UNAVAILABLE', 'dumpable': 'UNAVAILABLE'}
+                                      'coreHard': 'UNAVAILABLE', 'dumpable': 'UNAVAILABLE', 'devNull': NULL_DEVICE}
     assert report['assessment'] == {'effectiveCoreLimitZero': 'UNAVAILABLE', 'corePatternPiped': 'UNAVAILABLE',
                                     'dumpableState': 'UNAVAILABLE', 'coredumpServiceActive': False,
                                     'pipedCorePatternCaveat': 'UNAVAILABLE', 'hardeningRequired': 'UNAVAILABLE'}
@@ -424,7 +561,7 @@ def test_dump_stops_before_proc_reads_on_ownership_or_pid_mismatch(dump_run, att
     setattr(event, attr, value)
     with pytest.raises(agent.Blocked, match=code):
         agent.dump_audit(path, host_only=False)
-    assert not event.proc_reads and not event.locked
+    assert not event.proc_reads and not event.device_reads and not event.declared_reads and not event.locked
 
 
 def test_dump_rejects_pid_replacement_during_probe(dump_run):
@@ -476,6 +613,8 @@ def test_native_and_runtime_nginx_commands_are_strictly_scoped():
     for args in (run, validate):
         assert args[:2] == ['container', 'create']
         assert {'--pull=never', '--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges:true'} <= set(args)
+        assert args.count('--ulimit') == args.count('core=0:0') == 1
+        assert args[args.index('--ulimit') + 1] == 'core=0:0'
         assert args[args.index('--pids-limit') + 1] == '128'
         assert args[args.index('--memory') + 1] == args[args.index('--memory-swap') + 1] == '256m'
         assert 'yixun.r08a.run=' + RUN_ID in args
@@ -485,6 +624,9 @@ def test_native_and_runtime_nginx_commands_are_strictly_scoped():
     assert run[run.index('--publish') + 1] == '127.0.0.1:18443:8443/tcp'
     assert '--publish' not in validate and validate[-2:] == ['-t', '-q']
     assert validate[validate.index('--network') + 1] == 'none'
+    for role in ('setup', 'watcher'):
+        args = agent.container(path, state, role, 'none')
+        assert '--ulimit' not in args and 'core=0:0' not in args
 
 
 def test_bridge_has_fixed_user_unit_caps_and_loopback_ports(monkeypatch, tmp_path):

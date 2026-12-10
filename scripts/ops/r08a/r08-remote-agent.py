@@ -456,6 +456,7 @@ def nginx_command(path, state, test=False):
     lib = support()
     role = 'config-test' if test else 'nginx'
     args = container(path, state, role, 'none' if test else name(path, 'network'))
+    args += ['--ulimit', 'core=0:0']
     if not test:
         args += ['--publish', f'127.0.0.1:{HOST_PORT}:{INGRESS_PORT}/tcp']
     for leaf in ('nginx.conf', 'server.crt', 'server.key'):
@@ -684,16 +685,79 @@ def dump_directory(path):
     return {'exists': True, 'entries': DUMP_UNAVAILABLE}
 
 
+def dump_null_device(proc=None):
+    unavailable = {'type': DUMP_UNAVAILABLE, 'major': DUMP_UNAVAILABLE, 'minor': DUMP_UNAVAILABLE,
+                   'isChar1_3': DUMP_UNAVAILABLE}
+    try:
+        if proc is None:
+            info = Path('/dev/null').lstat()
+        else:
+            # Follow procfs's root reference, but never follow dev or null
+            # symlinks into the caller's root. These descriptors only read metadata.
+            flags = os.O_PATH | os.O_DIRECTORY
+            root = os.open(proc / 'root', flags)
+            try:
+                dev = os.open('dev', flags | os.O_NOFOLLOW, dir_fd=root)
+                try:
+                    info = os.stat('null', follow_symlinks=False, dir_fd=dev)
+                finally:
+                    os.close(dev)
+            finally:
+                os.close(root)
+    except OSError:
+        return unavailable
+    mode = stat.S_IFMT(info.st_mode)
+    kind = {stat.S_IFCHR: 'CHARACTER', stat.S_IFBLK: 'BLOCK', stat.S_IFREG: 'REGULAR',
+            stat.S_IFDIR: 'DIRECTORY', stat.S_IFLNK: 'SYMLINK', stat.S_IFIFO: 'FIFO',
+            stat.S_IFSOCK: 'SOCKET'}.get(mode, 'OTHER')
+    if mode == stat.S_IFLNK:
+        return {**unavailable, 'type': kind}
+    if mode not in (stat.S_IFCHR, stat.S_IFBLK):
+        return {**unavailable, 'type': kind, 'isChar1_3': False}
+    major, minor = os.major(info.st_rdev), os.minor(info.st_rdev)
+    return {'type': kind, 'major': major, 'minor': minor,
+            'isChar1_3': mode == stat.S_IFCHR and (major, minor) == (1, 3)}
+
+
 def host_dump_view():
     pattern = dump_text(Path('/proc/sys/kernel/core_pattern'))
+    suffix = dump_text(Path('/proc/sys/kernel/core_uses_pid'))
     suid = dump_text(Path('/proc/sys/fs/suid_dumpable'))
     if pattern is not None:
         pattern = pattern.removesuffix('\n')
+    if suffix is not None:
+        suffix = suffix.removesuffix('\n')
     return {'corePattern': pattern if pattern is not None else DUMP_UNAVAILABLE,
             'isPiped': pattern.startswith('|') if pattern is not None else DUMP_UNAVAILABLE,
+            'corePatternIsDevNull': pattern == '/dev/null' if pattern is not None else DUMP_UNAVAILABLE,
+            'coreUsesPid': int(suffix) if suffix in ('0', '1') else DUMP_UNAVAILABLE,
+            'devNull': dump_null_device(),
             'suidDumpable': int(suid.strip()) if suid is not None and suid.strip() in ('0', '1', '2') else DUMP_UNAVAILABLE,
             'services': {unit: dump_service(unit) for unit in ('systemd-coredump.socket', 'apport.service')},
             'directories': {path: dump_directory(Path(path)) for path in ('/var/lib/systemd/coredump', '/var/crash')}}
+
+
+def declared_core_limit(row):
+    unavailable = {'state': DUMP_UNAVAILABLE, 'soft': DUMP_UNAVAILABLE, 'hard': DUMP_UNAVAILABLE}
+    if type(row) is not dict or 'ulimits' not in row:
+        return {**unavailable, 'state': 'MALFORMED'}
+    ulimits = row['ulimits']
+    if ulimits is None:
+        return {**unavailable, 'state': DUMP_NOT_FOUND}
+    if type(ulimits) is not list or any(type(item) is not dict or
+                                       not isinstance(item.get('Name'), str) or not item['Name'] for item in ulimits):
+        return {**unavailable, 'state': 'MALFORMED'}
+    entries = [item for item in ulimits if item['Name'] == 'core']
+    if not entries:
+        return {**unavailable, 'state': DUMP_NOT_FOUND}
+    if len(entries) != 1:
+        return {**unavailable, 'state': 'MALFORMED'}
+    soft, hard = (entries[0].get(key) for key in ('Soft', 'Hard'))
+    if (any(type(value) is not int or not -1 <= value < 2**63 for value in (soft, hard)) or
+            (hard != -1 and (soft == -1 or soft > hard))):
+        return {**unavailable, 'state': 'MALFORMED'}
+    # Decimal strings retain Docker's integer bounds in JSON consumers.
+    return {'state': 'ZERO' if soft == hard == 0 else 'NONZERO', 'soft': str(soft), 'hard': str(hard)}
 
 
 def dump_process_limits(role, pid):
@@ -706,7 +770,8 @@ def dump_process_limits(role, pid):
     # CoreDumping is a different kernel field. New kernels may omit Dumpable.
     matches = re.findall(r'^Dumpable:[ \t]*([012])[ \t]*$', status or '', re.M)
     return {'role': role, 'pid': pid, 'coreSoft': soft, 'coreHard': hard,
-            'dumpable': int(matches[0]) if len(matches) == 1 else DUMP_UNAVAILABLE}
+            'dumpable': int(matches[0]) if len(matches) == 1 else DUMP_UNAVAILABLE,
+            'devNull': dump_null_device(proc)}
 
 
 def nginx_dump_processes(identity, workers):
@@ -764,6 +829,7 @@ def dump_assessment(host, processes):
 def dump_audit(path, host_only):
     host = host_dump_view()
     processes = []
+    declaration = {'state': DUMP_UNAVAILABLE, 'soft': DUMP_UNAVAILABLE, 'hard': DUMP_UNAVAILABLE}
     if not host_only:
         # The pinned helper locks the existing directory inode using O_RDONLY.
         with support().locked_run(path):
@@ -771,10 +837,29 @@ def dump_audit(path, host_only):
             need(state['stage'] == 'running' and state['removing'] is None, 'R08_DUMP_STAGE')
             identity = owned(path, state, 'nginx', state['owned'].get('nginx'))
             before = nginx_dump_processes(identity, state['workers'])
+            try:
+                row = inspect('container', identity, {'ulimits': 'HostConfig.Ulimits'})
+            except Blocked as exc:
+                if str(exc) != 'DOCKER_INSPECT_CONTAINER':
+                    raise
+                # No declaration evidence; the ownership and PID checks still must pass.
+            except ValueError:
+                declaration = {**declaration, 'state': 'MALFORMED'}
+            else:
+                declaration = declared_core_limit(row)
             processes = [dump_process_limits(role, pid) for role, pid in before]
             after = nginx_dump_processes(owned(path, state, 'nginx', identity), state['workers'])
             need(before == after, 'R08_DUMP_NGINX_PROCESSES_CHANGED')
-    return {'hostOnly': host_only, 'host': host, 'processes': processes, 'assessment': dump_assessment(host, processes)}
+    assessment = dump_assessment(host, processes)
+    process_zero = assessment['effectiveCoreLimitZero']
+    if process_zero is False or declaration['state'] in ('NONZERO', DUMP_NOT_FOUND):
+        both_zero = False
+    elif process_zero is True and declaration['state'] == 'ZERO':
+        both_zero = True
+    else:
+        both_zero = DUMP_UNAVAILABLE
+    return {'hostOnly': host_only, 'host': host, 'declaredCoreLimit': declaration,
+            'containerAndProcessCoreLimitZero': both_zero, 'processes': processes, 'assessment': assessment}
 
 
 def runtime(path, state, role):

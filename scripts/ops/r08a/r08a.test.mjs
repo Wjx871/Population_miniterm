@@ -99,6 +99,47 @@ test('strict eight-field log accepts one or two socket attempts and rejects secr
   assert.throws(() => validateAccessLog(logRow({ upstream: 'Bearer r08-synthetic-canary' })), /SENSITIVE_R08_ACCESS_LOG/u);
 });
 
+test('R08 dump receipt keeps Docker and PID limits separate from host and unavailable evidence', () => {
+  // Exercise the real Python receipt with injected inventory, procfs and device metadata; no SSH or Docker.
+  const fixture = [
+    'import importlib.util, json, sys',
+    'from contextlib import nullcontext',
+    'from pathlib import Path',
+    'from types import SimpleNamespace',
+    "spec = importlib.util.spec_from_file_location('r08_fixture', sys.argv[1])",
+    'agent = importlib.util.module_from_spec(spec)',
+    'spec.loader.exec_module(agent)',
+    'agent.support = lambda: SimpleNamespace(locked_run=lambda _: nullcontext())',
+    "agent.load_state = lambda _: {'stage': 'running', 'removing': None, 'workers': 1, 'owned': {'nginx': 'a'*64}}",
+    'agent.owned = lambda path, state, role, identity: identity',
+    "agent.nginx_dump_processes = lambda identity, workers: [('master', 510), ('worker', 511)]",
+    'def inspect(kind, identity, fields):',
+    "    assert kind == 'container' and identity == 'a'*64 and fields == {'ulimits':'HostConfig.Ulimits'}",
+    "    return {'ulimits': [{'Name':'core', 'Soft':0, 'Hard':0}]}",
+    'agent.inspect = inspect',
+    "agent.dump_service = lambda _: {'active': False}",
+    "agent.dump_directory = lambda _: {'exists': True, 'entries': 0}",
+    'def sample(path):',
+    "    return {'core_pattern': '/dev/null\\n', 'core_uses_pid': '1\\n', 'suid_dumpable': '0\\n', 'limits': 'Max core file size   0   0   bytes\\n', 'status': 'CoreDumping:\\t0\\n'}[path.name]",
+    'agent.dump_text = sample',
+    "agent.dump_null_device = lambda proc=None: {'type':'CHARACTER', 'major':1, 'minor':3 if proc is None or proc.name == '510' else 5, 'isChar1_3':proc is None or proc.name == '510'}",
+    "print(json.dumps(agent.dump_audit(Path('offline-fixture'), host_only=False)))",
+  ].join('\n');
+  const result = spawnSync(WINDOWS ? 'python' : 'python3', ['-I', '-B', '-c', fixture, 'scripts/ops/r08a/r08-remote-agent.py'],
+    { cwd: REPO, windowsHide: true, encoding: 'utf8', timeout: 15000 });
+  assert.equal(result.status, 0, result.error?.message ?? result.stderr);
+  const receipt = JSON.parse(result.stdout);
+  assert.deepEqual(receipt.declaredCoreLimit, { state: 'ZERO', soft: '0', hard: '0' });
+  assert.equal(receipt.containerAndProcessCoreLimitZero, true);
+  assert.equal(receipt.host.corePattern, '/dev/null');
+  assert.equal(receipt.host.corePatternIsDevNull, true);
+  assert.equal(receipt.host.coreUsesPid, 1);
+  assert.deepEqual(receipt.host.devNull, { type: 'CHARACTER', major: 1, minor: 3, isChar1_3: true });
+  assert.deepEqual(receipt.processes.map(({ devNull }) => devNull.isChar1_3), [true, false]);
+  assert.equal(receipt.assessment.hardeningRequired, 'UNAVAILABLE');
+  assert(receipt.processes.every(({ dumpable }) => dumpable === 'UNAVAILABLE'));
+});
+
 test('shared configuration requires one exact R08 schema, equal explicit settings and independent identities and pools', () => {
   const [a, b] = pair();
   const result = assertSharedInstanceConfig(a, b);

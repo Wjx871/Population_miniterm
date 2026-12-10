@@ -9,6 +9,8 @@ const tokenPattern = /^[a-f0-9]{64}$/u;
 const phases = new Set(['before', 'start', 'running', 'audit', 'stop', 'after', 'reconcile', 'dump-limits']);
 const dumpPatternKinds = new Set(['PIPE_SYSTEMD_COREDUMP', 'PIPE_APPORT', 'PIPE_OTHER', 'FILE_ABSOLUTE', 'FILE_RELATIVE', 'EMPTY']);
 const coreLimitPattern = /^(?:unlimited|\d{1,20})$/u;
+const unavailable = 'UNAVAILABLE';
+const deviceTypes = new Set(['CHARACTER', 'BLOCK', 'REGULAR', 'DIRECTORY', 'SYMLINK', 'FIFO', 'SOCKET', 'OTHER']);
 
 const validId = (value) => typeof value === 'string' && idPattern.test(value);
 const validStamp = (value) => {
@@ -18,8 +20,7 @@ const validStamp = (value) => {
 };
 
 // This program is sent as LF text on ssh stdin. Docker and log output stays on Azure.
-const remoteProgram = String.raw`
-import hashlib
+const dumpRemoteProgram = String.raw`
 import datetime
 import json
 import os
@@ -35,6 +36,208 @@ IMAGE = '${image}'
 ROOT = Path('/opt/yixun/face-auth')
 DEPLOY = ROOT / 'deploy/p2-c'
 MODELS = ROOT / 'models'
+CMD = ['uvicorn', 'app.main:app', '--host', '0.0.0.0', '--port', '8870', '--workers', '1', '--no-access-log']
+# The pinned image installs the uvicorn console script under /opt/venv with that venv's Python shebang.
+UVICORN_CMDLINE = b'\0'.join(arg.encode('ascii') for arg in ['/opt/venv/bin/python', '/opt/venv/bin/uvicorn', *CMD[1:]]) + b'\0'
+FIELDS = dict(id='Id', name='Name', image='Image', started='State.StartedAt', status='State.Status',
+    pid='State.Pid', oom='State.OOMKilled', restart_count='RestartCount', user='Config.User', cmd='Config.Cmd',
+    caps='HostConfig.CapDrop', added_caps='HostConfig.CapAdd', security='HostConfig.SecurityOpt',
+    root_ro='HostConfig.ReadonlyRootfs', privileged='HostConfig.Privileged', cpu='HostConfig.NanoCpus',
+    memory='HostConfig.Memory', swap='HostConfig.MemorySwap', pids='HostConfig.PidsLimit',
+    restart='HostConfig.RestartPolicy', ports='HostConfig.PortBindings', tmpfs='HostConfig.Tmpfs', mounts='Mounts',
+    ulimits='HostConfig.Ulimits')
+TEMPLATE = '{' + ','.join(json.dumps(k) + ':{{json .' + v + '}}' for k, v in FIELDS.items()) + '}'
+PORTS = {'8870/tcp': [{'HostIp': '127.0.0.1', 'HostPort': '8870'}]}
+STAMP = re.compile(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z', re.ASCII)
+UNAVAILABLE = 'UNAVAILABLE'
+
+class Blocked(Exception):
+    pass
+
+def require(value, code):
+    if not value:
+        raise Blocked(code)
+
+def execute(code, *args, env=None):
+    try:
+        result = subprocess.run(args, capture_output=True, timeout=20, env=env)
+    except (OSError, subprocess.TimeoutExpired):
+        raise Blocked(code) from None
+    require(result.returncode == 0, code)
+    return result
+
+def docker_read(code, *args, host_local=False):
+    if host_local:
+        # The audit binds Docker's reported PID to /proc on this SSH host.
+        env = {key: value for key, value in os.environ.items() if key not in ('DOCKER_HOST', 'DOCKER_CONTEXT')}
+        return execute(code, 'docker', '--host=unix:///var/run/docker.sock', *args, env=env)
+    return execute(code, 'docker', *args)
+
+def inspect(host_local=False):
+    out = docker_read('INSPECT', 'container', 'inspect', '--format', TEMPLATE, NAME, host_local=host_local)
+    return json.loads(out.stdout)
+
+def check_host():
+    account = pwd.getpwnam('azureuser')
+    require(os.getuid() == account.pw_uid and os.getgid() == account.pw_gid and
+        execute('HOSTNAME', 'hostname', '-s').stdout.strip() == b'yixun-face-auth', 'HOST_IDENTITY')
+    require(DEPLOY.resolve(strict=True) == DEPLOY and MODELS.resolve(strict=True) == MODELS, 'DIRECTORY_IDENTITY')
+    return account
+
+def check_ports(running):
+    listeners = execute('LISTENERS', 'ss', '-Hltn', 'sport = :8870').stdout.decode('ascii').splitlines()
+    require([line.split()[3] for line in listeners] == (['127.0.0.1:8870'] if running else []), 'REMOTE_8870')
+
+def check_image(host_local=False):
+    observed = docker_read('IMAGE', 'image', 'inspect', '--format', '{{.Id}}', IMAGE, host_local=host_local)
+    require(observed.stdout.strip() == IMAGE.encode(), 'IMAGE_ID')
+
+def valid_stamp(value):
+    if not isinstance(value, str) or not STAMP.fullmatch(value):
+        return False
+    try:
+        datetime.datetime.fromisoformat(value[:19])
+    except ValueError:
+        return False
+    return True
+
+def owned(data, identity, started, code):
+    require(data['id'] == identity and data['name'] == '/' + NAME and data['image'] == IMAGE
+        and type(data['restart_count']) is int and data['restart_count'] == 0
+        and valid_stamp(data['started']) and (not started or data['started'] == started)
+        and data['status'] in ('running', 'exited') and type(data['pid']) is int
+        and (data['pid'] > 0 if data['status'] == 'running' else data['pid'] == 0), code)
+
+def declared_core_limit(ulimits):
+    def unknown(state):
+        return dict(state=state, soft=UNAVAILABLE, hard=UNAVAILABLE)
+
+    if ulimits is None:
+        return unknown('NOT_FOUND')
+    if not isinstance(ulimits, list) or not all(isinstance(row, dict) and isinstance(row.get('Name'), str) for row in ulimits):
+        return unknown('MALFORMED')
+    core = [row for row in ulimits if row['Name'] == 'core']
+    if not core:
+        return unknown('NOT_FOUND')
+    if len(core) != 1:
+        return unknown('MALFORMED')
+    soft, hard = core[0].get('Soft'), core[0].get('Hard')
+    if not all(type(value) is int and -1 <= value < 2**63 for value in (soft, hard)) or (
+            hard != -1 and (soft == -1 or soft > hard)):
+        return unknown('MALFORMED')
+    # Docker returns signed int64. Keep exact values across JSON and JavaScript.
+    return dict(state='ZERO' if soft == hard == 0 else 'NONZERO', soft=str(soft), hard=str(hard))
+
+def dev_null_info(path, dir_fd=None):
+    try:
+        info = os.stat(path, dir_fd=dir_fd, follow_symlinks=False)
+    except OSError:
+        return dict(type=UNAVAILABLE, major=UNAVAILABLE, minor=UNAVAILABLE, isChar1_3=UNAVAILABLE)
+    kind = {stat.S_IFCHR: 'CHARACTER', stat.S_IFBLK: 'BLOCK', stat.S_IFREG: 'REGULAR',
+        stat.S_IFDIR: 'DIRECTORY', stat.S_IFLNK: 'SYMLINK', stat.S_IFIFO: 'FIFO',
+        stat.S_IFSOCK: 'SOCKET'}.get(stat.S_IFMT(info.st_mode), 'OTHER')
+    if kind in ('CHARACTER', 'BLOCK'):
+        major, minor = os.major(info.st_rdev), os.minor(info.st_rdev)
+        return dict(type=kind, major=major, minor=minor, isChar1_3=(kind, major, minor) == ('CHARACTER', 1, 3))
+    return dict(type=kind, major=UNAVAILABLE, minor=UNAVAILABLE, isChar1_3=UNAVAILABLE if kind == 'SYMLINK' else False)
+
+def process_dev_null(proc_descriptor):
+    try:
+        # Follow the kernel's PID root link, then keep every lookup anchored to that mount namespace.
+        # Do not follow a symlink in dev or null; an absolute link could resolve in the observer's root.
+        root = os.open('root', os.O_PATH | os.O_DIRECTORY, dir_fd=proc_descriptor)
+        try:
+            dev = os.open('dev', os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root)
+            try:
+                return dev_null_info('null', dev)
+            finally:
+                os.close(dev)
+        finally:
+            os.close(root)
+    except OSError:
+        return dict(type=UNAVAILABLE, major=UNAVAILABLE, minor=UNAVAILABLE, isChar1_3=UNAVAILABLE)
+
+def check_uvicorn(proc_descriptor):
+    with os.fdopen(os.open('cmdline', os.O_RDONLY | os.O_NOFOLLOW, dir_fd=proc_descriptor), 'rb') as stream:
+        require(stream.read(len(UVICORN_CMDLINE) + 1) == UVICORN_CMDLINE, 'DUMP_PROCESS_IDENTITY')
+
+def dump_limits(identity, started):
+    require(re.fullmatch('[a-f0-9]{64}', identity) and valid_stamp(started), 'DUMP_INPUT')
+    check_host()
+    data = inspect(host_local=True)
+    owned(data, identity, started, 'DUMP_OWNERSHIP')
+    require(data['status'] == 'running' and not data['oom'] and data['cmd'] == CMD
+        and data['user'] == '10001:10001', 'DUMP_RUNNING')
+    check_image(host_local=True)
+    check_ports(True)
+    pid = data['pid']
+    try:
+        descriptor = os.open('/proc/' + str(pid), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            check_uvicorn(descriptor)
+            def read_proc(name):
+                with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=descriptor), encoding='ascii') as stream:
+                    return stream.read(65536)
+            limits = read_proc('limits')
+            status = read_proc('status')
+            process_null = process_dev_null(descriptor)
+            check_uvicorn(descriptor)
+        finally:
+            os.close(descriptor)
+        pattern = Path('/proc/sys/kernel/core_pattern').read_bytes().decode('ascii').removesuffix('\n')
+        suid = Path('/proc/sys/fs/suid_dumpable').read_text('ascii').strip()
+    except (OSError, UnicodeError):
+        raise Blocked('DUMP_READ') from None
+    try:
+        uses_pid = Path('/proc/sys/kernel/core_uses_pid').read_text('ascii').strip()
+    except (OSError, UnicodeError):
+        uses_pid = None
+    host_null = dev_null_info('/dev/null')
+    row = re.findall(r'^Max core file size[ \t]+(unlimited|[0-9]{1,20})[ \t]+(unlimited|[0-9]{1,20})[ \t]+bytes[ \t]*$', limits, re.M)
+    process = re.findall(r'^Pid:[ \t]+([0-9]+)[ \t]*$', status, re.M)
+    dumpable = re.findall(r'^Dumpable:[ \t]*(.*)$', status, re.M)
+    require(process == [str(pid)] and len(row) == 1 and suid in ('0', '1', '2')
+        and (not dumpable or (len(dumpable) == 1 and dumpable[0].strip() in ('0', '1', '2'))), 'DUMP_FORMAT')
+    if pattern.startswith('|'):
+        handler = pattern[1:].strip().split(maxsplit=1)
+        executable = Path(handler[0]).name if handler else ''
+        kind = {'systemd-coredump': 'PIPE_SYSTEMD_COREDUMP', 'apport': 'PIPE_APPORT'}.get(executable, 'PIPE_OTHER')
+    else:
+        kind = 'FILE_ABSOLUTE' if pattern.startswith('/') else ('FILE_RELATIVE' if pattern else 'EMPTY')
+    current = inspect(host_local=True)
+    owned(current, identity, started, 'DUMP_OWNERSHIP_CHANGED')
+    require(current['status'] == 'running' and current['pid'] == pid and not current['oom'], 'DUMP_PID_CHANGED')
+    require(json.dumps(current['ulimits'], sort_keys=True) == json.dumps(data['ulimits'], sort_keys=True), 'DUMP_ULIMITS_CHANGED')
+    return dict(id=identity, image=IMAGE, started=started, pid=pid, coreSoft=row[0][0], coreHard=row[0][1],
+        dumpable=int(dumpable[0]) if dumpable else UNAVAILABLE, corePattern=kind, suidDumpable=int(suid),
+        declaredCoreLimit=declared_core_limit(data['ulimits']), corePatternRaw=pattern, corePatternIsDevNull=pattern == '/dev/null',
+        coreUsesPid=int(uses_pid) if uses_pid in ('0', '1') else UNAVAILABLE,
+        hostDevNull=host_null, processDevNull=process_null)
+
+def output(program, *args):
+    try:
+        payload = program(*args)
+        print(json.dumps(dict(ok=True, **payload), separators=(',', ':')))
+    except Blocked as failure:
+        print(json.dumps(dict(ok=False, issue=failure.args[0]), separators=(',', ':')))
+        sys.exit(1)
+    except Exception:
+        print('{"ok":false,"issue":"REMOTE_CHECK_FAILED"}')
+        sys.exit(1)
+
+`;
+
+const dumpOnlyProgram = dumpRemoteProgram + String.raw`
+def read_only(phase, identity, started):
+    require(phase == 'dump-limits', 'ACTION')
+    return dump_limits(identity, started)
+
+output(read_only, *sys.argv[1:])
+`;
+
+const remoteProgram = dumpRemoteProgram + String.raw`
+import hashlib
+
 ASSETS = {
     'face_detection_yunet_2023mar.onnx': (232589, '8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4'),
     'face_recognition_sface_2021dec.onnx': (38696353, '0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79'),
@@ -47,42 +250,6 @@ ENV = dict(FACE_AUTH_MODEL_DIR='/models', FACE_AUTH_MANIFEST_PATH='/models/manif
     FACE_AUTH_PREPROCESS_VERSION='r02-bgr112-sface-minifas80-v1', FACE_AUTH_ORT_INTRA_OP_THREADS='2',
     FACE_AUTH_ORT_INTER_OP_THREADS='1', FACE_AUTH_MAX_INFLIGHT='2', FACE_AUTH_ANALYZE_TIMEOUT_MS='4500',
     OMP_NUM_THREADS='2', OPENBLAS_NUM_THREADS='2', MKL_NUM_THREADS='2')
-CMD = ['uvicorn', 'app.main:app', '--host', '0.0.0.0', '--port', '8870', '--workers', '1', '--no-access-log']
-FIELDS = dict(id='Id', name='Name', image='Image', started='State.StartedAt', status='State.Status',
-    pid='State.Pid', oom='State.OOMKilled', restart_count='RestartCount', user='Config.User', cmd='Config.Cmd',
-    caps='HostConfig.CapDrop', added_caps='HostConfig.CapAdd', security='HostConfig.SecurityOpt',
-    root_ro='HostConfig.ReadonlyRootfs', privileged='HostConfig.Privileged', cpu='HostConfig.NanoCpus',
-    memory='HostConfig.Memory', swap='HostConfig.MemorySwap', pids='HostConfig.PidsLimit',
-    restart='HostConfig.RestartPolicy', ports='HostConfig.PortBindings', tmpfs='HostConfig.Tmpfs', mounts='Mounts')
-TEMPLATE = '{' + ','.join(json.dumps(k) + ':{{json .' + v + '}}' for k, v in FIELDS.items()) + '}'
-PORTS = {'8870/tcp': [{'HostIp': '127.0.0.1', 'HostPort': '8870'}]}
-STAMP = re.compile(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z', re.ASCII)
-
-class Blocked(Exception):
-    pass
-
-def require(value, code):
-    if not value:
-        raise Blocked(code)
-
-def execute(code, *args):
-    try:
-        result = subprocess.run(args, capture_output=True, timeout=20)
-    except (OSError, subprocess.TimeoutExpired):
-        raise Blocked(code) from None
-    require(result.returncode == 0, code)
-    return result
-
-def inspect():
-    out = execute('INSPECT', 'docker', 'container', 'inspect', '--format', TEMPLATE, NAME)
-    return json.loads(out.stdout)
-
-def check_host():
-    account = pwd.getpwnam('azureuser')
-    require(os.getuid() == account.pw_uid and os.getgid() == account.pw_gid and
-        execute('HOSTNAME', 'hostname', '-s').stdout.strip() == b'yixun-face-auth', 'HOST_IDENTITY')
-    require(DEPLOY.resolve(strict=True) == DEPLOY and MODELS.resolve(strict=True) == MODELS, 'DIRECTORY_IDENTITY')
-    return account
 
 def read_token(account):
     try:
@@ -115,65 +282,6 @@ def check_assets():
         except OSError:
             raise Blocked('ASSET_OPEN') from None
 
-def check_ports(running):
-    listeners = execute('LISTENERS', 'ss', '-Hltn', 'sport = :8870').stdout.decode('ascii').splitlines()
-    require([line.split()[3] for line in listeners] == (['127.0.0.1:8870'] if running else []), 'REMOTE_8870')
-
-def valid_stamp(value):
-    if not isinstance(value, str) or not STAMP.fullmatch(value):
-        return False
-    try:
-        datetime.datetime.fromisoformat(value[:19])
-    except ValueError:
-        return False
-    return True
-
-def owned(data, identity, started, code):
-    require(data['id'] == identity and data['name'] == '/' + NAME and data['image'] == IMAGE
-        and type(data['restart_count']) is int and data['restart_count'] == 0
-        and valid_stamp(data['started']) and (not started or data['started'] == started)
-        and data['status'] in ('running', 'exited') and type(data['pid']) is int
-        and (data['pid'] > 0 if data['status'] == 'running' else data['pid'] == 0), code)
-
-def dump_limits(identity, started):
-    check_host()
-    data = inspect()
-    owned(data, identity, started, 'DUMP_OWNERSHIP')
-    require(data['status'] == 'running' and not data['oom'] and data['cmd'] == CMD
-        and data['user'] == '10001:10001', 'DUMP_RUNNING')
-    check_ports(True)
-    pid = data['pid']
-    try:
-        descriptor = os.open('/proc/' + str(pid), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            def read_proc(name):
-                with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=descriptor), encoding='ascii') as stream:
-                    return stream.read(65536)
-            limits = read_proc('limits')
-            status = read_proc('status')
-        finally:
-            os.close(descriptor)
-        pattern = Path('/proc/sys/kernel/core_pattern').read_text('ascii').rstrip('\n')
-        suid = Path('/proc/sys/fs/suid_dumpable').read_text('ascii').strip()
-    except (OSError, UnicodeError):
-        raise Blocked('DUMP_READ') from None
-    row = re.findall(r'^Max core file size[ \t]+(unlimited|[0-9]{1,20})[ \t]+(unlimited|[0-9]{1,20})[ \t]+bytes[ \t]*$', limits, re.M)
-    process = re.findall(r'^Pid:[ \t]+([0-9]+)[ \t]*$', status, re.M)
-    dumpable = re.findall(r'^Dumpable:[ \t]*(.*)$', status, re.M)
-    require(process == [str(pid)] and len(row) == 1 and suid in ('0', '1', '2')
-        and (not dumpable or (len(dumpable) == 1 and dumpable[0].strip() in ('0', '1', '2'))), 'DUMP_FORMAT')
-    if pattern.startswith('|'):
-        handler = pattern[1:].strip().split(maxsplit=1)
-        executable = Path(handler[0]).name if handler else ''
-        kind = {'systemd-coredump': 'PIPE_SYSTEMD_COREDUMP', 'apport': 'PIPE_APPORT'}.get(executable, 'PIPE_OTHER')
-    else:
-        kind = 'FILE_ABSOLUTE' if pattern.startswith('/') else ('FILE_RELATIVE' if pattern else 'EMPTY')
-    current = inspect()
-    owned(current, identity, started, 'DUMP_OWNERSHIP_CHANGED')
-    require(current['status'] == 'running' and current['pid'] == pid and not current['oom'], 'DUMP_PID_CHANGED')
-    return dict(id=identity, started=started, pid=pid, coreSoft=row[0][0], coreHard=row[0][1],
-        dumpable=int(dumpable[0]) if dumpable else 'UNAVAILABLE', corePattern=kind, suidDumpable=int(suid))
-
 def verify(expected_id, state, started):
     account = check_host()
     data = inspect()
@@ -190,7 +298,7 @@ def verify(expected_id, state, started):
     mounts = data['mounts']
     require(len(mounts) == 1 and mounts[0]['Type'] == 'bind' and mounts[0]['Source'] == str(MODELS)
         and mounts[0]['Destination'] == '/models' and not mounts[0]['RW'], 'CONTAINER_MODEL_MOUNT')
-    require(execute('IMAGE', 'docker', 'image', 'inspect', '--format', '{{.Id}}', IMAGE).stdout.strip() == IMAGE.encode(), 'IMAGE_ID')
+    check_image()
     check_ports(state == 'running')
     check_assets()
     token = read_token(account)
@@ -232,8 +340,6 @@ def run(phase, identity, started):
         owned(data, identity, '', 'RECONCILE_OWNERSHIP')
         return dict(id=identity, image=IMAGE, started=data['started'], state=data['status'],
             pid=data['pid'], restartCount=data['restart_count'])
-    if phase == 'dump-limits':
-        return dump_limits(identity, started)
     require(phase in ('running', 'audit'), 'ACTION')
     _, token = verify(identity, 'running', started)
     if phase == 'running':
@@ -249,19 +355,44 @@ def run(phase, identity, started):
     hits = sum(1 for line in lines if token.encode('ascii') in line or sensitive.search(line))
     return dict(diff=changes, tmpEntries=entries, logLines=len(lines), logHits=hits)
 
-try:
-    payload = run(*sys.argv[1:])
-    print(json.dumps(dict(ok=True, **payload), separators=(',', ':')))
-except Blocked as failure:
-    print(json.dumps(dict(ok=False, issue=failure.args[0]), separators=(',', ':')))
-    sys.exit(1)
-except Exception:
-    print('{"ok":false,"issue":"REMOTE_CHECK_FAILED"}')
-    sys.exit(1)
+output(run, *sys.argv[1:])
 `;
 
 function parse(raw) {
   try { return JSON.parse(raw); } catch { return null; }
+}
+
+function dumpDevice(value) {
+  const { type, major, minor, isChar1_3 } = value ?? {};
+  const device = type === 'CHARACTER' || type === 'BLOCK';
+  need((deviceTypes.has(type) || type === unavailable)
+    && (device ? [major, minor].every((n) => Number.isSafeInteger(n) && n >= 0) : major === unavailable && minor === unavailable)
+    && isChar1_3 === (type === 'SYMLINK' || type === unavailable ? unavailable : type === 'CHARACTER' && major === 1 && minor === 3),
+  'AZURE_DUMP_RECEIPT');
+  return { type, major, minor, isChar1_3 };
+}
+
+function dumpReceipt(receipt, id, started) {
+  const { pid, coreSoft, coreHard, dumpable, corePattern, suidDumpable, declaredCoreLimit, corePatternRaw, corePatternIsDevNull,
+    coreUsesPid, hostDevNull, processDevNull } = receipt ?? {};
+  need(receipt?.id === id && receipt.started === started && receipt.image === image && Number.isSafeInteger(pid) && pid > 0
+    && [coreSoft, coreHard].every((limit) => typeof limit === 'string' && coreLimitPattern.test(limit))
+    && [0, 1, 2, unavailable].includes(dumpable) && dumpPatternKinds.has(corePattern) && [0, 1, 2].includes(suidDumpable)
+    && typeof corePatternRaw === 'string' && corePatternIsDevNull === (corePatternRaw === '/dev/null')
+    && (corePatternRaw.startsWith('|') ? corePattern.startsWith('PIPE_')
+      : corePattern === (corePatternRaw.startsWith('/') ? 'FILE_ABSOLUTE' : corePatternRaw ? 'FILE_RELATIVE' : 'EMPTY'))
+    && [0, 1, unavailable].includes(coreUsesPid), 'AZURE_DUMP_RECEIPT');
+  const { state, soft, hard } = declaredCoreLimit ?? {};
+  const dockerLimit = (limit) => typeof limit === 'string' && /^(?:-1|0|[1-9]\d{0,18})$/u.test(limit)
+    && BigInt(limit) < (1n << 63n);
+  const measured = state === 'ZERO' || state === 'NONZERO';
+  need(measured ? dockerLimit(soft) && dockerLimit(hard) && (hard === '-1' || (soft !== '-1' && BigInt(soft) <= BigInt(hard)))
+      && (state === 'ZERO') === (soft === '0' && hard === '0')
+    : ['NOT_FOUND', 'MALFORMED', unavailable].includes(state) && soft === unavailable && hard === unavailable, 'AZURE_DUMP_RECEIPT');
+  const effectiveCoreLimitZero = coreSoft !== '0' || coreHard !== '0' || state === 'NONZERO' || state === 'NOT_FOUND'
+    ? false : state === 'ZERO' ? true : unavailable;
+  return { pid, coreSoft, coreHard, dumpable, corePattern, suidDumpable, declaredCoreLimit: { state, soft, hard }, effectiveCoreLimitZero,
+    corePatternRaw, corePatternIsDevNull, coreUsesPid, hostDevNull: dumpDevice(hostDevNull), processDevNull: dumpDevice(processDevNull) };
 }
 
 export function createAzureContainerController({ id, started: baseline, remote, getTunnel, assertTunnel, proveTunnel, record }) {
@@ -385,13 +516,10 @@ export function createAzureContainerController({ id, started: baseline, remote, 
     readDumpLimits() {
       return exclusive(async () => {
         need(state === 'running', 'AZURE_DUMP_NOT_RUNNING');
-        const receipt = await remote('dump-limits', id, started);
-        const { pid, coreSoft, coreHard, dumpable, corePattern, suidDumpable } = receipt ?? {};
-        need(ownedReceipt(receipt) && Number.isSafeInteger(pid) && pid > 0
-          && [coreSoft, coreHard].every((limit) => typeof limit === 'string' && coreLimitPattern.test(limit))
-          && [0, 1, 2, 'UNAVAILABLE'].includes(dumpable) && dumpPatternKinds.has(corePattern)
-          && [0, 1, 2].includes(suidDumpable), 'AZURE_DUMP_RECEIPT');
-        return { pid, coreSoft, coreHard, dumpable, corePattern, suidDumpable };
+        const result = dumpReceipt(await remote('dump-limits', id, started), id, started);
+        // The lifecycle caller records this summary; raw host policy belongs to the independent audit only.
+        delete result.corePatternRaw;
+        return result;
       });
     },
     cleanup() {
@@ -444,24 +572,27 @@ export async function proveAzureTunnel({ inferenceToken, assertTunnel, request, 
   return transportErrors;
 }
 
-export async function initAzure(repo, own, record, markSecret, { preflightOnly = false } = {}) {
+async function azureConnection(repo, record, { runPowerShell = ps, runCommand = command } = {}) {
   const helper = win32.join(repo, 'scripts/windows/get-walker-azure-ssh.ps1');
-  const local = await ps(`$c = & ${psQuote(helper)} -UserName 'azureuser'; $c | ConvertTo-Json -Compress -Depth 4`, repo);
+  const local = await runPowerShell(`$c = & ${psQuote(helper)} -UserName 'azureuser'; $c | ConvertTo-Json -Compress -Depth 4`, repo);
   const connection = parse(local.output);
   const options = connection?.Options;
+  const fixedOptions = ['-o', 'Port=22', '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'StrictHostKeyChecking=yes',
+    '-o', 'HostKeyAlgorithms=ssh-ed25519', '-o', 'HostKeyAlias=20.247.49.90', '-o', 'UserKnownHostsFile=~/.ssh/known_hosts',
+    '-o', 'GlobalKnownHostsFile=none', '-o', 'UpdateHostKeys=no', '-o', 'ConnectTimeout=10', '-o', 'ConnectionAttempts=1'];
   need(local.code === 0 && connection?.Address === '100.105.79.96' && connection.Target === peer &&
     typeof connection.Ssh === 'string' && win32.isAbsolute(connection.Ssh) && win32.basename(connection.Ssh).toLowerCase() === 'ssh.exe' &&
-    Array.isArray(options) && ['StrictHostKeyChecking=yes', 'HostKeyAlgorithms=ssh-ed25519', 'IdentitiesOnly=yes',
-      'UserKnownHostsFile=~/.ssh/known_hosts', 'GlobalKnownHostsFile=none', 'HostKeyAlias=20.247.49.90', 'UpdateHostKeys=no',
-      'BatchMode=yes'].every((setting) => options.includes(setting)), 'AZURE_SSH_PIN');
+    Array.isArray(options) && options.length === 4 + fixedOptions.length && options[0] === '-F' && options[1] === 'none'
+    && options[2] === '-i' && typeof options[3] === 'string' && win32.isAbsolute(options[3])
+    && win32.basename(options[3]) === 'yixun_azure_ed25519' && fixedOptions.every((option, i) => option === options[i + 4]), 'AZURE_SSH_PIN');
   record('azure-ssh', { target: '100.105.79.96:22', strictEd25519: true, publicFallback: false });
 
   const remote = async (phase, id, started) => {
     need(phases.has(phase) && (phase === 'before' || (validId(id) && validStamp(started))), 'AZURE_COMMAND_INPUT');
     // OpenSSH joins remote arguments into a shell command. One fixed command plus restricted identifiers avoids ambiguous Win32 quoting.
     const remoteCommand = `python3 -I -B - ${phase} ${phase === 'before' ? "'' ''" : `${id} ${started}`}`;
-    const result = await command(connection.Ssh, [...options, '-T', peer, remoteCommand],
-      { cwd: repo, input: remoteProgram, timeout: 40_000 });
+    const result = await runCommand(connection.Ssh, [...options, '-T', peer, remoteCommand],
+      { cwd: repo, input: phase === 'dump-limits' ? dumpOnlyProgram : remoteProgram, timeout: 40_000 });
     const receipt = parse(result.output);
     if (result.code !== 0 || receipt?.ok !== true) {
       const reason = result.code === 1 && /^[A-Z_]{1,64}$/u.test(receipt?.issue ?? '') ? receipt.issue : 'SSH_OR_RECEIPT';
@@ -470,7 +601,17 @@ export async function initAzure(repo, own, record, markSecret, { preflightOnly =
     }
     return receipt;
   };
+  return { connection, options, remote };
+}
 
+export async function readAzureDumpLimits(repo, { id, started }, record = () => {}, transport) {
+  need(validId(id) && validStamp(started), 'AZURE_COMMAND_INPUT');
+  const { remote } = await azureConnection(repo, record, transport);
+  return { id, image, started, ...dumpReceipt(await remote('dump-limits', id, started), id, started) };
+}
+
+export async function initAzure(repo, own, record, markSecret, { preflightOnly = false } = {}) {
+  const { connection, options, remote } = await azureConnection(repo, record);
   const before = await remote('before');
   need(validId(before.id) && validStamp(before.started) && typeof before.token === 'string' && tokenPattern.test(before.token) && before.assets === 5,
     'AZURE_BASELINE_RECEIPT');

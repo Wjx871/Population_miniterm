@@ -17,6 +17,8 @@ docker compose -f docker-compose.yml up -d --pull never --no-build
 docker inspect --format '{{.Image}}' yixun-face-auth-p2-c
 ```
 
+`ulimits.core` 将容器进程的 core 软、硬限额均设为 `0`（`0:0`）。修改 Compose 不会改变已存在容器，普通 stop/start 不会应用新限额；须另获批准后按新定义停机重建。验收时同时核对 Docker 的 `HostConfig.Ulimits` 与实际运行 PID 的 `/proc/<pid>/limits`，并检查宿主转储策略。Linux 的 `kernel.core_pattern` 如为管道，内核会忽略 `RLIMIT_CORE`；仅凭容器限额不能证明不会转储。重建、只读取证及回滚顺序见 [R08-C 实机准入 SOP](../../../../doc/course/face-auth/r08-c-dump-hardening-plan.md)。
+
 端口只绑定云端宿主的 `127.0.0.1:8870`。以下为 walker 个人 Windows 接入示例，从仓库根运行。辅助脚本默认选 Tailscale 私网，复用已核验的 Ed25519 主机记录并保持严格校验；获准时可按 [P2-OPS.1 接入手册](../../../../doc/course/face-auth/p2-d4-diagnostics-sop.md#walker-个人-windows-接入p2-ops1) 显式回退至公网。探针同分析服务一样需要令牌；无令牌返回 401 可核实隧道连通，授权 /health 和 /ready 实测在云端读取本地 0600 凭证完成。结束隧道后不保留本地监听。
 
 ```powershell
