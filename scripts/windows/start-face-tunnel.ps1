@@ -46,7 +46,10 @@ try {
         'CLIENT_BUSY' { 'Another start or stop operation is still running.' }
         'PROCESS_UNVERIFIABLE' { 'The recorded PID could not be safely identified.' }
         'PID_FORMAT' { 'The protected tunnel PID record is malformed; inspect it before retrying.' }
+        'UNSAFE_PATH' { 'A tunnel path has an unexpected file type or is a reparse point; use the original project paths.' }
         'PRIVATE_FILE_ACL' { 'A tunnel file does not have the required current-user-only permissions.' }
+        'PRIVATE_FILE_FORMAT' { 'A protected tunnel file exceeds the maximum size; inspect it without sharing its contents.' }
+        'RUNTIME_FILE_FORMAT' { 'The protected runtime file did not match the current tunnel settings; stop and retry the tunnel.' }
         'LOCAL_KEYS_FORMAT' { 'The local face key file is malformed; restore the original keys without regenerating them.' }
         'LOCAL_KEYS_CONFLICT' { 'The configured face keys do not match tmp\face-auth-local-keys.env. Restore the original matching configuration.' }
         'EXPLICIT_KEYS_FORMAT' { 'The configured face key version or material is invalid. Restore the original settings.' }

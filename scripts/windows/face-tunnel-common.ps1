@@ -50,7 +50,13 @@ function Get-FaceUserSid {
 function Assert-FacePrivateFile([string]$Path) {
     Assert-FacePlainPath $Path
     $sid = Get-FaceUserSid
-    $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+    # A BAT-launched Windows PowerShell can inherit PowerShell 7's PSModulePath.
+    # Read the same file ACL without auto-loading the other edition's Security module.
+    $acl = if ($PSVersionTable.PSEdition -eq 'Desktop') {
+        [IO.File]::GetAccessControl($Path)
+    } else {
+        [IO.FileSystemAclExtensions]::GetAccessControl([IO.FileInfo]::new($Path))
+    }
     $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
     if (!$acl.AreAccessRulesProtected -or $acl.GetOwner([Security.Principal.SecurityIdentifier]) -ne $sid -or
         $rules.Count -ne 1 -or $rules[0].IdentityReference -ne $sid -or

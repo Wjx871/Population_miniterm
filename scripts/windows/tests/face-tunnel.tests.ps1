@@ -272,6 +272,160 @@ try {
             (Test-Path -LiteralPath $paths.KnownHosts)) 'Persistent credentials were removed.'
     }
 
+
+    Test-Case 'real Windows BAT succeeds with an inherited PS7 module path or diagnoses unsafe-path fallback' {
+        $project = Join-Path $root 'BAT launch fixture'
+        $windows = Join-Path $project 'scripts\windows'
+        $bin = Join-Path $project 'bin'
+        $fixture = Get-FacePaths $project
+        $null = [IO.Directory]::CreateDirectory($windows)
+        $null = [IO.Directory]::CreateDirectory($bin)
+        $null = [IO.Directory]::CreateDirectory($fixture.Creds)
+        $source = Join-Path $PSScriptRoot '..'
+        foreach ($name in @('start_backend.bat', 'start-face-tunnel.ps1', 'face-tunnel-common.ps1')) {
+            Copy-Item -LiteralPath (Join-Path $source $name) -Destination (Join-Path $windows $name)
+        }
+        [IO.File]::WriteAllText($fixture.Identity, 'synthetic fixture; do not run SSH')
+        [IO.File]::WriteAllText($fixture.KnownHosts, $pin)
+
+        # Replace only network/SSH, Java and backend health outside the launcher.
+        # The copied scripts still use the real mutex, private file ACL and -LaunchBackend code.
+        $fakeTunnel = @'
+function Get-FaceStateProcess {
+    [pscustomobject]@{ Process = [Diagnostics.Process]::GetCurrentProcess(); HostIp = '100.105.79.96' }
+}
+function Get-FacePortListeners {
+    [pscustomobject]@{ LocalAddress = '127.0.0.1'; OwningProcess = $PID }
+}
+function Get-FaceRemoteToken { return 'c' * 64 }
+function Test-FaceHttpStatus($Client, $Process, [string]$Route, [string]$Status, [string]$Token) {
+    return ($Token -ceq ('c' * 64)) -and
+        (($Route -ceq 'health' -and $Status -ceq 'UP') -or ($Route -ceq 'ready' -and $Status -ceq 'READY'))
+}
+'@
+        [IO.File]::AppendAllText((Join-Path $windows 'face-tunnel-common.ps1'), [Environment]::NewLine + $fakeTunnel)
+        [IO.File]::WriteAllText((Join-Path $windows 'check_backend_health.ps1'), 'exit 2')
+        [IO.File]::WriteAllText((Join-Path $bin 'java.cmd'), @'
+@echo off
+echo openjdk version "17.0.0" 1>&2
+'@)
+        [IO.File]::WriteAllText((Join-Path $project 'mvnw.cmd'), @'
+@echo off
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0maven-fixture.ps1" %*
+exit /b %errorlevel%
+'@)
+        [IO.File]::WriteAllText((Join-Path $project 'maven-fixture.ps1'), @'
+$ErrorActionPreference = 'Stop'
+$enabled = $env:YIXUN_FACE_FIXTURE_MODE -ceq 'ready'
+$expected = @{
+    FACE_AUTH_ENABLED = $enabled.ToString().ToLowerInvariant()
+    FACE_AUTH_SERVICE_AVAILABLE = $enabled.ToString().ToLowerInvariant()
+    FACE_TEMPLATE_KEY_VERSION = 'fixture-v1'
+    FACE_TEMPLATE_MASTER_KEY = 'aB' * 32
+    FACE_RATE_LIMIT_KEY = ('A' * 42) + 'E'
+    DB_URL = 'jdbc:mysql://127.0.0.1:3307/face_fixture?useUnicode=true&serverTimezone=Asia/Shanghai'
+}
+if ($enabled) {
+    $expected.FACE_INTERNAL_TOKEN = 'c' * 64
+    $expected.FACE_INFERENCE_BASE_URL = 'http://127.0.0.1:18870'
+    $expected.FACE_MODEL_BUNDLE_VERSION = 'r02-bundle-v1'
+    $expected.FACE_PREPROCESS_VERSION = 'r02-bgr112-sface-minifas80-v1'
+    $expected.FACE_POLICY_VERSION = 'r02-policy-v1'
+} else {
+    foreach ($name in @('FACE_INTERNAL_TOKEN', 'FACE_INFERENCE_BASE_URL', 'FACE_MODEL_BUNDLE_VERSION',
+        'FACE_PREPROCESS_VERSION', 'FACE_POLICY_VERSION')) { $expected[$name] = $null }
+}
+foreach ($name in $expected.Keys) {
+    if ([Environment]::GetEnvironmentVariable($name, 'Process') -cne $expected[$name]) {
+        Write-Output "[fixture] unexpected environment: $name"
+        exit 22
+    }
+}
+if ($args.Count -ne 2 -or $args[0] -cne 'spring-boot:run' -or
+    $args[1] -cne '-Dspring-boot.run.jvmArguments=-Djdk.httpclient.disableRetryConnect=true') { exit 23 }
+if ($enabled -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'tmp\face-auth-runtime.env'))) { exit 24 }
+Write-Output '[fixture] backend arguments and environment verified'
+'@)
+        [IO.File]::WriteAllLines((Join-Path $project 'start.local.env'), [string[]]@(
+            'DB_URL=jdbc:mysql://127.0.0.1:3307/face_fixture?useUnicode=true&serverTimezone=Asia/Shanghai'
+            'DB_USERNAME=face_fixture'
+            'DB_PASSWORD=fixture-only'
+            'FACE_TEMPLATE_KEY_VERSION=fixture-v1'
+            ('FACE_TEMPLATE_MASTER_KEY=' + ('aB' * 32))
+            ('FACE_RATE_LIMIT_KEY=' + ('A' * 42) + 'E')
+        ))
+        $sys = [Environment]::GetFolderPath('System')
+        $classicModules = Join-Path $sys 'WindowsPowerShell\v1.0\Modules'
+        $pwsh = Get-Command pwsh.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        $modernModules = if ($pwsh) { Join-Path (Split-Path -Parent $pwsh.Source) 'Modules' }
+        if (!$modernModules -or !(Test-Path -LiteralPath (Join-Path $modernModules 'Microsoft.PowerShell.Security'))) {
+            # On a Windows PowerShell-only machine, make the same autoload failure deterministic.
+            $modernModules = Join-Path $project 'foreign modules'
+            $poison = Join-Path $modernModules 'Microsoft.PowerShell.Security'
+            $null = [IO.Directory]::CreateDirectory($poison)
+            [IO.File]::WriteAllText((Join-Path $poison 'Microsoft.PowerShell.Security.psm1'),
+                "throw 'Fixture security module cannot load in Windows PowerShell.'" + [Environment]::NewLine +
+                "function Get-Acl { throw 'Unexpected fixture command call.' }" + [Environment]::NewLine +
+                'Export-ModuleMember -Function Get-Acl')
+        }
+        $usedPorts = @(Get-NetTCPConnection -State Listen | Select-Object -ExpandProperty LocalPort)
+        $freePort = 52000..52100 | Where-Object { $_ -notin $usedPorts } | Select-Object -First 1
+        Assert-Case ($null -ne $freePort) 'No free loopback fixture port.'
+
+        foreach ($mode in @('ready', 'unsafe')) {
+            if ($mode -ceq 'unsafe') {
+                # Wrong filesystem type at the protected handoff: fail before any token lookup.
+                Assert-Case (!(Test-Path -LiteralPath $fixture.Runtime)) 'Ready run left its private handoff behind.'
+                $null = [IO.Directory]::CreateDirectory($fixture.Runtime)
+            }
+            $start = [Diagnostics.ProcessStartInfo]::new()
+            $start.FileName = Join-Path $sys 'cmd.exe'
+            $start.Arguments = '/d /s /c ""' + (Join-Path $windows 'start_backend.bat') + '""'
+            $start.WorkingDirectory = $project
+            $start.UseShellExecute = $false
+            $start.CreateNoWindow = $true
+            $start.RedirectStandardInput = $true
+            $start.RedirectStandardOutput = $true
+            $start.RedirectStandardError = $true
+            foreach ($name in @($start.EnvironmentVariables.Keys)) {
+                if ($name -match '^(FACE_|SPRING[_.]|DB_|JWT_|SERVER_|JAVA_TOOL_OPTIONS$|JDK_JAVA_OPTIONS$|_JAVA_OPTIONS$|MAVEN_OPTS$|MAVEN_ARGS$)') {
+                    $start.EnvironmentVariables.Remove($name)
+                }
+            }
+            $start.EnvironmentVariables['PATH'] = "$bin;$sys;$env:SystemRoot;$sys\WindowsPowerShell\v1.0"
+            $start.EnvironmentVariables['PATHEXT'] = '.COM;.EXE;.BAT;.CMD'
+            $start.EnvironmentVariables['PSModulePath'] = "$modernModules;$classicModules"
+            $start.EnvironmentVariables['SERVER_PORT'] = [string]$freePort
+            $start.EnvironmentVariables['YIXUN_FACE_FIXTURE_MODE'] = $mode
+            $start.EnvironmentVariables['FACE_AUTH_ENABLED'] = 'true'
+            $start.EnvironmentVariables['FACE_INTERNAL_TOKEN'] = 'd' * 64
+            $running = [Diagnostics.Process]::Start($start)
+            try {
+                $running.StandardInput.Close()
+                $stdout = $running.StandardOutput.ReadToEndAsync()
+                $stderr = $running.StandardError.ReadToEndAsync()
+                Assert-Case ($running.WaitForExit(40000)) 'BAT fixture exceeded its time limit.'
+                Assert-Case ($stdout.Wait(3000) -and $stderr.Wait(3000)) 'BAT fixture output did not close.'
+                $output = $stdout.Result + $stderr.Result
+                $markers = @($output -split '\r?\n' | Where-Object { $_ -match '^\[(?:face-tunnel|fixture)\] ' })
+                Assert-Case ($running.ExitCode -eq 0 -and
+                    $output.Contains('[fixture] backend arguments and environment verified')) (
+                    "BAT fixture $mode failed (exit $($running.ExitCode)): " + ($markers -join ' | '))
+                Assert-Case (!$output.Contains('Windows could not prepare the tunnel')) 'BAT used generic degradation.'
+                Assert-Case (!$output.Contains('c' * 64) -and !$output.Contains('d' * 64)) 'BAT printed a fixture token.'
+                if ($mode -ceq 'ready') {
+                    Assert-Case ($output.Contains('Face inference ready at http://127.0.0.1:18870.')) 'BAT did not enable face.'
+                } else {
+                    Assert-Case ($output.Contains('FACE_AUTH_ENABLED=false FACE_AUTH_SERVICE_AVAILABLE=false') -and
+                        $output -match '(?i)\[face-tunnel\][^\r\n]*(unsafe|reparse)') 'BAT did not diagnose the unsafe path.'
+                }
+            } finally {
+                if (!$running.HasExited) { $running.Kill(); $null = $running.WaitForExit(3000) }
+                $running.Dispose()
+            }
+        }
+    }
+
     Write-Host "[face-tunnel-tests] $script:passed passed"
 } finally {
     $env:DB_URL = $oldDb
