@@ -26,7 +26,11 @@ FORWARD = "127.0.0.1:18870:127.0.0.1:8870"
 HOSTS = {"100.105.79.96", "20.247.49.90"}
 ACCOUNT = "yixun-face-tunnel"
 ENV = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"}
-LOCAL_KEY_NAMES = ("FACE_TEMPLATE_MASTER_KEY", "FACE_RATE_LIMIT_KEY")
+TEMPLATE_VERSION = "FACE_TEMPLATE_KEY_VERSION"
+TEMPLATE_KEY = "FACE_TEMPLATE_MASTER_KEY"
+RATE_LIMIT_KEY = "FACE_RATE_LIMIT_KEY"
+LOCAL_KEY_NAMES = (TEMPLATE_KEY, RATE_LIMIT_KEY)
+LOCAL_KEY_FIELDS = (TEMPLATE_VERSION, *LOCAL_KEY_NAMES)
 DISABLED = {"FACE_AUTH_ENABLED": "false", "FACE_AUTH_SERVICE_AVAILABLE": "false"}
 
 
@@ -82,31 +86,66 @@ def as_env(values):
     return "".join(f"{key}={value}\n" for key, value in values.items()).encode("ascii")
 
 
-def local_keys(path):
-    if not path.exists() and not path.is_symlink():
-        keys = {key: base64.b64encode(secrets.token_bytes(32)).decode("ascii")
-                for key in LOCAL_KEY_NAMES}
-        write_atomic(path, as_env({**keys, "FACE_TEMPLATE_KEY_VERSION": "v1"}), keep_existing=True)
-    expected = {*LOCAL_KEY_NAMES, "FACE_TEMPLATE_KEY_VERSION"}
+def key_material(name, value):
+    if name == TEMPLATE_VERSION:
+        if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}", value):
+            return value
+    elif name == TEMPLATE_KEY and re.fullmatch(r"[0-9a-fA-F]{64}", value):
+        return bytes.fromhex(value)
+    elif re.fullmatch(r"[A-Za-z0-9+/]{43}=?", value):
+        return base64.b64decode(value if value.endswith("=") else value + "=", validate=True)
+    raise ValueError()
+
+
+def checked_keys(values):
+    material = {name: key_material(name, value) for name, value in values.items()}
+    if TEMPLATE_KEY in material and material[TEMPLATE_KEY] == material.get(RATE_LIMIT_KEY):
+        raise ValueError()
+    return material
+
+
+def read_local_keys(path):
     values = {}
     try:
         for line in read_file(path, 512).decode("ascii").splitlines():
             key, value = line.split("=", 1)
-            if key not in expected or key in values:
+            if key not in LOCAL_KEY_FIELDS or key in values:
                 raise ValueError()
             values[key] = value
-        if set(values) != expected or values["FACE_TEMPLATE_KEY_VERSION"] != "v1":
+        if len(values) != len(LOCAL_KEY_FIELDS):
             raise ValueError()
-        for key in LOCAL_KEY_NAMES:
-            if not re.fullmatch(r"[A-Za-z0-9+/]{43}=", values[key]):
-                raise ValueError()
-            if len(base64.b64decode(values[key], validate=True)) != 32:
-                raise ValueError()
-        if values[LOCAL_KEY_NAMES[0]] == values[LOCAL_KEY_NAMES[1]]:
-            raise ValueError()
-    except (ValueError, binascii.Error):
-        raise Disabled("本地人脸密钥格式无效；原文件已保留。") from None
-    return values
+        return values, checked_keys(values)
+    except ValueError:
+        raise Disabled("本地人脸密钥文件无效；请从备份恢复原密钥文件。") from None
+
+
+def local_keys(path, env):
+    supplied = {name: env[name] for name in LOCAL_KEY_FIELDS if name in env}
+    try:
+        values, material = read_local_keys(path)
+    except FileNotFoundError:
+        values = material = None
+    try:
+        supplied_material = checked_keys(supplied)
+    except ValueError:
+        raise Disabled("环境中的人脸密钥无效；请核对 .env.local 或恢复原环境配置。") from None
+    if values is not None:
+        if any(material[name] != value for name, value in supplied_material.items()):
+            raise Disabled("环境中的人脸密钥与本地文件不一致；请核对现有库原用的密钥配置。")
+        return values
+    if supplied:
+        if len(supplied) != len(LOCAL_KEY_FIELDS):
+            raise Disabled("环境中的人脸密钥配置不完整；请恢复原密钥文件或补齐原用的三项配置。")
+        return supplied
+    if env.get("FACE_TEMPLATE_PREVIOUS_KEYS"):
+        raise Disabled("只找到人脸历史密钥；请恢复原用的当前密钥配置，不能自动生成。")
+    if env.get("FACE_AUTH_LOCAL_DB_FRESH") != "true":
+        raise Disabled("未找到人脸密钥；请恢复原密钥文件或原环境配置。"
+                       "仅确认是全新隔离库时才可设置 FACE_AUTH_LOCAL_DB_FRESH=true。")
+    generated = {name: base64.b64encode(secrets.token_bytes(32)).decode("ascii")
+                 for name in LOCAL_KEY_NAMES}
+    write_atomic(path, as_env({**generated, TEMPLATE_VERSION: "v1"}), keep_existing=True)
+    return read_local_keys(path)[0]
 
 
 def project_database(env):
@@ -362,8 +401,10 @@ class Tunnel:
         try:
             if not project_database(os.environ):
                 raise Disabled("无法确认后端使用本项目回环 MySQL，本次不启用人脸认证。")
-            values.update(local_keys(self.keyfile))
+            keys = local_keys(self.keyfile, os.environ)
             token = self.enable()
+            # Parent values, including FACE_TEMPLATE_PREVIOUS_KEYS, are already inherited.
+            values.update({name: key for name, key in keys.items() if name not in os.environ})
             values.update({
                 "FACE_AUTH_ENABLED": "true",
                 "FACE_AUTH_SERVICE_AVAILABLE": "true",

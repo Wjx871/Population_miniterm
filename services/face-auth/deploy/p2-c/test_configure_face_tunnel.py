@@ -4,12 +4,15 @@ import base64
 from contextlib import redirect_stdout
 import importlib.util
 import io
+import os
 from pathlib import Path
+import stat
 import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 SPEC = importlib.util.spec_from_file_location(
     "configure_face_tunnel", Path(__file__).with_name("configure-face-tunnel.py"),
@@ -51,6 +54,8 @@ SYNTAX = "/usr/sbin/sshd", "-t"
 EVALUATE = "/usr/sbin/sshd", "-T", "-C", "user=yixun-face-tunnel,host=localhost,addr=127.0.0.1"
 RELOAD = "/bin/systemctl", "reload", "ssh"
 TOKEN = b"f" * 64
+AZURE_UID, AZURE_GID = 1000, 1001
+NATIVE_NOFOLLOW = hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_NONBLOCK")
 
 
 def public_key(fill):
@@ -79,6 +84,38 @@ class ConfiguratorTests(unittest.TestCase):
         self.enterContext(patch.object(face, "ownership_is_safe", return_value=True))
         self.file_permissions = self.enterContext(patch.object(face, "update_metadata"))
         self.dir_permissions = self.enterContext(patch.object(face, "set_directory_permissions"))
+
+        self.getpwnam = Mock(return_value=SimpleNamespace(pw_uid=AZURE_UID, pw_gid=AZURE_GID))
+        self.enterContext(patch.dict(sys.modules, pwd=SimpleNamespace(getpwnam=self.getpwnam)))
+        self.runtime_descriptor = None
+        self.runtime_opens = []
+        self.runtime_metadata = dict(st_uid=AZURE_UID, st_gid=AZURE_GID, st_mode=stat.S_IFREG | 0o600)
+        self.open_error = None
+        self.original_open, self.original_fstat = os.open, os.fstat
+        # Exercise real file-descriptor I/O on Windows with synthetic POSIX metadata and flags.
+        self.synthetic_flags = 0
+        for name, flag in (("O_NOFOLLOW", 0x40000000), ("O_NONBLOCK", 0x20000000)):
+            if not hasattr(os, name):
+                self.enterContext(patch.object(os, name, flag, create=True))
+                self.synthetic_flags |= flag
+        self.enterContext(patch.object(face.os, "open", side_effect=self.open_descriptor))
+        self.enterContext(patch.object(face.os, "fstat", side_effect=self.descriptor_metadata))
+
+    def open_descriptor(self, path, flags, *args, **kwargs):
+        is_runtime = path == self.paths.runtime
+        if is_runtime:
+            self.runtime_opens.append(flags)
+            if self.open_error is not None:
+                raise self.open_error
+        desc = self.original_open(path, flags & ~self.synthetic_flags, *args, **kwargs)
+        self.runtime_descriptor = desc if is_runtime else None
+        return desc
+
+    def descriptor_metadata(self, descriptor):
+        actual = self.original_fstat(descriptor)
+        if descriptor != self.runtime_descriptor:
+            return actual
+        return SimpleNamespace(**({"st_size": actual.st_size} | self.runtime_metadata))
 
     def run_command(self, args, **kwargs):
         self.commands.append(args)
@@ -292,18 +329,92 @@ class ConfiguratorTests(unittest.TestCase):
             self.assertNotEqual(path, unrelated)
             return original_open(path, *args, **kwargs)
 
-        with patch.object(Path, "open", new=guard_open):
+        runtime_streams = []
+        original_fdopen = os.fdopen
+
+        def track_fdopen(descriptor, *args, **kwargs):
+            if descriptor == self.runtime_descriptor:
+                runtime_streams.append(descriptor)
+            return original_fdopen(descriptor, *args, **kwargs)
+
+        with patch.object(Path, "open", new=guard_open), patch.object(os, "fdopen", new=track_fdopen):
             out = self.invoke("init")
-            self.assertIn(self.paths.runtime, attempts)
+            self.assertNotIn(self.paths.runtime, attempts)
             self.assertNotIn("do-not-copy", out)
-            attempts.clear()
+            self.assertEqual(len(runtime_streams), 1)
+            self.runtime_opens.clear()
+            runtime_streams.clear()
             self.invoke("list")
             self.assertNotIn(self.paths.runtime, attempts)
+            self.assertEqual(self.runtime_opens, [os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK])
+            self.assertEqual(runtime_streams, [])
         self.assertEqual(self.paths.token.read_bytes(), TOKEN + b"\n")
+
+    def test_accepts_azureuser_private_runtime_without_changing_it(self):
+        original = self.paths.runtime.read_bytes()
+        initial = self.paths.runtime.stat()
+        original_trusted = face.trusted
+
+        def root_paths_only(path, **kwargs):
+            if path == self.paths.runtime:
+                raise face.ConfigError("Path must be root-owned.")
+            return original_trusted(path, **kwargs)
+
+        with patch.object(face, "trusted", side_effect=root_paths_only) as root_guard:
+            self.invoke("init")
+        self.assertTrue(any(call.args == (self.paths.manifest,) for call in root_guard.call_args_list))
+        self.assertEqual(self.paths.token.read_bytes(), TOKEN + b"\n")
+        self.getpwnam.assert_called_with("azureuser")
+        self.assertEqual(self.paths.runtime.read_bytes(), original)
+        final = self.paths.runtime.stat()
+        attrs = ("st_ino", "st_uid", "st_gid", "st_mode", "st_size", "st_mtime_ns", "st_ctime_ns")
+        self.assertEqual(tuple(getattr(initial, item) for item in attrs),
+                         tuple(getattr(final, item) for item in attrs))
+        self.assertEqual(self.runtime_opens, [os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK] * 2)
+
+    def test_rejects_runtime_with_foreign_identity_loose_mode_or_wrong_file_type(self):
+        for changes in ({"st_uid": 0}, {"st_uid": 1002}, {"st_gid": 0}, {"st_gid": 1002},
+                        {"st_mode": stat.S_IFREG | 0o640}, {"st_mode": stat.S_IFREG | 0o400},
+                        {"st_mode": stat.S_IFIFO | 0o600}, {"st_size": 4097}):
+            with self.subTest(metadata=changes), patch.dict(self.runtime_metadata, changes):
+                with self.assertRaisesRegex(face.ConfigError, "Face runtime environment"):
+                    self.invoke("init")
+                self.assertEqual(self.commands, [])
+                self.assertFalse(self.paths.manager.exists())
+                self.assertEqual(self.paths.config.read_bytes(), ORIGINAL_MAIN)
+
+    def test_rechecks_metadata_on_descriptor_used_to_read_token(self):
+        face.check_target(self.paths, "100.105.79.96")
+        with patch.dict(self.runtime_metadata, st_uid=1002):
+            with self.assertRaisesRegex(face.ConfigError, "Face runtime environment"):
+                face.operate(self.paths, argparse.Namespace(action="init"))
+        self.assertEqual(self.commands, [HOST])
+        self.assertFalse(self.paths.manager.exists())
+
+    def test_fails_closed_when_runtime_open_rejects_symlink(self):
+        self.open_error = OSError("stubbed symlink rejection")
+        with self.assertRaisesRegex(face.ConfigError, "without following symlinks"):
+            self.invoke("init")
+        self.assertEqual(self.runtime_opens, [os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK])
+        self.assertEqual(self.commands, [])
+        self.assertFalse(self.paths.manager.exists())
+
+    @unittest.skipUnless(NATIVE_NOFOLLOW, "POSIX O_NOFOLLOW is required for the real symlink check")
+    def test_rejects_real_runtime_symlink(self):
+        destination = self.paths.runtime.with_name("real.env")
+        self.paths.runtime.rename(destination)
+        self.paths.runtime.symlink_to(destination)
+        with self.assertRaisesRegex(face.ConfigError, "without following symlinks"):
+            self.invoke("init")
+        self.assertEqual(self.commands, [])
+        self.assertFalse(self.paths.manager.exists())
 
     def test_malformed_or_duplicate_token_never_changes_ssh_state(self):
         for value in (b"UNRELATED=abc\n",
                       b"FACE_AUTH_INTERNAL_TOKEN=do-not-print\n",
+                      b"FACE_AUTH_INTERNAL_TOKEN=" + TOKEN.upper() + b"\n",
+                      b"FACE_AUTH_INTERNAL_TOKEN=" + TOKEN[:-1] + b"\n",
+                      b"FACE_AUTH_INTERNAL_TOKEN=" + TOKEN + b"f\n",
                       b"FACE_AUTH_INTERNAL_TOKEN=" + TOKEN + b"\nFACE_AUTH_INTERNAL_TOKEN=" + TOKEN):
             with self.subTest(value=value):
                 self.paths.runtime.write_bytes(value)

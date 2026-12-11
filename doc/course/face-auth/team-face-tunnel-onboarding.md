@@ -2,6 +2,13 @@
 
 这是本地开发接入。推理服务仍绑定 Azure 主机的 `127.0.0.1:8870`，通过专用 SSH 账号转发到队友自己的 `127.0.0.1:18870`；Java、应用数据库及页面仍在各自的开发环境运行。本指南的服务器步骤需要 walker 批准后在 Azure 上另行执行，本轮仅做离线验证。不要用真实居民资料或未经批准的真人样本；账号授权不改变客户端资产、模型或样本的准入条件。
 
+## Tailscale 访问授权
+
+1. 队友在自己的设备上安装并登录 Tailscale，把实际登录账号告知 walker / Mabel。
+2. **发送邀请前**，管理人在 **Access controls** 核对该账号最终生效的权限，只允许访问 Azure 主机 `100.105.79.96` 的 TCP `22`。单条 grant 示例：`src: ["<队友 Tailscale 登录邮箱>"]`、`dst: ["100.105.79.96"]`、`ip: ["tcp:22"]`。既有规则会叠加，窄规则不能抵消宽规则；若不能确认其他端口和设备都未向该账号开放，先不发送邀请。不开公网入口，也不直接开放 `8870`。[Tailscale grants 规则合并说明](https://tailscale.com/docs/features/access-control/grants/grants-explained)
+3. 管理人在 **Machines** 只对目标 Azure 主机发单次 **Share** 邀请。队友用约定账号接受，管理人核对接收人；不要邀请队友加入整个 tailnet，也不分享其他设备、子网路由或出口节点。[Tailscale 设备共享说明](https://tailscale.com/docs/features/sharing)
+4. 队友核对客户端显示的共享地址，再测试该地址的 TCP `22`。若因地址冲突显示的不是 `100.105.79.96`，请 walker 复核，不改用公网。网络通达后还须单独完成下面的 Ed25519 公钥授权。本方案使用系统 OpenSSH 的受限账号，不启用会接管私网 TCP `22` 的 [Tailscale SSH](https://tailscale.com/docs/features/tailscale-ssh)。
+
 ## 队友首次授权
 
 1. 在仓库根目录创建专用 Ed25519 密钥。已有专用密钥就复用，不覆盖。私钥留在本机，只把 `id_ed25519.pub` 发给 walker，并告知自己的团队标识（以 ASCII 小写字母开头，其后可用小写字母、数字、下划线或连字符，最多 32 字符）。
@@ -29,15 +36,37 @@
    ssh-keygen -lf tmp/ssh-yixun-face/known_hosts -E sha256
    ```
 
-   该文件恰有一条记录，格式为 `<批准的 IP> ssh-ed25519 <主机公钥主体>`。优先使用 Tailscale `100.105.79.96`；没有私网且确需从公网接入时，须先经 walker 批准后才改成 `20.247.49.90` 的记录。启动器只使用记录里指定的地址，不会自动切到公网；公网方案也不开放推理端口。
+   本次使用一条 `100.105.79.96 ssh-ed25519 <主机公钥主体>` 记录。启动器只使用记录里指定的地址，不会自动切到公网。
 
 3. 继续使用自己的本地开发库。Windows 运行 `scripts\windows\start_all.bat` 或 `scripts\windows\start_backend.bat`，macOS 运行 `bash scripts/macos/start.sh`。原数据库配置保持原样；人脸业务需要本地开发库已具备 [后端交付指南](p2-d-backend-handoff.md) 所列迁移，启动脚本不会自行迁移。不要把本接入生成的本地模板密钥指向共享库。既有开发库中若已经有人脸模板，须保留与该库配套的原密钥再启用，不能生成一把新密钥试读。
 
-首次成功准备时，`tmp/face-auth-local-keys.env` 生成并保存本机模板密钥和限频密钥，后续启动复用。它应与本地开发库一起保管；停止隧道、重启或重新授权均不需要删除它。令牌由专用 SSH 命令获取，只在受限启动交接文件和后端进程环境中使用，不得复制到聊天、日志、`.env.local` 或团队资料。运行文件、日志、密钥文件及 SSH 凭据均在 Git 忽略目录下。
+### 首次启动时的本地密钥
+
+- **已有库或恢复的库**：保留与该库配套的 `tmp/face-auth-local-keys.env`，或继续从原来的 `.env.local`（macOS）、`start.local.env` / `.env.backend`（Windows）或进程环境注入 `FACE_TEMPLATE_KEY_VERSION`、`FACE_TEMPLATE_MASTER_KEY`、`FACE_RATE_LIMIT_KEY`；如果原库使用 `FACE_TEMPLATE_PREVIOUS_KEYS`，照原方式保留。启动器不覆盖原文件或轮换密钥。若密钥缺失、配置不完整，或文件与启动配置不一致，只关闭人脸功能；请从原保管位置恢复密钥，不要为旧模板创建新密钥。
+- **全新独立开发库**：确认库是新建的、没有从备份恢复、也没有既有模板，并已完成本地迁移后，仅在第一次启用时传 `FACE_AUTH_LOCAL_DB_FRESH=true`。启动器自动生成并持久化 `v1` 模板密钥和独立限频密钥到 `tmp/face-auth-local-keys.env`；后续直接启动，复用原值。不要把一次性确认长期写进启动配置。
+
+Windows（PowerShell）：
+
+```powershell
+try {
+    $env:FACE_AUTH_LOCAL_DB_FRESH = 'true'
+    .\scripts\windows\start_backend.bat
+} finally {
+    Remove-Item Env:FACE_AUTH_LOCAL_DB_FRESH -ErrorAction SilentlyContinue
+}
+```
+
+macOS：
+
+```bash
+FACE_AUTH_LOCAL_DB_FRESH=true bash scripts/macos/start.sh
+```
+
+本地密钥应与对应的开发库一起保管。令牌只经受限启动文件传入后端进程，不得复制到聊天、日志或开发配置。启动文件、日志和 SSH 凭据均在 Git 忽略目录下。
 
 ## walker / Mabel：待批准的一次性配置
 
-确认目标是获准的 P2-C 主机、部署与模型清单就绪、且仍保有一个已验证的管理员会话。下面命令从已复核的仓库目录在目标主机上执行。若现有 sshd 配置含来源相关的 `Match`，还须按队友实际来源核验有效限制。环境变量使用目标主机 `hostname -I` 实际拥有的批准地址，公网 NAT 地址不是主机地址核验的替代。
+确认目标是获准的 P2-C 主机、部署与模型清单就绪、且仍保有一个已验证的管理员会话。`init` 只读取现有 `azureuser` 所有、权限 `0600` 的 `.env.runtime`，不改其内容、所有权或权限。下面命令从已复核的仓库目录在目标主机上执行。若现有 sshd 配置含来源相关的 `Match`，还须按队友实际来源核验有效限制。环境变量使用目标主机 `hostname -I` 实际拥有的批准地址，公网 NAT 地址不是主机地址核验的替代。
 
 ```bash
 tool=services/face-auth/deploy/p2-c/configure-face-tunnel.py
@@ -48,7 +77,7 @@ sudo env YIXUN_FACE_EXPECTED_IP=100.105.79.96 python3 "$tool" list
 sudo env YIXUN_FACE_EXPECTED_IP=100.105.79.96 python3 "$tool" revoke --member '<团队标识>'
 ```
 
-逐人核对收到的公钥指纹；从脚本的主机公钥回执提取 Ed25519 公钥主体，生成队友使用的单行 `known_hosts`，分别提供记录和指纹。不要给队友 walker 的私钥、管理员账号或运行令牌文件。`init` 同步推理令牌且保留已有成员；`grant` 与 `revoke` 只维护指定成员的新连接权限。撤权后已有 SSH 会话或之前取得的令牌不会立即失效；若需要即时撤回，需另行批准并处理旧会话与令牌轮换。
+逐人核对收到的公钥指纹；从脚本的主机公钥回执提取 Ed25519 公钥主体，生成队友使用的单行 `known_hosts`，分别提供记录和指纹。不要给队友 walker 的私钥、管理员账号或运行令牌文件。`init` 同步推理令牌且保留已有成员；`grant` 与 `revoke` 只维护指定成员的新连接权限。离组时同时撤销 Tailscale 设备共享和该成员的 SSH 公钥授权。仅撤 SSH 公钥不会中止旧会话或使之前取得的令牌立即失效；若需要即时撤回，需另行批准并处理旧会话与令牌轮换。
 
 ## 降级与排障
 

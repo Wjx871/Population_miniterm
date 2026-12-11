@@ -25,6 +25,8 @@ MANAGED = b"yixun-face-tunnel v1\n"
 INCLUDE = f"# YIXUN_FACE_TUNNEL\nMatch all\nInclude {PROFILE}\n".encode("ascii")
 MEMBER_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 TOKEN_RE = re.compile(rb"[0-9a-f]{64}")
+RUNTIME_OWNER = "azureuser"
+RUNTIME_MAX_BYTES = 4096
 KEY_TYPE = b"ssh-ed25519"
 KEY_HEADER = struct.pack(">I", len(KEY_TYPE)) + KEY_TYPE + struct.pack(">I", 32)
 FORCED_COMMAND = f"""#!/bin/sh
@@ -237,19 +239,51 @@ def read_public_key(path):
         return parse_public_key(stream.read(4097))
 
 
+@contextmanager
+def open_runtime(path):
+    import pwd
+
+    try:
+        owner = pwd.getpwnam(RUNTIME_OWNER)
+    except KeyError:
+        raise ConfigError(f"Face runtime environment requires the {RUNTIME_OWNER} deployment account.") from None
+    if owner.pw_uid <= 0 or owner.pw_gid <= 0:
+        raise ConfigError(f"Face runtime environment requires a non-root {RUNTIME_OWNER} account and group.")
+
+    # Match the P2-C deployment guard; validate the descriptor that init will read.
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        raise ConfigError("Could not open the face runtime environment without following symlinks.") from None
+    try:
+        info = os.fstat(descriptor)
+        if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600
+                or (info.st_uid, info.st_gid) != (owner.pw_uid, owner.pw_gid)
+                or info.st_size > RUNTIME_MAX_BYTES):
+            raise ConfigError(
+                f"Face runtime environment must be a regular file owned by {RUNTIME_OWNER} and its primary group, "
+                f"with mode 0600 and at most {RUNTIME_MAX_BYTES} bytes."
+            )
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
 def read_token(path):
+    # Parse only the designated variable. Bound the read even if the open file grows.
+    with open_runtime(path) as descriptor, os.fdopen(descriptor, "rb", closefd=False) as stream:
+        data = stream.read(RUNTIME_MAX_BYTES + 1)
+    if len(data) > RUNTIME_MAX_BYTES:
+        raise ConfigError("Face runtime environment exceeds the permitted size.")
+
     token = None
-    # Read only the designated variable from the environment file; never source it.
-    with path.open("rb") as stream:
-        while line := stream.readline(65537):
-            if len(line) > 65536:
-                raise ConfigError("Face runtime environment contains an oversized line.")
-            name, separator, value = line.partition(b"=")
-            if name.strip() != b"FACE_AUTH_INTERNAL_TOKEN":
-                continue
-            if token is not None or not separator or not TOKEN_RE.fullmatch(value.strip()):
-                raise ConfigError("FACE_AUTH_INTERNAL_TOKEN must appear once as 64 lowercase hex characters.")
-            token = value.strip()
+    for line in data.split(b"\n"):
+        name, separator, value = line.partition(b"=")
+        if name.strip() != b"FACE_AUTH_INTERNAL_TOKEN":
+            continue
+        if token is not None or not separator or not TOKEN_RE.fullmatch(value.strip()):
+            raise ConfigError("FACE_AUTH_INTERNAL_TOKEN must appear once as 64 lowercase hex characters.")
+        token = value.strip()
     if token is None:
         raise ConfigError("FACE_AUTH_INTERNAL_TOKEN is missing from the face runtime environment.")
     return token
@@ -385,7 +419,8 @@ def check_target(paths, expected_ip):
         expected = ipaddress.ip_address(expected_ip)
     except ValueError:
         raise ConfigError("Set YIXUN_FACE_EXPECTED_IP to the verified target host address.") from None
-    trusted(paths.runtime)
+    with open_runtime(paths.runtime):
+        pass
     trusted(paths.manifest)
     addresses = set()
     for address in command("/bin/hostname", "-I").split():

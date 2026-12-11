@@ -25,12 +25,75 @@ function Test-Case([string]$Name, [scriptblock]$Action) {
 
 $oldDb = $env:DB_URL
 $oldSpring = $env:SPRING_DATASOURCE_URL
+$keyEnv = @('FACE_TEMPLATE_KEY_VERSION', 'FACE_TEMPLATE_MASTER_KEY', 'FACE_RATE_LIMIT_KEY',
+    'FACE_TEMPLATE_PREVIOUS_KEYS', 'FACE_AUTH_LOCAL_DB_FRESH')
+$oldKeyEnv = @{}
+foreach ($name in $keyEnv) {
+    $oldKeyEnv[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+}
+function Clear-FaceTestKeyEnv {
+    foreach ($name in $keyEnv) { [Environment]::SetEnvironmentVariable($name, [NullString]::Value, 'Process') }
+}
+Clear-FaceTestKeyEnv
 try {
     $env:DB_URL = 'jdbc:mysql://localhost:3306/population_miniterm?useUnicode=true&serverTimezone=Asia/Shanghai'
     $env:SPRING_DATASOURCE_URL = $null
 
+    Test-Case 'a loopback database without original keys needs explicit fresh-schema confirmation' {
+        function Get-FaceRemoteToken { throw 'UNEXPECTED_SSH_CALL' }
+        foreach ($marker in @($null, 'yes')) {
+            $env:FACE_AUTH_LOCAL_DB_FRESH = $marker
+            Expect-Failure 'LOCAL_KEYS_MISSING' { Initialize-FaceRuntime $paths }
+            Assert-Case (!(Test-Path -LiteralPath $paths.Keys)) 'A key file was created for an unconfirmed database.'
+        }
+        Assert-Case ((Read-FacePrivateFile $paths.Runtime) -ceq (ConvertTo-FaceEnvText $script:FaceDisabled)) 'Password-only state lost.'
+
+        $env:FACE_AUTH_LOCAL_DB_FRESH = 'true'
+        $env:SPRING_DATASOURCE_URL = 'jdbc:mysql://192.0.2.1/shared'
+        Expect-Failure 'DATABASE_NOT_LOCAL' { Initialize-FaceRuntime $paths }
+        Assert-Case (!(Test-Path -LiteralPath $paths.Keys)) 'A key file was created for a nonlocal database.'
+        $env:SPRING_DATASOURCE_URL = $null
+        $env:FACE_AUTH_LOCAL_DB_FRESH = $null
+    }
+
+    Test-Case 'original complete Java-compatible keys and previous keys remain as supplied without creating a file' {
+        $env:FACE_TEMPLATE_KEY_VERSION = 'Old.2026:12-R2'
+        $env:FACE_TEMPLATE_MASTER_KEY = 'aB' * 32
+        $env:FACE_RATE_LIMIT_KEY = ('A' * 42) + 'E'
+        $env:FACE_TEMPLATE_PREVIOUS_KEYS = 'Old.2026:11=' + ('12' * 32)
+        $previous = $env:FACE_TEMPLATE_PREVIOUS_KEYS
+        $keys = Get-FaceLocalKeys $paths
+        Assert-Case ($keys.Count -eq 3 -and $keys.FACE_TEMPLATE_KEY_VERSION -ceq $env:FACE_TEMPLATE_KEY_VERSION -and
+            $keys.FACE_TEMPLATE_MASTER_KEY -ceq $env:FACE_TEMPLATE_MASTER_KEY -and
+            $keys.FACE_RATE_LIMIT_KEY -ceq $env:FACE_RATE_LIMIT_KEY) 'Original settings were changed.'
+        Assert-Case ($env:FACE_TEMPLATE_PREVIOUS_KEYS -ceq $previous) 'Previous keys were changed.'
+        Assert-Case (!(Test-Path -LiteralPath $paths.Keys)) 'Explicit keys were duplicated in a local key file.'
+        Clear-FaceTestKeyEnv
+    }
+
+    Test-Case 'invalid, partial or previous-only explicit settings fail closed even when fresh was requested' {
+        $env:FACE_AUTH_LOCAL_DB_FRESH = 'true'
+        $env:FACE_TEMPLATE_PREVIOUS_KEYS = 'v1=' + ('12' * 32)
+        Expect-Failure 'EXPLICIT_KEYS_INCOMPLETE' { Initialize-FaceRuntime $paths }
+        Assert-Case ($env:FACE_TEMPLATE_PREVIOUS_KEYS -ceq ('v1=' + ('12' * 32))) 'Previous keys were changed.'
+        $env:FACE_TEMPLATE_KEY_VERSION = 'v2-current'
+        Expect-Failure 'EXPLICIT_KEYS_INCOMPLETE' { Initialize-FaceRuntime $paths }
+        $env:FACE_TEMPLATE_MASTER_KEY = 'aB' * 32
+        $env:FACE_RATE_LIMIT_KEY = 'ab' * 32
+        Expect-Failure 'EXPLICIT_KEYS_FORMAT' { Initialize-FaceRuntime $paths }
+        $env:FACE_RATE_LIMIT_KEY = ('A' * 42) + 'E='
+        $env:FACE_TEMPLATE_KEY_VERSION = 'bad version'
+        Expect-Failure 'EXPLICIT_KEYS_FORMAT' { Initialize-FaceRuntime $paths }
+        Assert-Case (!(Test-Path -LiteralPath $paths.Keys)) 'Invalid settings triggered key generation.'
+        Assert-Case ((Read-FacePrivateFile $paths.Runtime) -ceq (ConvertTo-FaceEnvText $script:FaceDisabled)) 'Disabled state lost.'
+        Clear-FaceTestKeyEnv
+    }
+
     Test-Case 'first generation is private and subsequent starts preserve both independent 32-byte keys' {
+        $env:FACE_AUTH_LOCAL_DB_FRESH = 'true'
         $first = Use-FaceLock $paths { Get-FaceLocalKeys $paths }
+        $keyFileHash = (Get-FileHash -LiteralPath $paths.Keys).Hash
+        $env:FACE_AUTH_LOCAL_DB_FRESH = $null
         $second = Use-FaceLock $paths { Get-FaceLocalKeys $paths }
         Assert-FacePrivateFile $paths.Keys
         Assert-Case ($first.FACE_TEMPLATE_KEY_VERSION -ceq 'v1') 'Wrong key version.'
@@ -38,9 +101,48 @@ try {
         Assert-Case ([Convert]::FromBase64String($first.FACE_RATE_LIMIT_KEY).Length -eq 32) 'Wrong rate key length.'
         Assert-Case ($first.FACE_TEMPLATE_MASTER_KEY -cne $first.FACE_RATE_LIMIT_KEY) 'Keys are not independent.'
         Assert-Case ((ConvertTo-FaceEnvText $first) -ceq (ConvertTo-FaceEnvText $second)) 'Kept keys changed.'
+        Assert-Case ((Get-FileHash -LiteralPath $paths.Keys).Hash -ceq $keyFileHash) 'The key file was rewritten.'
         $plainFile = Join-Path $paths.Tmp 'non-private-fixture'
         [IO.File]::WriteAllText($plainFile, 'fixture')
         Expect-Failure 'PRIVATE_FILE_ACL' { Read-FacePrivateFile $plainFile }
+    }
+
+    Test-Case 'persisted keys agree by decoded bytes, fill absent values and reject conflicts without rewriting' {
+        $fixture = Get-FacePaths (Join-Path $root 'original-key-recovery-fixture')
+        $null = [IO.Directory]::CreateDirectory($fixture.Tmp)
+        $version = 'restored_2026:R2'
+        $storedMaster = ('A' * 42) + 'B='
+        $storedRate = ('E' * 42) + 'E='
+        $data = "FACE_TEMPLATE_MASTER_KEY=$storedMaster`r`nFACE_RATE_LIMIT_KEY=$storedRate`r`nFACE_TEMPLATE_KEY_VERSION=$version`r`n"
+        Write-FacePrivateFile $fixture.Keys $data -CreateOnly
+        $before = (Get-FileHash -LiteralPath $fixture.Keys).Hash
+        $env:FACE_TEMPLATE_MASTER_KEY = '0' * 64
+        $keys = Get-FaceLocalKeys $fixture
+        Assert-Case ($keys.FACE_TEMPLATE_KEY_VERSION -ceq $version -and $keys.FACE_RATE_LIMIT_KEY -ceq $storedRate -and
+            $keys.FACE_TEMPLATE_MASTER_KEY -ceq $env:FACE_TEMPLATE_MASTER_KEY) 'Agreeing partial configuration was changed or rejected.'
+
+        $env:FACE_TEMPLATE_KEY_VERSION = $version
+        $env:FACE_RATE_LIMIT_KEY = $storedRate.TrimEnd('=')
+        $keys = Get-FaceLocalKeys $fixture
+        Assert-Case ($keys.FACE_RATE_LIMIT_KEY -ceq $env:FACE_RATE_LIMIT_KEY) 'The original unpadded setting was changed.'
+
+        $env:FACE_TEMPLATE_KEY_VERSION = 'RESTORED_2026:R2'
+        Expect-Failure 'LOCAL_KEYS_CONFLICT' { Initialize-FaceRuntime $fixture }
+        $env:FACE_TEMPLATE_KEY_VERSION = $version
+        $env:FACE_TEMPLATE_MASTER_KEY = 'a1' * 32
+        Expect-Failure 'LOCAL_KEYS_CONFLICT' { Initialize-FaceRuntime $fixture }
+        $env:FACE_TEMPLATE_MASTER_KEY = 'not-a-key'
+        Expect-Failure 'EXPLICIT_KEYS_FORMAT' { Initialize-FaceRuntime $fixture }
+        Assert-Case ((Read-FacePrivateFile $fixture.Runtime) -ceq (ConvertTo-FaceEnvText $script:FaceDisabled)) 'Disabled state lost.'
+        Assert-Case ((Get-FileHash -LiteralPath $fixture.Keys).Hash -ceq $before) 'Conflict changed the original key file.'
+        Clear-FaceTestKeyEnv
+
+        $malformed = $data.Replace('FACE_RATE_LIMIT_KEY', 'FACE_TEMPLATE_MASTER_KEY')
+        Write-FacePrivateFile $fixture.Keys $malformed
+        $env:FACE_AUTH_LOCAL_DB_FRESH = 'true'
+        Expect-Failure 'LOCAL_KEYS_FORMAT' { Initialize-FaceRuntime $fixture }
+        Assert-Case ((Read-FacePrivateFile $fixture.Keys) -ceq $malformed) 'Malformed original key file was replaced.'
+        $env:FACE_AUTH_LOCAL_DB_FRESH = $null
     }
 
     Test-Case 'missing SSH authorization publishes only the protected disabled state' {
@@ -126,6 +228,8 @@ try {
         Assert-Case ($runtime.Count -eq 10 -and $runtime.FACE_AUTH_ENABLED -ceq 'true' -and
             $runtime.FACE_AUTH_SERVICE_AVAILABLE -ceq 'true' -and $runtime.FACE_INTERNAL_TOKEN -ceq $expectedToken -and
             $runtime.FACE_INFERENCE_BASE_URL -ceq 'http://127.0.0.1:18870') 'The ready runtime was not correct.'
+        $disk = Read-FacePrivateFile $paths.Runtime
+        Assert-Case ($disk -cnotmatch '(?:FACE_TEMPLATE_MASTER_KEY|FACE_RATE_LIMIT_KEY)=') 'Key material was written to the runtime file.'
         function Test-FaceReadiness { return $false }
         Expect-Failure 'SERVICE_NOT_READY' { Initialize-FaceRuntime $paths }
         Assert-Case ((Read-FacePrivateFile $paths.Runtime) -ceq (ConvertTo-FaceEnvText $script:FaceDisabled)) 'Stale face readiness remained enabled.'
@@ -172,6 +276,10 @@ try {
 } finally {
     $env:DB_URL = $oldDb
     $env:SPRING_DATASOURCE_URL = $oldSpring
+    Clear-FaceTestKeyEnv
+    foreach ($name in $keyEnv) {
+        if ($null -ne $oldKeyEnv[$name]) { [Environment]::SetEnvironmentVariable($name, $oldKeyEnv[$name], 'Process') }
+    }
     Add-Type -AssemblyName Microsoft.VisualBasic
     [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($root,
         [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs,

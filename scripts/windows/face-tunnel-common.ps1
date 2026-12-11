@@ -108,22 +108,77 @@ function New-FaceRandomKey {
     finally { [Array]::Clear($bytes, 0, $bytes.Length); $rng.Dispose() }
 }
 
+function ConvertTo-FaceComparableKeyValue([string]$Name, [string]$Value, [string]$ErrorCode) {
+    if ($Name -ceq 'FACE_TEMPLATE_KEY_VERSION') {
+        if ($Value -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9._:-]{0,63}\z') { throw $ErrorCode }
+        return $Value
+    }
+    if ($Name -ceq 'FACE_TEMPLATE_MASTER_KEY' -and $Value -cmatch '\A[0-9A-Fa-f]{64}\z') {
+        return $Value.ToUpperInvariant()
+    }
+    # Java's standard decoder accepts a 32-byte key with or without its single trailing '='.
+    if ($Value -cnotmatch '\A[A-Za-z0-9+/]{43}=?\z') { throw $ErrorCode }
+    $bytes = [Convert]::FromBase64String($Value.PadRight(44, '='))
+    try { return [BitConverter]::ToString($bytes).Replace('-', '') }
+    finally { [Array]::Clear($bytes, 0, $bytes.Length) }
+}
+
 function Get-FaceLocalKeys($Paths) {
-    if (!(Test-Path -LiteralPath $Paths.Keys)) {
-        $newKeys = [ordered]@{
-            FACE_TEMPLATE_KEY_VERSION = 'v1'
-            FACE_TEMPLATE_MASTER_KEY = New-FaceRandomKey
-            FACE_RATE_LIMIT_KEY = New-FaceRandomKey
+    if (!(Test-FaceLocalDatabase)) { throw 'DATABASE_NOT_LOCAL' }
+
+    # start_backend.bat already applies its process / start.local.env / .env.backend precedence.
+    $names = @('FACE_TEMPLATE_KEY_VERSION', 'FACE_TEMPLATE_MASTER_KEY', 'FACE_RATE_LIMIT_KEY')
+    $explicit = [ordered]@{}
+    $comparable = @{}
+    foreach ($name in $names) {
+        $value = [Environment]::GetEnvironmentVariable($name, 'Process')
+        if ($null -ne $value) {
+            $explicit[$name] = $value
+            $comparable[$name] = ConvertTo-FaceComparableKeyValue $name $value 'EXPLICIT_KEYS_FORMAT'
         }
-        Write-FacePrivateFile $Paths.Keys (ConvertTo-FaceEnvText $newKeys) -CreateOnly
     }
-    $data = Read-FacePrivateFile $Paths.Keys
-    $keyRe = '[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]='
-    if ($data -cnotmatch ("\AFACE_TEMPLATE_KEY_VERSION=v1\r?\nFACE_TEMPLATE_MASTER_KEY=(" + $keyRe +
-        ")\r?\nFACE_RATE_LIMIT_KEY=(" + $keyRe + ")\r?\n\z") -or $Matches[1] -ceq $Matches[2]) {
-        throw 'LOCAL_KEYS_FORMAT'
+
+    if (Test-Path -LiteralPath $Paths.Keys) {
+        $lines = (Read-FacePrivateFile $Paths.Keys) -split '\r?\n'
+        if ($lines.Count -eq 4 -and $lines[3] -ceq '') { $lines = $lines[0..2] }
+        if ($lines.Count -ne $names.Length) { throw 'LOCAL_KEYS_FORMAT' }
+        $stored = @{}
+        foreach ($line in $lines) {
+            $name, $value = $line -split '=', 2
+            if ($name -cnotin $names -or $stored.ContainsKey($name)) { throw 'LOCAL_KEYS_FORMAT' }
+            $stored[$name] = $value
+        }
+        $keys = [ordered]@{}
+        $storedComparable = @{}
+        foreach ($name in $names) {
+            $storedComparable[$name] = ConvertTo-FaceComparableKeyValue $name $stored[$name] 'LOCAL_KEYS_FORMAT'
+            if ($explicit.Contains($name)) {
+                if ($comparable[$name] -cne $storedComparable[$name]) { throw 'LOCAL_KEYS_CONFLICT' }
+                $keys[$name] = $explicit[$name]
+            } else { $keys[$name] = $stored[$name] }
+        }
+        if ($storedComparable.FACE_TEMPLATE_MASTER_KEY -ceq $storedComparable.FACE_RATE_LIMIT_KEY) {
+            throw 'LOCAL_KEYS_FORMAT'
+        }
+        return $keys
     }
-    return [ordered]@{ FACE_TEMPLATE_KEY_VERSION = 'v1'; FACE_TEMPLATE_MASTER_KEY = $Matches[1]; FACE_RATE_LIMIT_KEY = $Matches[2] }
+
+    if ($explicit.Count) {
+        if ($explicit.Count -ne $names.Length) { throw 'EXPLICIT_KEYS_INCOMPLETE' }
+        if ($comparable.FACE_TEMPLATE_MASTER_KEY -ceq $comparable.FACE_RATE_LIMIT_KEY) { throw 'EXPLICIT_KEYS_FORMAT' }
+        return $explicit
+    }
+    if ($env:FACE_TEMPLATE_PREVIOUS_KEYS) { throw 'EXPLICIT_KEYS_INCOMPLETE' }
+    if ($env:FACE_AUTH_LOCAL_DB_FRESH -cne 'true') { throw 'LOCAL_KEYS_MISSING' }
+
+    $keys = [ordered]@{
+        FACE_TEMPLATE_KEY_VERSION = 'v1'
+        FACE_TEMPLATE_MASTER_KEY = New-FaceRandomKey
+        FACE_RATE_LIMIT_KEY = New-FaceRandomKey
+    }
+    Write-FacePrivateFile $Paths.Keys (ConvertTo-FaceEnvText $keys) -CreateOnly
+    Assert-FacePrivateFile $Paths.Keys
+    return $keys
 }
 
 function Get-FacePinnedHost($Paths) {
@@ -388,7 +443,6 @@ function Initialize-FaceRuntime($Paths) {
     # Publish disabled before any operation that could fail. Never load a previous run's runtime file.
     Write-FacePrivateFile $Paths.Runtime (ConvertTo-FaceEnvText $script:FaceDisabled)
     $keys = Get-FaceLocalKeys $Paths
-    if (!(Test-FaceLocalDatabase)) { throw 'DATABASE_NOT_LOCAL' }
     $serverIp = Get-FacePinnedHost $Paths
     if (!(Test-Path -LiteralPath $Paths.Ssh -PathType Leaf)) { throw 'SSH_UNAVAILABLE' }
     $owned = Get-FaceStateProcess $Paths
@@ -421,7 +475,6 @@ function Initialize-FaceRuntime($Paths) {
             FACE_PREPROCESS_VERSION = 'r02-bgr112-sface-minifas80-v1'
             FACE_POLICY_VERSION = 'r02-policy-v1'
         }
-        foreach ($name in $keys.Keys) { $settings[$name] = $keys[$name] }
         $expected = ConvertTo-FaceEnvText $settings
         Write-FacePrivateFile $Paths.Runtime $expected
         $saved = Read-FacePrivateFile $Paths.Runtime
@@ -431,6 +484,8 @@ function Initialize-FaceRuntime($Paths) {
             $name, $value = $line -split '=', 2
             $loaded[$name] = $value
         }
+        # Pass the keys in memory to the backend launcher. Do not duplicate them in the runtime file.
+        foreach ($name in $keys.Keys) { $loaded[$name] = $keys[$name] }
         return $loaded
     } catch {
         try { Write-FacePrivateFile $Paths.Runtime (ConvertTo-FaceEnvText $script:FaceDisabled) } catch {}

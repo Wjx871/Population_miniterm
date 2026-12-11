@@ -25,6 +25,16 @@ LOCAL_DB = {
     "POLICY_RAG_ENABLED": "true",
     "DB_USERNAME": "app",
 }
+MASTER_KEY = b"m" * 32  # Synthetic, as are the rate limit and previous keys.
+RATE_KEY = b"r" * 32
+LEGACY_KEYS = {
+    "FACE_TEMPLATE_KEY_VERSION": "r02.prod:legacy-02",
+    "FACE_TEMPLATE_MASTER_KEY": MASTER_KEY.hex().upper(),
+    "FACE_RATE_LIMIT_KEY": base64.b64encode(RATE_KEY).decode().rstrip("="),
+}
+PREVIOUS = {"FACE_TEMPLATE_PREVIOUS_KEYS": "legacy-01=" + (b"p" * 32).hex()}
+FRESH = {"FACE_AUTH_LOCAL_DB_FRESH": "true"}
+DEFAULT_ENV = {**LOCAL_DB, **LEGACY_KEYS}
 
 
 class TunnelTest(unittest.TestCase):
@@ -46,7 +56,7 @@ class TunnelTest(unittest.TestCase):
                                        side_effect=AssertionError("Unexpected real socket")))
         self.stdout = enter(redirect_stdout(io.StringIO()))
         self.stderr = enter(redirect_stderr(io.StringIO()))
-        enter(patch.dict(os.environ, LOCAL_DB, clear=True))
+        enter(patch.dict(os.environ, DEFAULT_ENV, clear=True))
         # Windows provides neither O_NOFOLLOW nor POSIX mode enforcement.
         # Real file creation / persistence is still exercised; file mode rules
         # are verified independently via synthetic fstat results below.
@@ -65,20 +75,97 @@ class TunnelTest(unittest.TestCase):
         self.write(self.tunnel.known, f"{PRIVATE_IP} ssh-ed25519 {PUBLIC_KEY}\n")
 
     def test_local_keys_once_then_reuse_and_preserve_existing_invalid_keyfile(self):
-        first = subject.local_keys(self.tunnel.keyfile)
-        before = self.tunnel.keyfile.read_bytes()
+        with patch.object(self.tunnel, "enable", return_value=TOKEN):
+            with patch.dict(os.environ, {**LOCAL_DB, **FRESH}, clear=True):
+                self.tunnel.start()
+            before = self.tunnel.keyfile.read_bytes()
+            first = dict(line.split("=", 1) for line in before.decode("ascii").splitlines())
+            runtime = self.tunnel.runtime.read_bytes()
+            for line in before.splitlines():
+                self.assertIn(line, runtime.splitlines())
+            with patch.dict(os.environ, LOCAL_DB, clear=True), patch.object(
+                subject.secrets, "token_bytes"
+            ) as generate:
+                self.tunnel.start()
+                generate.assert_not_called()
+            self.assertEqual(runtime, self.tunnel.runtime.read_bytes())
         for name in subject.LOCAL_KEY_NAMES:
             self.assertEqual(32, len(base64.b64decode(first[name], validate=True)))
         self.assertNotEqual(*(first[name] for name in subject.LOCAL_KEY_NAMES))
         self.assertEqual("v1", first["FACE_TEMPLATE_KEY_VERSION"])
-        self.assertEqual(first, subject.local_keys(self.tunnel.keyfile))
         self.assertEqual(before, self.tunnel.keyfile.read_bytes())
         if os.name != "nt":
             self.assertEqual(0o600, stat.S_IMODE(self.tunnel.keyfile.stat().st_mode))
         self.write(self.tunnel.keyfile, "FACE_TEMPLATE_KEY_VERSION=unknown\n")
         with self.assertRaises(subject.Disabled):
-            subject.local_keys(self.tunnel.keyfile)
+            subject.local_keys(self.tunnel.keyfile, {**LEGACY_KEYS, **FRESH})
         self.assertEqual("FACE_TEMPLATE_KEY_VERSION=unknown", self.tunnel.keyfile.read_text().strip())
+
+    def test_complete_legacy_environment_goes_to_backend_without_copying_keys(self):
+        env = {**DEFAULT_ENV, **PREVIOUS, **FRESH}
+        with patch.dict(os.environ, env, clear=True), patch.object(self.tunnel, "enable", return_value=TOKEN):
+            self.tunnel.start()
+            self.assertEqual(env, dict(os.environ))
+        self.assertFalse(self.tunnel.keyfile.exists())
+        runtime = self.tunnel.runtime.read_text()
+        self.assertIn("FACE_AUTH_ENABLED=true", runtime)
+        self.assertNotIn("FACE_TEMPLATE_", runtime)
+        self.assertNotIn("FACE_RATE_LIMIT_KEY", runtime)
+
+    def test_legacy_keyfile_preserves_bytes_and_matches_partial_environment_by_material(self):
+        self.write(self.tunnel.keyfile, subject.as_env(LEGACY_KEYS).decode("ascii"))
+        before = self.tunnel.keyfile.read_bytes()
+        partial = {
+            "FACE_TEMPLATE_MASTER_KEY": base64.b64encode(MASTER_KEY).decode().rstrip("="),
+        }
+        env = {**LOCAL_DB, **PREVIOUS, **partial}
+        with patch.dict(os.environ, env, clear=True), patch.object(self.tunnel, "enable", return_value=TOKEN):
+            self.tunnel.start()
+            self.assertEqual(env, dict(os.environ))
+        runtime = self.tunnel.runtime.read_text()
+        self.assertIn("FACE_AUTH_ENABLED=true", runtime)
+        self.assertIn("FACE_TEMPLATE_KEY_VERSION=" + LEGACY_KEYS["FACE_TEMPLATE_KEY_VERSION"], runtime)
+        self.assertIn("FACE_RATE_LIMIT_KEY=" + LEGACY_KEYS["FACE_RATE_LIMIT_KEY"], runtime)
+        self.assertNotIn("FACE_TEMPLATE_MASTER_KEY", runtime)
+        self.assertNotIn("FACE_TEMPLATE_PREVIOUS_KEYS", runtime)
+        self.assertEqual(before, self.tunnel.keyfile.read_bytes())
+
+    def test_conflicting_or_invalid_environment_with_keyfile_disables_face_and_keeps_file(self):
+        self.write(self.tunnel.keyfile, subject.as_env(LEGACY_KEYS).decode("ascii"))
+        before = self.tunnel.keyfile.read_bytes()
+        for override in (
+            {"FACE_TEMPLATE_KEY_VERSION": "legacy-03"},
+            {"FACE_TEMPLATE_MASTER_KEY": (b"x" * 32).hex()},
+            {"FACE_RATE_LIMIT_KEY": ""},
+        ):
+            env = {**LOCAL_DB, **FRESH, **override}
+            with self.subTest(override=override), patch.dict(os.environ, env, clear=True), \
+                    patch.object(self.tunnel, "enable") as enable:
+                self.tunnel.start()
+                enable.assert_not_called()
+                self.assertEqual(env, dict(os.environ))
+                self.assertEqual(subject.as_env(subject.DISABLED), self.tunnel.runtime.read_bytes())
+                self.assertEqual(before, self.tunnel.keyfile.read_bytes())
+
+    def test_missing_or_invalid_environment_cannot_generate_for_an_existing_db(self):
+        for override in (
+            {},
+            {"FACE_AUTH_LOCAL_DB_FRESH": "TRUE"},
+            {**FRESH, **PREVIOUS},
+            {**FRESH, "FACE_TEMPLATE_KEY_VERSION": LEGACY_KEYS["FACE_TEMPLATE_KEY_VERSION"]},
+            {**LEGACY_KEYS, **FRESH, "FACE_RATE_LIMIT_KEY": RATE_KEY.hex()},
+            {**LEGACY_KEYS, **FRESH, "FACE_TEMPLATE_KEY_VERSION": "-invalid"},
+            {**LEGACY_KEYS, **FRESH, "FACE_RATE_LIMIT_KEY": base64.b64encode(MASTER_KEY).decode()},
+        ):
+            env = {**LOCAL_DB, **override}
+            with self.subTest(override=override), patch.dict(os.environ, env, clear=True), \
+                    patch.object(self.tunnel, "enable") as enable:
+                self.tunnel.start()
+                enable.assert_not_called()
+                self.assertEqual(env, dict(os.environ))
+                self.assertEqual(subject.as_env(subject.DISABLED), self.tunnel.runtime.read_bytes())
+                self.assertFalse(self.tunnel.keyfile.exists())
+        self.assertIn("FACE_AUTH_LOCAL_DB_FRESH=true", self.stderr.getvalue())
 
     def test_permission_rejects_readable_by_others_hardlinks_and_wrong_uid(self):
         permitted = dict(st_mode=stat.S_IFREG | 0o600, st_uid=501, st_nlink=1)
@@ -102,7 +189,7 @@ class TunnelTest(unittest.TestCase):
         self.assertIn("FACE_AUTH_SERVICE_AVAILABLE=false", env)
         self.assertNotIn("FACE_INTERNAL_TOKEN", env)
         self.assertIn("未找到授权", self.stderr.getvalue())
-        self.assertEqual(LOCAL_DB, dict(os.environ))
+        self.assertEqual(DEFAULT_ENV, dict(os.environ))
 
     def test_known_hosts_accepts_one_pinned_ed25519_ip_only(self):
         for host in (PRIVATE_IP, PUBLIC_IP):
@@ -219,7 +306,7 @@ class TunnelTest(unittest.TestCase):
                          "FACE_PREPROCESS_VERSION=r02-bgr112-sface-minifas80-v1",
                          "FACE_POLICY_VERSION=r02-policy-v1"):
             self.assertIn(expected, runtime_lines)
-        self.assertEqual(LOCAL_DB, dict(os.environ))
+        self.assertEqual(DEFAULT_ENV, dict(os.environ))
         if os.name != "nt":
             self.assertEqual(0o600, stat.S_IMODE(self.tunnel.runtime.stat().st_mode))
 
@@ -296,7 +383,8 @@ class TunnelTest(unittest.TestCase):
             {"SPRING_APPLICATION_JSON": "{}"},
             {"JDK_JAVA_OPTIONS": "-Dspring.datasource.url=jdbc:mysql://shared.example.test:3307/primary"},
         ):
-            with self.subTest(override=override), patch.dict(os.environ, override):
+            env = {**LOCAL_DB, **FRESH, **override}
+            with self.subTest(override=override), patch.dict(os.environ, env, clear=True):
                 before = dict(os.environ)
                 self.tunnel.start()
                 self.assertEqual(before, dict(os.environ))

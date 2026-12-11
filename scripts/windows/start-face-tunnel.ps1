@@ -7,9 +7,6 @@ $env:FACE_AUTH_ENABLED = 'false'
 $env:FACE_AUTH_SERVICE_AVAILABLE = 'false'
 $env:FACE_INTERNAL_TOKEN = $null
 $env:FACE_INFERENCE_BASE_URL = $null
-$env:FACE_TEMPLATE_MASTER_KEY = $null
-$env:FACE_RATE_LIMIT_KEY = $null
-$env:FACE_TEMPLATE_KEY_VERSION = $null
 $env:FACE_MODEL_BUNDLE_VERSION = $null
 $env:FACE_PREPROCESS_VERSION = $null
 $env:FACE_POLICY_VERSION = $null
@@ -51,6 +48,10 @@ try {
         'PID_FORMAT' { 'The protected tunnel PID record is malformed; inspect it before retrying.' }
         'PRIVATE_FILE_ACL' { 'A tunnel file does not have the required current-user-only permissions.' }
         'LOCAL_KEYS_FORMAT' { 'The local face key file is malformed; restore the original keys without regenerating them.' }
+        'LOCAL_KEYS_CONFLICT' { 'The configured face keys do not match tmp\face-auth-local-keys.env. Restore the original matching configuration.' }
+        'EXPLICIT_KEYS_FORMAT' { 'The configured face key version or material is invalid. Restore the original settings.' }
+        'EXPLICIT_KEYS_INCOMPLETE' { 'The face key settings are incomplete. Restore the original version, template key and rate-limit key together.' }
+        'LOCAL_KEYS_MISSING' { 'Restore the original face keys for this database. Set FACE_AUTH_LOCAL_DB_FRESH=true once only for a confirmed new, isolated database.' }
         default { 'Windows could not prepare the tunnel; check local files, permissions, and OpenSSH.' }
     }
     Write-Host "[face-tunnel] $reason"
