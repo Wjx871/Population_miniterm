@@ -1,6 +1,6 @@
 # 团队人脸推理服务接入
 
-这是本地开发接入。推理服务仍绑定 Azure 主机的 `127.0.0.1:8870`，通过专用 SSH 账号转发到队友自己的 `127.0.0.1:18870`；Java、应用数据库及页面仍在各自的开发环境运行。本指南的服务器步骤需要 walker 批准后在 Azure 上另行执行，本轮仅做离线验证。不要用真实居民资料或未经批准的真人样本；账号授权不改变客户端资产、模型或样本的准入条件。
+这是本地开发接入。推理服务仍绑定 Azure 主机的 `127.0.0.1:8870`，通过专用 SSH 账号转发到队友自己的 `127.0.0.1:18870`；Java、应用数据库及页面仍在各自的开发环境运行。服务器步骤须经 walker 批准后执行；本分支的限定实机结果见文末。不要用真实居民资料或未经批准的真人样本；账号授权不改变客户端资产、模型或样本的准入条件。
 
 ## Tailscale 访问授权
 
@@ -39,6 +39,8 @@
    本次使用一条 `100.105.79.96 ssh-ed25519 <主机公钥主体>` 记录。启动器只使用记录里指定的地址，不会自动切到公网。
 
 3. 继续使用自己的本地开发库。Windows 运行 `scripts\windows\start_all.bat` 或 `scripts\windows\start_backend.bat`，macOS 运行 `bash scripts/macos/start.sh`。原数据库配置保持原样；人脸业务需要本地开发库已具备 [后端交付指南](p2-d-backend-handoff.md) 所列迁移，启动脚本不会自行迁移。不要把本接入生成的本地模板密钥指向共享库。既有开发库中若已经有人脸模板，须保留与该库配套的原密钥再启用，不能生成一把新密钥试读。
+
+macOS 已有旧 JAR 时，更新代码后先停止旧后端，首次运行新版用 `bash scripts/macos/start.sh --build` 重建 JAR。
 
 ### 首次启动时的本地密钥
 
@@ -89,3 +91,17 @@ sudo env YIXUN_FACE_EXPECTED_IP=100.105.79.96 python3 "$tool" revoke --member '<
 | 需要结束本机人脸隧道 | Windows 可用 `powershell -NoProfile -File scripts/windows/stop-face-tunnel.ps1`；macOS 可用 `bash scripts/macos/stop.sh` 或只执行 `bash scripts/macos/start-face-tunnel.sh --stop`。只停本项目隧道不影响 Azure 容器或 VM。 |
 
 推理协议和前端联调仍以 [P2-C 部署说明](../../../services/face-auth/deploy/p2-c/README.md)、[后端交付指南](p2-d-backend-handoff.md)和[冻结接口](../../api/face-auth-api.md)为准。
+
+## 实机验收（2026-12-11）
+
+执行版本：`bd0a50429f515718469a2f8194879471f0c88ca4`。仅用一次性公钥和合成验证；未启用摄像头、未做真人识别，不改变客户端资产和样本准入。
+
+| 项目 | 实测结果 |
+| --- | --- |
+| Azure 受限账号 | 经 Tailscale 核对固定 Ed25519 主机指纹，从冻结版本初始化。重载后旧管理员会话保留，新管理员连接成功；按实际来源检查受限账号的有效 sshd 配置。原 `.env.runtime` 仍为 `azureuser:azureuser / 0600`。 |
+| 正向连接 | Windows 启动器使用临时公钥取得格式正确的内部令牌（未输出）；确认本项目 SSH PID 独占 `127.0.0.1:18870`。带令牌健康与就绪分别为 `200 UP`、`200 READY`，无令牌健康为 `401`，诊断路由为 `404`。 |
+| 负例 | 普通 Shell 和 `id` 均退出 `1`；尝试经本地转发连接远端 `127.0.0.1:22` 时，SSH 服务端返回 `administratively prohibited`，未收到目标服务数据。 |
+| 启动器 | **正向自动启用未通过。** 在新的回环 MySQL 合成夹具中，原版 `start_backend.bat` 冷启动和使用已验证就绪的隧道启动各测一次，均给出通用降级提示；FAPI-01 返回 `200`，但 `faceServiceAvailable=false`、`canEnroll=false`。单独执行 PowerShell 隧道脚本通过，尚未定位 BAT 调用路径的失败原因。**撤权后的降级通过。** BAT 明确提示 SSH 取令牌失败、`FACE_AUTH_ENABLED=false`；`/api/health` 返回 `200`（数据库 `UP`），密码登录与 FAPI-01 均返回 `200`，人脸不可用，`18870` 未建立监听。本轮未向旧库写入或替换原密钥。 |
+| 清场 | 独立运行 `stop-face-tunnel.ps1` 停掉项目隧道，另一回环监听和 Azure 容器未受影响。降级测试驱动重定向调用停机脚本曾报错，独立重跑退出 `0` 并复核无监听。临时公钥已撤销，成员列表复核通过，新的 SSH 认证被拒（退出 `255`）；测试密钥和运行文件已清理，测试 JVM/MySQL 退出。Azure 容器恢复原 `exited (0)`，`8870` 已释放；保留受限 SSH 配置，VM 未停机或改配。 |
+
+本轮只读确认了目标 Tailscale 设备在线，且未启用 Tailscale SSH。**未发送共享邀请，也未修改 ACL。** 实际发放权限时，管理人仍须按上面的顺序核验收件账号的全部生效规则：只共享目标 Azure 节点的 TCP `22`，由队友确认收到目标地址后，再授予其自行生成的 Ed25519 公钥。收件方的实际访问范围留待首次发放时核验。
