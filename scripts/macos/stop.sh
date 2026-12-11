@@ -30,6 +30,9 @@ stop_process() {
 
 stop_process tmp/frontend.pid "$ROOT/frontend/node_modules/vite/bin/vite.js"
 stop_process tmp/backend.pid "$ROOT/target/population-miniterm-1.0.0.jar"
+if ! bash "$ROOT/scripts/macos/start-face-tunnel.sh" --stop; then
+    echo '本地人脸隧道未确认停止，请检查上述提示。' >&2
+fi
 stop_process tmp/yixun-tunnel.pid '127.0.0.1:18091:127.0.0.1:8091'
 # 只有明确指定 --all 才停止项目独立数据库。
 if [[ "${1:-}" == '--all' ]]; then
