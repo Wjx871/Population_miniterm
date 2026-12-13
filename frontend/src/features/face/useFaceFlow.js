@@ -42,9 +42,11 @@ export function useFaceFlow() {
     video = ref(null),
     syntheticPreview = ref(null)
   const hint = ref('正在准备…'),
+    hintCode = ref('LOAD_CAMERA'),
     phase = ref(0),
     counts = ref([0, 0, 0]),
     stable = ref(0),
+    stableTarget = ref(GUIDE_CONFIG.stableFrames || 3),
     captured = ref(0),
     ready = ref(false)
   const result = ref({ title: '', detail: '', uncertain: false }),
@@ -209,6 +211,7 @@ export function useFaceFlow() {
     counts.value = [0, 0, 0]
     captured.value = 0
     stable.value = 0
+    hintCode.value = 'LOAD_CAMERA'
     ready.value = false
     step.value = 'camera'
     await nextTick()
@@ -216,20 +219,26 @@ export function useFaceFlow() {
     void capture.start(video.value, challenge.value, {
       username: username.value.trim(),
       onPreparing: (text) => {
-        if (current(id)) hint.value = text
+        if (current(id)) {
+          hint.value = text
+          hintCode.value = 'LOAD_CAMERA'
+        }
       },
       onReady: () => {
         if (current(id)) {
           ready.value = true
           hint.value = '请将面部放在取景框内，保持正脸'
+          hintCode.value = 'FACE_FORWARD'
         }
       },
       onProgress: (d) => {
         if (current(id)) {
           hint.value = d.text
+          hintCode.value = d.hintCode || ''
           phase.value = Math.min(2, d.phase)
           counts.value = d.counts || counts.value
           stable.value = d.stable || 0
+          if (Number.isFinite(d.stableTarget) && d.stableTarget > 0) stableTarget.value = d.stableTarget
           captured.value = d.captured
         }
       },
@@ -445,9 +454,11 @@ export function useFaceFlow() {
     video,
     syntheticPreview,
     hint,
+    hintCode,
     phase,
     counts,
     stable,
+    stableTarget,
     captured,
     ready,
     result,

@@ -36,9 +36,10 @@ export class CaptureSession {
   }
   progress() {
     const s = this.state
-    this.callbacks?.onProgress({ text: COPY[s.hint] || '请根据提示完成动作', phase: ['FRONT','TURN','RETURN'].indexOf(s.stage),
+    this.callbacks?.onProgress({ text: COPY[s.hint] || '请根据提示完成动作', hintCode: s.hint || '',
+      phase: ['FRONT','TURN','RETURN'].indexOf(s.stage),
       counts: ['FRONT','TURN','RETURN'].map(stage => s.frames.filter(f => f.stage === stage).length),
-      captured: s.frames.length, stable: s.stable?.count || 0 })
+      captured: s.frames.length, stable: s.stable?.count || 0, stableTarget: GUIDE.stableFrames })
   }
   async dispatch(type, data = {}, frozen = null) {
     const transition = reduceCapture(this.state, { type, nowMs: performance.now(), ...data })

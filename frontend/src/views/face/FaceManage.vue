@@ -1,26 +1,36 @@
 <template>
   <div class="face-manage">
-    <div class="face-manage-header">
+    <header class="face-manage-header">
       <div>
-        <span class="face-eyebrow">PERSONAL SECURITY</span>
+        <span class="face-manage-kicker">
+          <i aria-hidden="true"></i>个人安全中心
+        </span>
         <h1>人脸登录管理</h1>
-        <p>管理你自己的登录方式，随时开启、更新或关闭。</p>
+        <p>管理本人账号的人脸生物特征绑定状态，随时开启、更新或撤销。</p>
       </div>
-      <el-button :loading="loading" :disabled="revoking" @click="loadStatus"
-        ><el-icon><Refresh /></el-icon>刷新状态</el-button
-      >
+      <el-button class="face-refresh-btn" :loading="loading" :disabled="revoking" @click="loadStatus">
+        <el-icon><Refresh /></el-icon>
+        <span>刷新状态</span>
+      </el-button>
+    </header>
+
+    <div v-if="faceSyntheticEnabled" class="face-demo-banner" role="note">
+      <el-icon><InfoFilled /></el-icon>
+      <span>本地联调模式 · 合成画面与测试账号连接隔离后端，仅验证页面与接口，不代表真人身份核验。</span>
     </div>
-    <div v-if="faceSyntheticEnabled" class="face-demo-banner">
-      本地联调模式 · 合成画面和账号连接隔离后端，仅验证页面与接口，不代表真人身份核验。
+
+    <div v-if="loading" class="face-manage-card">
+      <el-skeleton :rows="5" animated />
     </div>
-    <div v-if="loading" class="face-manage-card"><el-skeleton :rows="5" animated /></div>
+
     <div v-else-if="loadError" class="face-manage-card" role="alert">
-      <el-result icon="warning" title="暂无法获取本人状态" :sub-title="loadError"
-        ><template #extra
-          ><el-button type="primary" @click="loadStatus">重新查询</el-button></template
-        ></el-result
-      >
+      <el-result icon="warning" title="暂无法获取本人状态" :sub-title="loadError">
+        <template #extra>
+          <el-button type="primary" @click="loadStatus">重新查询</el-button>
+        </template>
+      </el-result>
     </div>
+
     <template v-else-if="status">
       <el-alert
         v-if="notice"
@@ -30,59 +40,88 @@
         :closable="false"
         class="face-manage-notice"
       />
-      <section class="face-manage-card face-overview">
-        <div class="face-overview-heading">
-          <div class="face-symbol">
-            <el-icon><UserFilled /></el-icon>
+
+      <!-- Deep civic biometric hero overview -->
+      <section class="face-hero-card" aria-label="人脸绑定状态概览">
+        <div class="face-hero-top">
+          <div class="face-hero-identity">
+            <div class="face-hero-emblem" aria-hidden="true">
+              <svg viewBox="0 0 48 48" width="28" height="28" fill="none">
+                <path d="M9 17V12a3 3 0 0 1 3-3h5M31 9h5a3 3 0 0 1 3 3v5M39 31v5a3 3 0 0 1-3 3h-5M17 39h-5a3 3 0 0 1-3-3v-5" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" />
+                <circle cx="24" cy="21" r="6" stroke="currentColor" stroke-width="2.2" />
+                <path d="M15.5 33.5c1.8-3.8 4.8-5.5 8.5-5.5s6.7 1.7 8.5 5.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" />
+              </svg>
+            </div>
+            <div>
+              <span class="face-hero-account">本人账号 · {{ user.username }}</span>
+              <h2>{{ stateTitle }}</h2>
+              <p>{{ stateDescription }}</p>
+            </div>
           </div>
-          <div>
-            <small>本人账号 · {{ user.username }}</small>
-            <h2>{{ stateTitle }}</h2>
-            <p>{{ stateDescription }}</p>
-          </div>
-          <el-tag :type="status.status === 'ACTIVE' ? 'success' : 'info'" round>{{
-            status.status === 'ACTIVE'
-              ? '已登记'
-              : status.status === 'REVOKED'
-                ? '已撤销'
-                : '未登记'
-          }}</el-tag>
-        </div>
-        <div class="face-date-grid">
-          <div>
-            <small>登记时间</small><b>{{ formatTime(status.enrolledAt) }}</b>
-          </div>
-          <div>
-            <small>最近更新</small><b>{{ formatTime(status.updatedAt) }}</b>
-          </div>
-          <div>
-            <small>最近撤销</small><b>{{ formatTime(status.revokedAt) }}</b>
-          </div>
-        </div>
-        <div class="face-overview-footer">
+
           <span
-            ><i :class="{ offline: !status.faceServiceAvailable }"></i
-            >{{
+            class="face-status-pill"
+            :class="{
+              'is-active': status.status === 'ACTIVE',
+              'is-revoked': status.status === 'REVOKED',
+            }"
+          >
+            <i aria-hidden="true"></i>
+            {{
+              status.status === 'ACTIVE'
+                ? '已启用'
+                : status.status === 'REVOKED'
+                  ? '已撤销'
+                  : '未登记'
+            }}
+          </span>
+        </div>
+
+        <div class="face-date-grid">
+          <div class="face-date-item">
+            <small>首次登记时间</small>
+            <b class="optical-tabular">{{ formatTime(status.enrolledAt) }}</b>
+          </div>
+          <div class="face-date-item">
+            <small>最近更新时间</small>
+            <b class="optical-tabular">{{ formatTime(status.updatedAt) }}</b>
+          </div>
+          <div class="face-date-item">
+            <small>最近撤销时间</small>
+            <b class="optical-tabular">{{ formatTime(status.revokedAt) }}</b>
+          </div>
+        </div>
+
+        <div class="face-hero-footer">
+          <span class="face-service-state">
+            <i :class="{ offline: !status.faceServiceAvailable }" aria-hidden="true"></i>
+            {{
               status.faceServiceAvailable
-                ? '采集与核验服务可用'
-                : '采集与核验暂不可用，查询与撤销可独立使用'
-            }}</span
-          ><small>查询于 {{ formatTime(lastRead) }}</small>
+                ? '采集与核验服务在线'
+                : '采集与核验暂不可用，状态查询与撤销仍可独立执行'
+            }}
+          </span>
+          <small class="optical-tabular">最近读取于 {{ formatTime(lastRead) }}</small>
         </div>
       </section>
+
       <el-alert
         v-if="restricted"
         type="warning"
-        title="当前角色使用密码登录"
-        description="最高权限管理员不开放人脸登记、更新和单因子登录。如有本人遗留模板，可通过下方操作清理。"
+        title="当前角色仅支持密码登录"
+        description="最高权限管理员不开放人脸登记、更新与单因子登录。如存在本人历史遗留模板，可在下方直接清理。"
         :closable="false"
         show-icon
         class="face-manage-notice"
       />
-      <section class="face-manage-actions">
+
+      <section class="face-manage-actions" aria-label="人脸登记与撤销操作">
         <article v-if="!restricted" class="face-manage-card face-action-card">
-          <div class="face-action-icon">
-            <el-icon><Camera /></el-icon>
+          <div class="face-action-head">
+            <div class="face-action-icon">
+              <el-icon><Camera /></el-icon>
+            </div>
+            <span class="face-action-tag">光学活体采集</span>
           </div>
           <h3>
             {{
@@ -96,69 +135,95 @@
           <p>
             {{
               status.status === 'ACTIVE'
-                ? '重新采集并确认提交。更新成功前，旧模板保持有效。'
-                : '验证当前密码，跟随动作引导采集，确认后开启。'
+                ? '重新完成正脸与微转头采集并确认提交。新模板生效前，现有模板保持可用。'
+                : '复验当前密码并确认说明，按取景器引导完成动作采集后启用。'
             }}
           </p>
-          <el-button type="primary" :disabled="!canCapture || revoking" @click="goCapture"
-            >{{ status.status === 'ACTIVE' ? '更新人脸' : '开始登记'
-            }}<el-icon><ArrowRight /></el-icon></el-button
-          ><small v-if="!canCapture">{{
-            !status.faceServiceAvailable ? '服务恢复后可重新采集' : '当前状态不支持采集，请刷新确认'
-          }}</small>
+          <div class="face-action-foot">
+            <el-button
+              type="primary"
+              class="face-primary-cta"
+              :disabled="!canCapture || revoking"
+              @click="goCapture"
+            >
+              <span>{{ status.status === 'ACTIVE' ? '更新人脸模板' : '开始登记' }}</span>
+              <el-icon><ArrowRight /></el-icon>
+            </el-button>
+            <small v-if="!canCapture">
+              {{ !status.faceServiceAvailable ? '服务恢复后可发起采集' : '当前状态不支持采集，请刷新确认' }}
+            </small>
+          </div>
         </article>
+
         <article class="face-manage-card face-action-card">
-          <div class="face-action-icon warning">
-            <el-icon><SwitchButton /></el-icon>
+          <div class="face-action-head">
+            <div class="face-action-icon is-danger">
+              <el-icon><SwitchButton /></el-icon>
+            </div>
+            <span class="face-action-tag">独立密码复验</span>
           </div>
           <h3>{{ restricted ? '清理本人遗留模板' : '关闭人脸登录' }}</h3>
-          <p>撤销当前人脸信息，阻止后续人脸登录。密码登录和当前会话不受影响，无需摄像头。</p>
-          <el-button
-            v-if="status.canRevoke"
-            type="danger"
-            plain
-            :disabled="revoking"
-            @click="openRevoke"
-            >{{ restricted ? '清理遗留模板' : '撤销人脸登记' }}</el-button
-          ><span v-else class="face-inactive-label">当前没有可撤销的有效模板</span>
+          <p>
+            立即撤销当前有效模板并阻止后续人脸登录。原账号密码与当前登录会话不受影响，全程无需摄像头。
+          </p>
+          <div class="face-action-foot">
+            <el-button
+              v-if="status.canRevoke"
+              type="danger"
+              plain
+              class="face-revoke-trigger"
+              :disabled="revoking"
+              @click="openRevoke"
+            >
+              {{ restricted ? '清理遗留模板' : '撤销人脸登记' }}
+            </el-button>
+            <span v-else class="face-inactive-label">当前没有可撤销的有效模板</span>
+          </div>
         </article>
       </section>
-      <section class="face-manage-card face-faq">
-        <h3>使用前了解一下</h3>
+
+      <section class="face-manage-card face-faq" aria-label="安全与使用说明">
+        <div class="face-faq-head">
+          <h3>安全与使用说明</h3>
+          <span>数据最小化 · 密码独立保障</span>
+        </div>
         <details>
-          <summary>人脸登录会替代我的密码吗？</summary>
+          <summary>人脸登录会替代我的原账号密码吗？</summary>
           <p>
-            不会。人脸登录是可选的辅助方式，你可随时使用原账号密码登录；人脸服务不可用也不影响密码登录。
+            不会。人脸登录是自愿开启的辅助方式，你随时可以使用原账号密码登录；即使人脸服务暂不可用，也不会影响密码登录与日常业务。
           </p>
         </details>
         <details>
-          <summary>采集的照片会保存在哪里？</summary>
+          <summary>采集过程中的图像会如何处理与保存？</summary>
           <p>
-            采集预览和序列仅在浏览器内存中短时保留，确认后提交服务端核验。正式方案默认不留存原始图像，仅保存加密模板；具体期限以登记时展示的正式说明为准。
+            采集预览与序列仅在浏览器内存中短时暂存，经本人确认后提交服务端核验。系统默认不留存原始照片或视频，仅存储加密特征模板；具体说明以登记时展示的处理条款为准。
           </p>
         </details>
         <details>
-          <summary>更新或撤销失败后怎么处理？</summary>
+          <summary>更新或撤销时遇到超时或中断如何确认结果？</summary>
           <p>
-            先刷新查询本人最新状态。若请求超时或中断，可能已经送达服务端，请先核对时间和状态，再决定是否重新操作。
+            请先点击页面右上角「刷新状态」核对本人最新状态与更新时间。由于网络中断前请求可能已送达服务端，确认最新状态后再决定是否重新发起操作。
           </p>
         </details>
       </section>
     </template>
+
     <el-dialog
       v-model="dialog"
-      title="确认撤销本人登记"
+      class="face-revoke-dialog"
+      title="确认撤销本人人脸登记"
       width="min(460px, calc(100vw - 32px))"
       :close-on-click-modal="false"
       :close-on-press-escape="!revoking"
       :show-close="!revoking"
       @closed="clearRevokeForm"
-      ><p class="face-revoke-explanation">
-        撤销后不能再使用当前人脸信息登录。你的密码和当前会话仍可正常使用。
+    >
+      <p class="face-revoke-explanation">
+        撤销后将无法继续使用当前人脸信息登录系统。你的账号密码与当前在线会话不受影响。
       </p>
-      <form @submit.prevent="submitRevoke">
-        <label for="revoke-password">请输入当前密码确认</label
-        ><el-input
+      <form class="face-revoke-form" @submit.prevent="submitRevoke">
+        <label for="revoke-password">当前账号密码</label>
+        <el-input
           id="revoke-password"
           v-model="password"
           type="password"
@@ -166,29 +231,33 @@
           show-password
           size="large"
           :disabled="revoking"
-          placeholder="当前账号密码"
+          placeholder="请输入当前账号密码以确认撤销"
           class="face-revoke-input"
         />
         <p v-if="revokeError" class="face-inline-error" role="alert">{{ revokeError }}</p>
-        <p v-if="retrySeconds" class="face-cooldown">请等待 {{ retrySeconds }} 秒后重试</p>
+        <p v-if="retrySeconds" class="face-cooldown optical-tabular">
+          触发频率保护，请等待 {{ retrySeconds }} 秒后重试
+        </p>
         <div class="face-dialog-actions">
-          <el-button :disabled="revoking" @click="dialog = false">保留登记</el-button
-          ><el-button
+          <el-button :disabled="revoking" @click="dialog = false">保留登记</el-button>
+          <el-button
             native-type="submit"
             type="danger"
             :loading="revoking"
             :disabled="!password || retrySeconds > 0"
-            >确认撤销</el-button
           >
+            确认撤销
+          </el-button>
         </div>
-      </form></el-dialog
-    >
+      </form>
+    </el-dialog>
   </div>
 </template>
+
 <script setup>
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import { useRouter } from 'vue-router'
-import { Refresh, Camera, ArrowRight, UserFilled, SwitchButton } from '@element-plus/icons-vue'
+import { Refresh, Camera, ArrowRight, SwitchButton, InfoFilled } from '@element-plus/icons-vue'
 import { useUserStore } from '../../stores/user.js'
 import {
   apiGetFaceStatus,
@@ -199,6 +268,7 @@ import {
   faceSyntheticEnabled,
 } from '../../api/face.js'
 import '../../features/face/face.css'
+
 const router = useRouter(),
   user = useUserStore()
 const status = ref(null),
@@ -213,6 +283,7 @@ const status = ref(null),
   noticeType = ref('info'),
   retryUntil = ref(0),
   now = ref(Date.now())
+
 const retrySeconds = computed(() => Math.max(0, Math.ceil((retryUntil.value - now.value) / 1000)))
 const restricted = computed(() => status.value?.roleRestricted || user.roleCode === 'SYSTEM_ADMIN')
 const canCapture = computed(
@@ -232,13 +303,15 @@ const stateDescription = computed(() =>
     ? '当前角色使用密码登录，可清理本人遗留模板。'
     : status.value?.status === 'ACTIVE'
       ? status.value.faceServiceAvailable
-        ? '已开启辅助登录方式，可更新或随时撤销。'
-        : '登记仍有效，采集与核验服务暂不可用。'
-      : '你可继续使用密码，也可自愿登记本人信息。',
+        ? '已开启辅助登录方式，可更新模板或随时撤销。'
+        : '现有登记仍保持有效，采集与核验服务暂不可用。'
+      : '你可继续使用密码登录，也可自愿登记本人人脸信息。',
 )
+
 let serial = 0,
   controller,
   timer
+
 async function loadStatus() {
   const id = ++serial
   controller?.abort()
@@ -261,6 +334,7 @@ async function loadStatus() {
     if (serial === id) loading.value = false
   }
 }
+
 function goCapture() {
   if (canCapture.value)
     router.push({
@@ -268,16 +342,19 @@ function goCapture() {
       query: { purpose: status.value.status === 'ACTIVE' ? 'update' : 'enroll' },
     })
 }
+
 function openRevoke() {
   if (!status.value?.canRevoke) return
   password.value = ''
   revokeError.value = ''
   dialog.value = true
 }
+
 function clearRevokeForm() {
   password.value = ''
   revokeError.value = ''
 }
+
 async function submitRevoke() {
   if (revoking.value || !password.value || retrySeconds.value) return
   revoking.value = true
@@ -311,17 +388,20 @@ async function submitRevoke() {
     revoking.value = false
   }
 }
+
 function formatTime(ts) {
   return ts
     ? new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' }).format(ts)
     : '—'
 }
+
 onMounted(() => {
   loadStatus()
   timer = setInterval(() => {
     now.value = Date.now()
   }, 250)
 })
+
 onBeforeUnmount(() => {
   serial++
   controller?.abort()
@@ -329,239 +409,465 @@ onBeforeUnmount(() => {
   clearInterval(timer)
 })
 </script>
+
 <style scoped>
 .face-manage {
-  max-width: 1120px;
+  max-width: 1080px;
   margin: 0 auto;
-  padding: 20px 16px 42px;
+  padding: 20px 16px 48px;
 }
+
 .face-manage-header {
   display: flex;
   justify-content: space-between;
+  align-items: flex-end;
+  gap: 16px;
+  margin-bottom: 24px;
+}
+
+.face-manage-kicker {
+  display: inline-flex;
   align-items: center;
-  gap: 18px;
-  margin-bottom: 25px;
-}
-.face-manage-header h1 {
-  font-size: 27px;
-  margin: 8px 0;
-}
-.face-manage-header p {
-  color: var(--face-muted);
-  font-size: 14px;
-  margin: 0;
-  line-height: 1.8;
-}
-.face-manage-card {
-  background: white;
-  border: 1px solid #e1e9e9;
-  border-radius: 15px;
-  padding: 26px;
-  margin-bottom: 18px;
-}
-.face-overview-heading {
-  display: flex;
-  gap: 18px;
-  align-items: center;
-}
-.face-overview-heading > .el-tag {
-  margin-left: auto;
-}
-.face-overview-heading .face-symbol {
-  margin: 0;
-  flex: none;
-}
-.face-overview-heading h2 {
-  font-size: 21px;
-  margin: 5px 0;
-}
-.face-overview-heading small {
+  gap: 6px;
   font-size: 12px;
-  color: var(--face-muted);
+  font-weight: 600;
+  color: var(--face-accent);
+  margin-bottom: 6px;
 }
-.face-overview-heading p {
-  font-size: 13px;
-  color: var(--face-muted);
-  line-height: 1.7;
+
+.face-manage-kicker i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--face-accent);
+}
+
+.face-manage-header h1 {
+  font-size: 26px;
+  font-weight: 600;
+  color: var(--face-ink);
+  margin: 0 0 6px;
+  line-height: 1.25;
+}
+
+.face-manage-header p {
   margin: 0;
+  font-size: 13.5px;
+  color: var(--face-muted);
+  line-height: 1.6;
 }
+
+.face-refresh-btn {
+  height: 38px;
+  border-radius: 8px;
+}
+
+/* Deep civic hero status panel */
+.face-hero-card {
+  border-radius: 16px;
+  padding: 24px;
+  margin-bottom: 20px;
+  color: #edf5f8;
+  background:
+    radial-gradient(ellipse 46% 80% at 92% 16%, rgba(78, 210, 188, 0.14) 0%, transparent 70%),
+    linear-gradient(135deg, #0c2133 0%, #113046 100%);
+  border: 1px solid #1e4661;
+  box-shadow: 0 12px 32px rgba(12, 31, 48, 0.14);
+}
+
+.face-hero-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.face-hero-identity {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+
+.face-hero-emblem {
+  width: 52px;
+  height: 52px;
+  flex: none;
+  border-radius: 14px;
+  background: rgba(6, 17, 27, 0.56);
+  border: 1px solid rgba(99, 216, 195, 0.3);
+  color: var(--face-accent-bright);
+  display: grid;
+  place-items: center;
+}
+
+.face-hero-account {
+  display: block;
+  font-size: 12px;
+  color: rgba(222, 236, 245, 0.88);
+  margin-bottom: 4px;
+}
+
+.face-hero-identity h2 {
+  margin: 0 0 4px;
+  font-size: 21px;
+  font-weight: 600;
+  color: #ffffff;
+  line-height: 1.3;
+}
+
+.face-hero-identity p {
+  margin: 0;
+  font-size: 13px;
+  color: rgba(214, 232, 242, 0.78);
+  line-height: 1.55;
+}
+
+.face-status-pill {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  font-size: 12.5px;
+  font-weight: 600;
+  background: rgba(255, 255, 255, 0.1);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  color: #dbeaf2;
+}
+
+.face-status-pill i {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #9bb4c4;
+}
+
+.face-status-pill.is-active {
+  background: rgba(22, 143, 130, 0.28);
+  border-color: rgba(78, 210, 188, 0.48);
+  color: #a4f0e2;
+}
+
+.face-status-pill.is-active i {
+  background: var(--face-accent-bright);
+}
+
+.face-status-pill.is-revoked {
+  background: rgba(183, 117, 22, 0.24);
+  border-color: rgba(240, 180, 75, 0.42);
+  color: #f6d598;
+}
+
+.face-status-pill.is-revoked i {
+  background: #f0b44b;
+}
+
 .face-date-grid {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
-  gap: 22px;
-  background: #f5f8f8;
+  gap: 12px;
+  margin-top: 20px;
+}
+
+.face-date-item {
+  padding: 12px 14px;
   border-radius: 10px;
-  margin-top: 24px;
-  padding: 18px;
+  background: rgba(7, 19, 30, 0.42);
+  border: 1px solid rgba(255, 255, 255, 0.08);
 }
-.face-date-grid small {
+
+.face-date-item small {
   display: block;
-  color: var(--face-muted);
   font-size: 12px;
-  margin-bottom: 8px;
+  color: rgba(218, 234, 244, 0.84);
+  margin-bottom: 6px;
 }
-.face-date-grid b {
-  font-size: 13px;
-  font-weight: 550;
+
+.face-date-item b {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: #ffffff;
 }
-.face-overview-footer {
-  border-top: 1px solid #edf1f1;
-  margin-top: 22px;
-  padding-top: 16px;
+
+.face-hero-footer {
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid rgba(255, 255, 255, 0.12);
   display: flex;
   justify-content: space-between;
+  align-items: center;
   gap: 12px;
-  color: var(--face-muted);
   font-size: 12px;
-  line-height: 1.8;
+  color: rgba(224, 238, 246, 0.88);
 }
-.face-overview-footer i {
-  display: inline-block;
+
+.face-service-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.face-service-state i {
   width: 7px;
   height: 7px;
-  background: #328d75;
   border-radius: 50%;
-  margin-right: 8px;
+  background: var(--face-accent-bright);
 }
-.face-overview-footer i.offline {
-  background: #bf914c;
+
+.face-service-state i.offline {
+  background: #f0b44b;
 }
-.face-overview-footer small {
-  font-size: 11px;
+
+/* Standard Cards */
+.face-manage-card {
+  background: var(--face-surface);
+  border: 1px solid var(--face-border);
+  border-radius: 14px;
+  padding: 24px;
+  margin-bottom: 20px;
 }
+
+.face-manage-notice {
+  margin-bottom: 20px;
+}
+
 .face-manage-actions {
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 18px;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 20px;
 }
+
 .face-action-card {
   display: flex;
-  align-items: flex-start;
   flex-direction: column;
+  margin-bottom: 20px;
+  transition: border-color 0.18s ease, box-shadow 0.18s ease;
 }
-.face-action-card h3 {
-  font-size: 17px;
-  margin: 16px 0 10px;
+
+.face-action-card:hover {
+  border-color: #c2d4de;
+  box-shadow: 0 8px 24px rgba(15, 36, 56, 0.05);
 }
-.face-action-card p {
-  line-height: 1.85;
-  font-size: 13px;
-  color: var(--face-muted);
-  margin: 0 0 22px;
-  flex: 1;
+
+.face-action-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 16px;
 }
-.face-action-card small {
-  font-size: 12px;
-  color: var(--face-muted);
-  margin-top: 10px;
-}
+
 .face-action-icon {
   width: 40px;
   height: 40px;
-  border-radius: 11px;
-  background: #edf7f5;
-  color: #157d75;
+  border-radius: 10px;
+  background: var(--face-accent-soft);
+  color: var(--face-accent);
   display: grid;
   place-items: center;
   font-size: 20px;
 }
-.face-action-icon.warning {
-  background: #fff3ee;
-  color: #b96d52;
+
+.face-action-icon.is-danger {
+  background: var(--face-danger-soft);
+  color: var(--face-danger);
 }
-.face-inactive-label {
-  background: #f2f5f5;
-  border-radius: 7px;
-  padding: 8px 12px;
-  color: #778c91;
-  font-size: 12px;
+
+.face-action-tag {
+  font-size: 11.5px;
+  color: var(--face-muted);
+  background: var(--face-surface-subtle);
+  padding: 4px 10px;
+  border-radius: 999px;
 }
-.face-manage-notice {
-  margin-bottom: 18px;
-}
-.face-faq h3 {
-  font-size: 16px;
+
+.face-action-card h3 {
   margin: 0 0 8px;
+  font-size: 17px;
+  font-weight: 600;
+  color: var(--face-ink);
 }
+
+.face-action-card p {
+  margin: 0 0 20px;
+  font-size: 13.5px;
+  line-height: 1.75;
+  color: var(--face-muted);
+  flex: 1;
+}
+
+.face-action-foot {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.face-action-foot small {
+  font-size: 12px;
+  color: var(--face-muted);
+}
+
+.face-revoke-trigger {
+  height: 40px;
+  border-radius: 8px;
+  font-weight: 600;
+  color: #b91c1c;
+  background-color: #fff5f5;
+  border-color: #f0b2b2;
+}
+
+.face-revoke-trigger:hover,
+.face-revoke-trigger:focus {
+  color: #991b1b;
+  background-color: #fee2e2;
+  border-color: #dc8686;
+}
+
+.face-inactive-label {
+  display: inline-flex;
+  align-items: center;
+  height: 36px;
+  padding: 0 12px;
+  border-radius: 8px;
+  background: var(--face-surface-subtle);
+  color: var(--face-muted);
+  font-size: 12.5px;
+}
+
+/* FAQ */
+.face-faq-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--face-border-soft);
+}
+
+.face-faq-head h3 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--face-ink);
+}
+
+.face-faq-head span {
+  font-size: 12px;
+  color: var(--face-muted);
+}
+
 .face-faq details {
-  padding: 15px 0;
-  border-bottom: 1px solid #eef2f2;
+  padding: 16px 0;
+  border-bottom: 1px solid var(--face-border-soft);
 }
+
 .face-faq details:last-child {
-  border: 0;
+  border-bottom: 0;
   padding-bottom: 0;
 }
+
 .face-faq summary {
-  font-size: 13px;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--face-ink);
   cursor: pointer;
-  line-height: 1.6;
-  color: #365965;
 }
-.face-faq p {
-  line-height: 1.9;
+
+.face-faq summary::-webkit-details-marker {
+  display: none;
+}
+
+.face-faq summary::after {
+  content: '+';
+  font-size: 16px;
+  font-weight: 400;
   color: var(--face-muted);
+  flex: none;
+}
+
+.face-faq details[open] summary::after {
+  content: '−';
+  color: var(--face-accent);
+}
+
+.face-faq details p {
+  margin: 10px 0 0;
   font-size: 13px;
-  margin: 12px 0 0;
+  line-height: 1.8;
+  color: var(--face-muted);
 }
+
+/* Revoke Dialog */
 .face-revoke-explanation {
-  line-height: 1.9;
-  color: #617583;
-  margin: 0 0 18px;
+  margin: 0 0 16px;
+  font-size: 13.5px;
+  line-height: 1.75;
+  color: var(--face-ink-secondary);
 }
+
+.face-revoke-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.face-revoke-form label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--face-ink);
+}
+
 .face-revoke-input {
-  margin: 10px 0 12px;
+  margin-bottom: 4px;
 }
+
 .face-dialog-actions {
   display: flex;
   justify-content: flex-end;
   gap: 10px;
-  margin-top: 24px;
+  margin-top: 16px;
 }
-.face-manage > .face-demo-banner {
-  margin-bottom: 18px;
+
+:global(.face-revoke-dialog.el-dialog) {
+  background-color: #ffffff !important;
+  border-radius: 14px;
+  box-shadow: 0 24px 64px rgba(8, 21, 33, 0.28);
 }
-@media (max-width: 640px) {
+
+@media (max-width: 720px) {
   .face-manage {
-    padding: 10px 0 24px;
+    padding: 12px 8px 28px;
   }
-  .face-manage-header h1 {
-    font-size: 22px;
+
+  .face-manage-header {
+    flex-direction: column;
+    align-items: flex-start;
   }
-  .face-manage-header p {
-    font-size: 12px;
-  }
-  .face-manage-header .el-button {
-    padding: 8px;
-  }
-  .face-manage-card {
+
+  .face-hero-card {
     padding: 20px;
   }
-  .face-overview-heading {
-    gap: 12px;
-    flex-wrap: wrap;
-  }
-  .face-overview-heading .face-symbol {
-    width: 45px;
-    height: 45px;
-    font-size: 22px;
-  }
-  .face-overview-heading h2 {
-    font-size: 18px;
-  }
-  .face-overview-heading > .el-tag {
-    margin-left: 0;
-  }
-  .face-date-grid {
-    grid-template-columns: 1fr;
-    gap: 15px;
-  }
-  .face-overview-footer {
+
+  .face-hero-top {
     flex-direction: column;
   }
+
+  .face-date-grid,
   .face-manage-actions {
     grid-template-columns: 1fr;
-    gap: 0;
   }
+
+  .face-hero-footer {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
   .face-dialog-actions .el-button {
     flex: 1;
   }
