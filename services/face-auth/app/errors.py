@@ -23,13 +23,22 @@ def valid_identifier(value: object) -> bool:
     return isinstance(value, str) and _IDENTIFIER.fullmatch(value) is not None
 
 
+LIVENESS_STAGES = frozenset({
+    "REVERSE_TURN", "ACTION_NOT_COMPLETED", "EMBEDDING_CONTINUITY_FAILED",
+    "GEOMETRY_CONTINUITY_FAILED", "PASSIVE_PAD_FAILED",
+})
+
+
 class FaceAnalyzeError(Exception):
-    def __init__(self, code: str, request_id: str | None = None) -> None:
+    def __init__(self, code: str, request_id: str | None = None, *,
+                 internal_reason: str | None = None, eligible_count: int | None = None) -> None:
         if code not in ERROR_HTTP_STATUS:
             raise ValueError("Unknown face error code")
         super().__init__(code)
         self.code = code
         self.request_id = request_id
+        self.internal_reason = internal_reason if internal_reason in LIVENESS_STAGES else None
+        self.eligible_count = eligible_count
 
 
 def build_reject_body(error_code: str, request_id: str | None = None) -> dict[str, str]:

@@ -35,3 +35,12 @@ export const CANDIDATE_CAPTURE_CONFIG = Object.freeze({
   captureBudgetMs: 40_000,
   submitReserveMs: 7_000,
 });
+
+// Vue-only margins; keep the versioned D4 diagnostic baseline reproducible.
+// Matrix angles and sampled crop statistics are not server yaw ratios or scores.
+export const SESSION_CAPTURE_CONFIG = Object.freeze({
+  ...CANDIDATE_CAPTURE_CONFIG,
+  frontMaxRoll: 14,
+  turnYawExitMin: 16,
+  quality: Object.freeze({ ...CANDIDATE_CAPTURE_CONFIG.quality, minBrightness: 48, maxBrightness: 205 }),
+});

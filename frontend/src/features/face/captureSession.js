@@ -1,8 +1,10 @@
 import {
   createCaptureState, reduceCapture, createSyntheticFrameSource, createSyntheticPoseAdapter,
   createCameraFrameSource, createMediaPipeWorkerAdapter, createFrameScheduler, createPoseSmoother,
-  encodeFrozenFrameJpeg, CANDIDATE_CAPTURE_CONFIG as GUIDE,
+  encodeFrozenFrameJpeg,
 } from '../../modules/face-capture/index.js'
+import { SESSION_CAPTURE_CONFIG as GUIDE } from '../../modules/face-capture/candidate-config.js'
+import { toImageAxisObservation } from './captureDirection.js'
 import { faceSyntheticEnabled } from '../../api/face.js'
 
 const COPY = {
@@ -21,7 +23,7 @@ const COPY = {
 
 // Vue resource adapter around the delivered pure reducer. No identity decision is made here.
 export class CaptureSession {
-  constructor() { this.state = createCaptureState(); this.resources = null; this.sequence = 0 }
+  constructor() { this.state = createCaptureState(GUIDE); this.resources = null; this.sequence = 0 }
   stopResources() {
     const job = this.resources; this.resources = null
     if (!job) return
@@ -73,7 +75,7 @@ export class CaptureSession {
     }
     this.stop()
     const previousEpoch = this.state.epoch
-    this.state = { ...createCaptureState(), epoch: previousEpoch }
+    this.state = { ...createCaptureState(GUIDE), epoch: previousEpoch }
     const clock = challenge.__faceClock
     if (!clock) { callbacks.onError(new Error('挑战时间信息缺失，请重新获取')); return }
     callbacks.onPreparing(faceSyntheticEnabled ? '正在准备合成帧联调' : '正在准备采集引导')
@@ -100,7 +102,7 @@ export class CaptureSession {
       } else {
         // Real asset admission/hosting is completed by the backend owner in the next phase.
         if (import.meta.env.VITE_FACE_MEDIAPIPE_ENABLED !== 'true') throw new Error('MODEL_UNAVAILABLE')
-        job.adapter = createMediaPipeWorkerAdapter()
+        job.adapter = createMediaPipeWorkerAdapter({ quality: GUIDE.quality })
         job.source = createCameraFrameSource({ facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } }, { video: this.video })
       }
       await job.adapter.ready()
@@ -110,7 +112,7 @@ export class CaptureSession {
         analyze: frame => job.adapter.analyze(frame),
         onResult: (observation, frozen) => {
           if (this.resources !== job || frozen.epoch !== this.state.epoch) return
-          return this.dispatch('OBSERVATION', { epoch: frozen.epoch, observation: job.smoother.update(observation, performance.now()) }, frozen)
+          return this.dispatch('OBSERVATION', { epoch: frozen.epoch, observation: job.smoother.update(toImageAxisObservation(observation), performance.now()) }, frozen)
         },
         onError: () => { if (this.resources === job) void this.dispatch('RESOURCE_ERROR', { reason: 'MODEL_UNAVAILABLE' }) },
         onDiscontinuity: reason => { if (this.resources === job) void this.dispatch('DISCONTINUITY', { reason }) },

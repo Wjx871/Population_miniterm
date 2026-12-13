@@ -146,8 +146,9 @@ function observe(s, o, now) {
   if (stage === 'TURN' && direction * raw.yaw <= -c.reverseYawLimit) {
     return resetGroup(s, now, s.challenge.action === 'TURN_LEFT' ? 'WRONG_LEFT' : 'WRONG_RIGHT');
   }
+  const rollLimit = stage === 'TURN' ? c.maxRoll : c.frontMaxRoll ?? c.maxRoll;
   const inside = (p) => {
-    if (!finitePose(p) || Math.abs(p.pitch) > c.maxPitch || Math.abs(p.roll) > c.maxRoll) return false;
+    if (!finitePose(p) || Math.abs(p.pitch) > c.maxPitch || Math.abs(p.roll) > rollLimit) return false;
     if (stage !== 'TURN') return Math.abs(p.yaw) <= (s.stable ? c.frontYawExit : c.frontYawEnter);
     const angle = direction * p.yaw;
     return angle >= (s.stable ? c.turnYawExitMin : c.turnYawEnterMin)

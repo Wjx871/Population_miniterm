@@ -4,7 +4,9 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 import hmac
+import json
 import logging
+import re
 from threading import BoundedSemaphore
 from time import monotonic_ns
 from typing import Any
@@ -26,6 +28,11 @@ from .pad_r02 import PAD_POLICY_VERSION, PREPROCESS_VERSION as PAD_PREPROCESS_VE
 from .vision_r01 import SFaceRecognizer, YuNetDetector, validate_embedding
 
 _LOG = logging.getLogger("face_auth")
+_ANALYSIS = logging.getLogger("face_auth.analysis")
+_ANALYSIS.setLevel(logging.INFO)
+if not _ANALYSIS.hasHandlers():  # Uvicorn configures its own loggers, not the root.
+    _ANALYSIS.addHandler(logging.StreamHandler())
+_JAVA_ID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
 _LIVENESS_KEYS = frozenset({"activePassed", "passivePassed", "continuityPassed"})
 
 
@@ -79,7 +86,7 @@ def _matches_token(request: Request, expected: str) -> bool:
 def _run_analysis(
     pipeline: R02FacePipeline, config: FaceAuthConfig, metadata: dict[str, str],
     frames: tuple[bytes, ...], started: int,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], int]:
     parsed = tuple(decode_jpeg(frame, config) for frame in frames)
     vision_result = pipeline.analyze(parsed, metadata["expectedAction"])
     index = vision_result.selected_frame_index
@@ -99,7 +106,7 @@ def _run_analysis(
         "qualitySummary": {"singleFace": True, "qualityGatePassed": True},
         "livenessSummary": {key: True for key in sorted(_LIVENESS_KEYS)},
         "elapsedMs": (monotonic_ns() - started) // 1_000_000,
-    }
+    }, vision_result.eligible_count
 
 
 def _observe_result(future: asyncio.Future) -> None:
@@ -143,20 +150,24 @@ def create_app(config: FaceAuthConfig, pipeline: R02FacePipeline | None = None) 
 
     @api.post("/internal/v1/face/analyze")
     async def analyze(request: Request):
-        if not _matches_token(request, config.internal_token):
-            return Response(status_code=401)
-        if not slots.acquire(blocking=False):
-            return _reject("SERVICE_NOT_READY")
-        request_id = None
-        worker_owns_slot = False
+        started = monotonic_ns()
+        request_id = action = eligible_count = frame_count = None
+        acquired = worker_owns_slot = False
+        code, stage = "INTERNAL_ERROR", "ERROR"
         try:
+            if not _matches_token(request, config.internal_token):
+                code, stage = "UNAUTHORIZED", "REJECT"
+                return Response(status_code=401)
+            acquired = slots.acquire(blocking=False)
+            if not acquired:
+                raise FaceAnalyzeError("SERVICE_NOT_READY")
             current, executor = api.state.pipeline, api.state.executor
             if current is None or executor is None:
-                return _reject("SERVICE_NOT_READY")
-            started = monotonic_ns()
+                raise FaceAnalyzeError("SERVICE_NOT_READY")
             parsed = await parse_multipart(request.headers.get("content-type", ""), request.stream(), config)
             data = parsed.metadata
             request_id = data["requestId"]
+            action, frame_count = data["expectedAction"], len(parsed.frames)
             if (
                 data["policyVersion"] != config.policy_version
                 or data["modelBundleVersion"] != config.model_bundle_version
@@ -172,18 +183,28 @@ def create_app(config: FaceAuthConfig, pipeline: R02FacePipeline | None = None) 
             result.add_done_callback(_observe_result)
             done, _ = await asyncio.wait({result}, timeout=config.analyze_timeout_ms / 1000)
             if not done:
-                _LOG.info("FACE_ANALYSIS_TIMEOUT")
-                return _reject("SERVICE_NOT_READY", request_id)
-            return JSONResponse(result.result())
+                code, stage = "SERVICE_NOT_READY", "TIMEOUT"
+                return _reject(code, request_id)
+            body, eligible_count = result.result()
+            response = JSONResponse(body)
+            code = stage = "PASS"
+            return response
         except FaceAnalyzeError as error:
-            recovered_id = request_id or (error.request_id if valid_identifier(error.request_id) else None)
-            return _reject(error.code, recovered_id)
+            request_id = request_id or (error.request_id if valid_identifier(error.request_id) else None)
+            code, stage, eligible_count = error.code, error.internal_reason or "REJECT", error.eligible_count
+            return _reject(code, request_id)
         except Exception:
-            _LOG.error("FACE_ANALYZE_UNEXPECTED")
             return _reject("INTERNAL_ERROR", request_id)
         finally:
-            if not worker_owns_slot:
+            if acquired and not worker_owns_slot:
                 slots.release()
+            # Do not echo arbitrary protocol identifiers or log late worker results.
+            _ANALYSIS.info(json.dumps({
+                "request_id": request_id if request_id and _JAVA_ID.fullmatch(request_id) else None,
+                "public_code": code, "internal_stage": stage, "expected_action": action,
+                "frame_count": frame_count, "eligible_count": eligible_count,
+                "elapsed_ms": (monotonic_ns() - started) // 1_000_000,
+            }, separators=(",", ":")))
 
     return api
 

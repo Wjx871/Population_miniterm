@@ -114,6 +114,38 @@ def _assert_example(response, case, definition):
     _validate(definition, response.json())
 
 
+def _analysis_logs(caplog):
+    return [json.loads(r.getMessage()) for r in caplog.records if r.name == "face_auth.analysis"]
+
+
+@pytest.mark.parametrize("stage", [
+    "REVERSE_TURN", "ACTION_NOT_COMPLETED", "EMBEDDING_CONTINUITY_FAILED",
+    "GEOMETRY_CONTINUITY_FAILED", "PASSIVE_PAD_FAILED",
+])
+def test_private_stage_does_not_change_public_reject(stage, caplog, monkeypatch):
+    pipeline = _pipeline(direction="TURN_RIGHT" if stage == "REVERSE_TURN" else "TURN_LEFT",
+                         real=stage != "PASSIVE_PAD_FAILED")
+    if stage == "ACTION_NOT_COMPLETED":
+        monkeypatch.setattr(pipeline._detector, "detect", lambda frame: _Detector().detect(np.zeros_like(frame)))
+    elif stage == "EMBEDDING_CONTINUITY_FAILED":
+        vectors = iter([UNIT_VECTOR, (0., 1.) + (0.,) * 126, UNIT_VECTOR, UNIT_VECTOR])
+        monkeypatch.setattr(pipeline._recognizer, "embed", lambda face: next(vectors))
+    elif stage == "GEOMETRY_CONTINUITY_FAILED":
+        monkeypatch.setattr("app.liveness_r02._stable_geometry", lambda *args: False)
+
+    identifier = "003f8262-54bd-4593-a68c-36e556148065"
+    with TestClient(create_app(CONFIG, pipeline)) as client:
+        response = _post(client, dict(METADATA, requestId=identifier))
+    assert response.status_code == 422
+    assert response.json() == {"requestId": identifier, "status": "REJECT", "errorCode": "LIVENESS_FAILED"}
+    [row] = _analysis_logs(caplog)
+    elapsed = row.pop("elapsed_ms")
+    assert type(elapsed) is int and elapsed >= 0
+    assert row == {"request_id": identifier, "internal_stage": stage, "public_code": "LIVENESS_FAILED",
+                   "expected_action": "TURN_LEFT", "frame_count": 4, "eligible_count": 4}
+    assert TEST_TOKEN not in caplog.text and repr(list(UNIT_VECTOR)) not in caplog.text
+
+
 def test_health_and_cpu_ready():
     with TestClient(create_app(CONFIG, _pipeline())) as client:
         for path, group, schema_name in [(HEALTH, "health", "healthResponse"), (READY, "ready", "readyResponse")]:
@@ -364,7 +396,10 @@ def test_timeout_holds_slot_until_worker_exits_and_ignores_late_sensitive_error(
             sleep(.02)
         assert recovered.status_code == 200
         _validate("analyzeResponse", recovered.json())
-    assert "FACE_ANALYSIS_TIMEOUT" in caplog.text
+    logs = _analysis_logs(caplog)
+    assert [row["internal_stage"] for row in logs].count("TIMEOUT") == 1
+    assert logs[0]["public_code"] == "SERVICE_NOT_READY"
+    assert logs[0]["eligible_count"] is None
     assert "confidential-late-worker-error" not in caplog.text
 
 
@@ -382,6 +417,10 @@ def test_success_does_not_spool_or_log_secrets(tmp_path, monkeypatch, caplog):
         assert response.status_code == 200
         _validate("analyzeResponse", response.json())
     assert list(tmp_path.iterdir()) == before
+    [row] = _analysis_logs(caplog)
+    assert row["internal_stage"] == row["public_code"] == "PASS"
+    assert row["eligible_count"] == 4
+    assert row["request_id"] is None  # arbitrary fixture string, not a Java UUID
     assert TEST_TOKEN not in caplog.text + response.text
     assert "embedding" not in caplog.text
     assert repr(list(UNIT_VECTOR)) not in caplog.text

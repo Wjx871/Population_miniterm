@@ -50,7 +50,7 @@ public final class HttpFaceInferenceClient implements FaceInferenceClient {
             @Value("${face.auth.inference.base-url:}") String baseUrl,
             @Value("${face.auth.inference.token:}") String token,
             @Value("${face.auth.inference.connect-timeout-ms:1500}") String connectTimeoutMs,
-            @Value("${face.auth.inference.read-timeout-ms:5000}") String readTimeoutMs,
+            @Value("${face.auth.inference.read-timeout-ms:8000}") String readTimeoutMs,
             @Value("${face.auth.model-bundle-version:}") String modelBundleVersion,
             @Value("${face.auth.preprocess-version:}") String preprocessVersion,
             @Value("${face.auth.policy-version:}") String policyVersion) {

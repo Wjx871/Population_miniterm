@@ -72,6 +72,7 @@ class LivenessPolicy:
 class R02SequenceResult:
     selected_frame_index: int
     embedding: Embedding
+    eligible_count: int
 
 
 def _is_frontal(metrics: FrameQualityMetrics, policy: LivenessPolicy) -> bool:
@@ -98,7 +99,7 @@ def _verify_action(
                     and abs(metrics[peak].coarse_roll_deg) <= policy.max_action_abs_roll
                 ):
                     return [eligible[i] for i in frontal_indices]
-    raise FaceAnalyzeError("LIVENESS_FAILED")
+    raise FaceAnalyzeError("LIVENESS_FAILED", internal_reason="ACTION_NOT_COMPLETED", eligible_count=len(eligible))
 
 
 def _quality_metrics(analysis: R01FrameAnalysis) -> FrameQualityMetrics:
@@ -179,9 +180,9 @@ class R02FacePipeline:
             elif observation.error_code is None:
                 eligible.append(observation)
         if len(eligible) < 3:
-            raise FaceAnalyzeError("LOW_QUALITY" if any_low_quality else "NO_FACE")
+            raise FaceAnalyzeError("LOW_QUALITY" if any_low_quality else "NO_FACE", eligible_count=len(eligible))
         if reverse_turn:
-            raise FaceAnalyzeError("LIVENESS_FAILED")
+            raise FaceAnalyzeError("LIVENESS_FAILED", internal_reason="REVERSE_TURN", eligible_count=len(eligible))
 
         frontal = _verify_action(eligible, direction, self._policy)
         selected = select_best_frontal_frame(frontal).frame_index
@@ -192,13 +193,12 @@ class R02FacePipeline:
 
         chosen = embeddings[selected]
         if any(_cosine(vec, chosen) < self._policy.continuity_min_cosine for vec in embeddings.values()):
-            raise FaceAnalyzeError("LIVENESS_FAILED")
+            raise FaceAnalyzeError("LIVENESS_FAILED", internal_reason="EMBEDDING_CONTINUITY_FAILED", eligible_count=len(eligible))
         for a, b in zip(eligible, eligible[1:]):
-            if (
-                _cosine(embeddings[a.frame_index], embeddings[b.frame_index]) < self._policy.continuity_min_cosine
-                or not _stable_geometry(_face(a), _face(b), self._policy)
-            ):
-                raise FaceAnalyzeError("LIVENESS_FAILED")
+            if _cosine(embeddings[a.frame_index], embeddings[b.frame_index]) < self._policy.continuity_min_cosine:
+                raise FaceAnalyzeError("LIVENESS_FAILED", internal_reason="EMBEDDING_CONTINUITY_FAILED", eligible_count=len(eligible))
+            if not _stable_geometry(_face(a), _face(b), self._policy):
+                raise FaceAnalyzeError("LIVENESS_FAILED", internal_reason="GEOMETRY_CONTINUITY_FAILED", eligible_count=len(eligible))
 
         # Evaluate every eligible frame, including any additional frame outside
         # the successful action triplet; a high score cannot hide another frame.
@@ -209,5 +209,5 @@ class R02FacePipeline:
         if any(type(result) is not bool for result in passive_results):
             raise FaceAnalyzeError("INTERNAL_ERROR")
         if not all(passive_results):
-            raise FaceAnalyzeError("LIVENESS_FAILED")
-        return R02SequenceResult(selected, validate_embedding(chosen))
+            raise FaceAnalyzeError("LIVENESS_FAILED", internal_reason="PASSIVE_PAD_FAILED", eligible_count=len(eligible))
+        return R02SequenceResult(selected, validate_embedding(chosen), len(eligible))
