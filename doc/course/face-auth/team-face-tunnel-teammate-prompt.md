@@ -8,9 +8,8 @@
 转发到我本机 127.0.0.1:18870。不需要安装 Tailscale，不要尝试直连 8870，
 不要索要或使用任何管理员账号、私钥或推理令牌。
 
-项目仓库：Wjx871/Population_miniterm，分支
-personal/walker/face-auth/team-service-access（已验收版本
-df66e8e1c254d58589489e2dc8b71217c83fb05b）。先拉取/切换到该分支，
+项目仓库：Wjx871/Population_miniterm。张蕊及本地 Agent 全程留在
+personal/walker/face-auth/full-stack-integration，不切回 team-service-access。
 阅读 doc/course/face-auth/team-face-tunnel-onboarding.md 中
 「队友首次授权」与本地密钥相关章节，再按下面步骤执行；
 与本文冲突时以仓库文档为准，但主机地址以本文的公网地址为准。

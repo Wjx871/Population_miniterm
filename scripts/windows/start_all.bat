@@ -41,7 +41,7 @@ REM env 加载完成后再开启延迟展开，避免配置值中的 ! 被错误
 setlocal EnableDelayedExpansion
 
 set "BACKEND_URL=http://127.0.0.1:!SERVER_PORT!"
-set "FRONTEND_URL=http://localhost:!FRONTEND_PORT!"
+set "FRONTEND_URL=http://127.0.0.1:!FRONTEND_PORT!"
 set "OCR_HEALTH_URL=http://127.0.0.1:!OCR_PORT!/health"
 
 echo.

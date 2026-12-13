@@ -4,6 +4,8 @@
 
 ## 一、Windows 首次准备与启动
 
+**全程留在 `personal/walker/face-auth/full-stack-integration`。** 公网提示词只用于 SSH 接入，不切回 `team-service-access`。使用启动器显示的 `http://127.0.0.1:<实际端口>`（默认 5180），不要用 localhost 书签，采集 Worker 只接受该 IPv4 回环源。
+
 **授权先于使用。** 旧的本机无相机合成验证不授予张蕊真人测试或资产使用、分发权限。资产许可、下载来源和网络准入先确认；真人采集、处理目的、传至 Azure 的范围及留存规则须另行明确获准并取得张蕊本人知情同意，再由本人操作。未完成时只做离线准备，不开摄像头。不要录屏、导出 HAR 或保存原图、向量、口令和令牌。
 
 用全新私有目录，JDK 17/21、Node 22.12+ 或 24、Python 3.10+、OpenSSH、官方 Windows MySQL 8.4.x ZIP（核验发行包后解压即可，不安装服务）。下例从仓库根 PowerShell 执行；先确认没有 DB、Spring、JWT、人脸或 Vite 环境覆盖。不要沿用 8.0.40 的 bin、数据目录或 3306。
@@ -32,6 +34,7 @@ $mysql84 = 'D:\tools\mysql-8.4.8-winx64' # 改为实际解压根目录
 
 ```text
 在新的私有目录只拉取 Wjx871/Population_miniterm 的 personal/walker/face-auth/full-stack-integration。
+全程留在此联调分支，忽略旧公网提示词中切回 team-service-access 的指令。按启动器实际端口打开 http://127.0.0.1:<端口>，不用 localhost。
 按 doc/course/face-auth/zhangrui-real-integration-handoff.md 第一节执行，先核查 JDK、Node、Python、OpenSSH、环境覆盖与端口。不要动现有 3306、8.0.40、旧库或密钥。
 安装前端依赖，确认资产授权后运行 face:assets 和 --verify-only；独立安装或复用已核验的官方 MySQL 8.4 ZIP，按示例创建私有 venv，首次 init，已有完整配置仅 start，冲突停止。只回报版本、端口和 READY。
 按 team-face-tunnel-teammate-prompt.md 在 tmp/ssh-yixun-face 创建专用 Ed25519 密钥，若已有则复用，绝不覆盖。只输出 .pub 公钥给我转给 walker；不得输出私钥、数据库密码、令牌或环境文件。
