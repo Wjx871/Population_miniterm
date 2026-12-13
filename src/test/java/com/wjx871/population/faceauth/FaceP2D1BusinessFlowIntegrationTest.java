@@ -150,9 +150,7 @@ class FaceP2D1BusinessFlowIntegrationTest {
         assertThat(revoked.path("templateVersion").isNull()).isTrue();
         assertRevokedTemplateCleared(username);
 
-        Challenge afterRevoke = publicChallenge(username); // D-12
-        error(upload(PUBLIC_FACE + "login", null, username, afterRevoke, SyntheticIdentity.A),
-                401, "FACE_AUTH_FAILED");
+        error(post(PUBLIC_FACE + "challenge", null, Map.of("username", username)), 401, "FACE_LOGIN_INELIGIBLE"); // D-12
         String fallbackJwt = login(username); // D-13
         success(call("POST", AUTH + "logout", fallbackJwt));
         assertThat(call("GET", AUTH + "me", fallbackJwt).status()).isEqualTo(401); // D-14
@@ -162,7 +160,7 @@ class FaceP2D1BusinessFlowIntegrationTest {
         // six distinct text fields, their versions, and ordered repeated JPEG parts in the loopback fixture.
         assertThat(FIXTURE.drainObservations()).containsExactly(
                 enrollment.observation(SyntheticIdentity.A), update.observation(SyntheticIdentity.A),
-                signIn.observation(SyntheticIdentity.A), afterRevoke.observation(SyntheticIdentity.A));
+                signIn.observation(SyntheticIdentity.A));
         assertThat(FIXTURE.invalidRequests()).isZero();
     }
 
@@ -178,11 +176,9 @@ class FaceP2D1BusinessFlowIntegrationTest {
         error(upload(PUBLIC_FACE + "login", null, "viewer", mismatched, SyntheticIdentity.B), 401, "FACE_AUTH_FAILED");
         assertThat(success(call("GET", AUTH + "me", viewer)).path("username").asText()).isEqualTo("viewer");
 
-        var unenrolled = publicChallenge("population");
-        error(upload(PUBLIC_FACE + "login", null, "population", unenrolled, SyntheticIdentity.A), 401, "FACE_AUTH_FAILED");
+        error(post(PUBLIC_FACE + "challenge", null, Map.of("username", "population")), 401, "FACE_LOGIN_INELIGIBLE");
         assertThat(FIXTURE.drainObservations()).containsExactly(
-                enrollment.observation(SyntheticIdentity.A), mismatched.observation(SyntheticIdentity.B),
-                unenrolled.observation(SyntheticIdentity.A));
+                enrollment.observation(SyntheticIdentity.A), mismatched.observation(SyntheticIdentity.B));
         assertThat(FIXTURE.invalidRequests()).isZero();
     }
 
@@ -259,12 +255,11 @@ class FaceP2D1BusinessFlowIntegrationTest {
         Challenge notIssued = new Challenge(randomSecret(32, true), "ENROLL", "TURN_LEFT", 6);
         error(upload(SELF + "enroll", admin, null, notIssued, SyntheticIdentity.A), 403, "FACE_FORBIDDEN");
         error(upload(SELF + "template/update", admin, null, notIssued, SyntheticIdentity.A), 403, "FACE_FORBIDDEN");
-        var signIn = publicChallenge("admin");
-        error(upload(PUBLIC_FACE + "login", null, "admin", signIn, SyntheticIdentity.A), 401, "FACE_AUTH_FAILED");
+        error(post(PUBLIC_FACE + "challenge", null, Map.of("username", "admin")), 401, "FACE_LOGIN_INELIGIBLE");
         assertThat(revoke(admin).path("status").asText()).isEqualTo("REVOKED");
         assertRevokedTemplateCleared("admin");
         assertThat(success(call("GET", AUTH + "me", admin)).path("username").asText()).isEqualTo("admin");
-        assertThat(FIXTURE.drainObservations()).containsExactly(signIn.observation(SyntheticIdentity.A));
+        assertThat(FIXTURE.drainObservations()).isEmpty();
         assertThat(FIXTURE.invalidRequests()).isZero();
     }
 

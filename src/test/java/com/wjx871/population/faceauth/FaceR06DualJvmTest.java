@@ -124,8 +124,10 @@ class FaceR06DualJvmTest {
 
             proveSingleConsumption(a, b, db, inference, user, evidence);
             proveJwtAndLogout(a, b, db, user, evidence);
+            String stale = issue(a, user.username());
+            String pending = issue(a, user.username());
             proveRevokeDuringInference(a, b, db, inference, passwordToken, user, evidence);
-            proveSharedRateLimit(a, b, db, inference, user, evidence);
+            proveSharedRateLimit(a, b, db, inference, user, evidence, stale, pending);
             assertEquals(0, inference.errors.get(), "synthetic provider reported an invalid request");
         }
         System.out.println(evidence + " cleanup both JVMs exited; both app and synthetic HTTP listeners closed");
@@ -208,12 +210,11 @@ class FaceR06DualJvmTest {
     }
 
     private static void proveSharedRateLimit(Node a, Node b, JdbcTemplate db, InferenceFixture inference,
-                                             ScenarioUser user, String evidence) throws Exception {
-        String username = user.unenrolled();
-        for (int i = 0; i < 5; i++) {
-            expectError(a.upload(FACE_LOGIN, null, username, issue(a, username)), 401, "FACE_AUTH_FAILED");
-        }
-        String id = issue(a, username);
+                                             ScenarioUser user, String evidence, String stale, String id) throws Exception {
+        String username = user.username();
+        expectError(a.postJson(CHALLENGE, null, Map.of("username", username)), 401, "FACE_LOGIN_INELIGIBLE");
+        // Two concurrent attempts, one successful login and one in-flight revocation preceded this fifth attempt.
+        expectError(a.upload(FACE_LOGIN, null, username, stale), 401, "FACE_AUTH_FAILED");
         int calls = inference.calls.get();
         var limited = b.upload(FACE_LOGIN, null, username, id);
         var data = expectError(limited, 429, "RATE_LIMITED");
@@ -222,7 +223,7 @@ class FaceR06DualJvmTest {
         assertEquals(Integer.toString(retry), limited.retryAfter);
         assertEquals("ISSUED", challengeState(db, id));
         assertEquals(calls, inference.calls.get());
-        System.out.printf("%s rate A five attempts=401 B next=429 Retry-After=%ds challenge=ISSUED%n", evidence, retry);
+        System.out.printf("%s rate A/B five attempts B next=429 Retry-After=%ds challenge=ISSUED%n", evidence, retry);
     }
 
     private static CompletableFuture<Reply> submit(ExecutorService pool, Node node, String user, String id,

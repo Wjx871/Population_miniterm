@@ -73,7 +73,7 @@ class FaceLoginChallengeIntegrationTest {
     }
 
     @Test
-    void publicChallengesHaveSameShapeTtlAndPolicyAcrossAccountStates() throws Exception {
+    void onlyEligibleAccountsReceiveBoundChallenges() throws Exception {
         var eligibleVersion = active(1);
         active(2);
         db.update("UPDATE face_template SET status='REVOKED', revoked_at=CURRENT_TIMESTAMP, "
@@ -83,8 +83,14 @@ class FaceLoginChallengeIntegrationTest {
         active(5); // seeded disabled role
 
         var challengeIds = new HashSet<String>();
-        for (String username : new String[]{" viewer ", "population", "admin", "disabled", "disabled-role",
+        for (String username : new String[]{" viewer ", "viewer", "population", "admin", "disabled", "disabled-role",
                 "approver", "unknown-r05-fixture", "Viewer"}) {
+            if (!"viewer".equals(username.trim())) {
+                var denied = read(mvc.perform(challenge(username, REMOTE)).andExpect(status().isUnauthorized())
+                        .andExpect(jsonPath("$.message").value("当前无法使用人脸登录，请使用密码登录。")));
+                assertThat(denied.get("data")).isEqualTo(json.valueToTree(Map.of("errorCode", "FACE_LOGIN_INELIGIBLE")));
+                continue;
+            }
             var response = read(mvc.perform(challenge(username, REMOTE)).andExpect(status().isOk())
                     .andExpect(jsonPath("$.code").value(200)).andExpect(jsonPath("$.message").value("ok"))
                     .andExpect(jsonPath("$.timestamp").isNumber()));
@@ -115,36 +121,31 @@ class FaceLoginChallengeIntegrationTest {
                     .isEqualTo(properties.getChallengeTtlSeconds());
             assertThat(data.get("expiresAt").asLong())
                     .isEqualTo(inserted.expiresAt().toInstant(ZoneOffset.UTC).toEpochMilli());
-            if ("viewer".equals(username.trim())) {
-                assertThat(inserted.userId()).isEqualTo(1L);
-                assertThat(inserted.templateVersion()).isEqualTo(eligibleVersion);
-            } else {
-                assertThat(inserted.userId()).isNull();
-                assertThat(inserted.templateVersion()).isNull();
-            }
+            assertThat(inserted.userId()).isEqualTo(1L);
+            assertThat(inserted.templateVersion()).isEqualTo(eligibleVersion);
         }
-        assertThat(countChallenges()).isEqualTo(8);
+        assertThat(countChallenges()).isEqualTo(2);
         verify(inference, never()).analyze(anyString(), anyString(), anyList());
     }
 
     @Test
     void usernameBucketUsesTrimmedNameIndependentlyOfRemoteAddress() throws Exception {
         for (int i = 1; i <= 10; i++) {
-            mvc.perform(challenge(" joint-r05-fixture ", "192.0.2." + i)).andExpect(status().isOk());
+            mvc.perform(challenge(" joint-r05-fixture ", "192.0.2." + i)).andExpect(status().isUnauthorized());
         }
         requireLimited(mvc.perform(challenge("joint-r05-fixture", "192.0.2.11")));
-        assertThat(countChallenges()).isEqualTo(10);
-        mvc.perform(challenge("different-r05-fixture", "192.0.2.11")).andExpect(status().isOk());
+        assertThat(countChallenges()).isZero();
+        mvc.perform(challenge("different-r05-fixture", "192.0.2.11")).andExpect(status().isUnauthorized());
     }
 
     @Test
     void ipBucketUsesConnectionAddressAndIgnoresForwardingHeaders() throws Exception {
         for (int i = 1; i <= 30; i++) {
-            mvc.perform(spoofedForwarding(i)).andExpect(status().isOk());
+            mvc.perform(spoofedForwarding(i)).andExpect(status().isUnauthorized());
         }
         requireLimited(mvc.perform(spoofedForwarding(31)));
-        assertThat(countChallenges()).isEqualTo(30);
-        mvc.perform(challenge("ip-r05-fixture-31", "192.0.2.201")).andExpect(status().isOk());
+        assertThat(countChallenges()).isZero();
+        mvc.perform(challenge("ip-r05-fixture-31", "192.0.2.201")).andExpect(status().isUnauthorized());
     }
 
     @Test

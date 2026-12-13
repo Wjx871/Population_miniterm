@@ -165,7 +165,7 @@ class FaceLoginIntegrationTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"unknown", "unenrolled", "revoked", "disabled", "disabled-role", "admin"})
-    void ineligibleAccountsShareOneFailureAfterInference(String state) throws Exception {
+    void previouslyIssuedUnboundChallengesStillFailAfterInference(String state) throws Exception {
         String username = switch (state) {
             case "unknown" -> UNKNOWN;
             case "disabled", "disabled-role", "admin" -> state;
@@ -181,9 +181,9 @@ class FaceLoginIntegrationTest {
             case "admin" -> seedActive(3, MODEL, PREPROCESS, POLICY);
             default -> { }
         }
-        var challenge = challenge(username);
-        assertNoToken(submit(username, challenge.id()), 401, "FACE_AUTH_FAILED");
-        assertThat(challengeStatus(challenge.id())).isEqualTo("CONSUMED");
+        var challenge = challenges.issueLoginChallenge(username, null, null);
+        assertNoToken(submit(username, challenge.challengeId()), 401, "FACE_AUTH_FAILED");
+        assertThat(challengeStatus(challenge.challengeId())).isEqualTo("CONSUMED");
         verify(inference, times(1)).analyze(anyString(), anyString(), anyList());
         assertSingleFailedAudit();
     }
@@ -251,10 +251,10 @@ class FaceLoginIntegrationTest {
         seedActive(1, MODEL, PREPROCESS, POLICY);
         when(inference.analyze(anyString(), anyString(), anyList())).thenThrow(new FaceAuthException(code));
         for (String username : new String[]{UNKNOWN, "population", "viewer"}) {
-            var challenge = challenge(username);
-            assertNoToken(submit(username, challenge.id()), 422, code.name());
-            assertNoToken(submit(username, challenge.id()), 409, "CHALLENGE_INVALID");
-            assertThat(challengeStatus(challenge.id())).isEqualTo("CONSUMED");
+            var challenge = challenges.issueLoginChallenge(username, null, null);
+            assertNoToken(submit(username, challenge.challengeId()), 422, code.name());
+            assertNoToken(submit(username, challenge.challengeId()), 409, "CHALLENGE_INVALID");
+            assertThat(challengeStatus(challenge.challengeId())).isEqualTo("CONSUMED");
         }
         verify(inference, times(3)).analyze(anyString(), anyString(), anyList());
         assertRedactedAudit();
@@ -277,6 +277,7 @@ class FaceLoginIntegrationTest {
 
     @Test
     void mismatchExpiryAndNonLoginChallengeNeverReachInference() throws Exception {
+        seedActive(1, MODEL, PREPROCESS, POLICY);
         var challenge = challenge("viewer");
         assertNoToken(submit("population", challenge.id()), 409, "CHALLENGE_INVALID");
         assertThat(challengeStatus(challenge.id())).isEqualTo("ISSUED");
@@ -292,6 +293,7 @@ class FaceLoginIntegrationTest {
 
     @Test
     void disabledServiceAndUnsupportedPartsDoNotConsumeChallenge() throws Exception {
+        seedActive(1, MODEL, PREPROCESS, POLICY);
         var challenge = challenge("viewer");
         assertNoToken(mvc.perform(upload(LOGIN, "viewer", "embedding", challenge.id())), 400, "INVALID_REQUEST");
         assertNoToken(mvc.perform(upload(LOGIN, "viewer", "frames[]", challenge.id())), 400, "INVALID_REQUEST");
@@ -304,6 +306,7 @@ class FaceLoginIntegrationTest {
 
     @Test
     void postConsumptionCapturePolicyRemainsEnforced() throws Exception {
+        seedActive(1, MODEL, PREPROCESS, POLICY);
         var oldMax = properties.getMaxFrames();
         var oldTarget = properties.getTargetFrames();
         var oldBytes = properties.getMaxFrameBytes();
@@ -331,6 +334,7 @@ class FaceLoginIntegrationTest {
 
     @Test
     void userLimitAppliesAcrossSocketAddresses() throws Exception {
+        seedActive(1, MODEL, PREPROCESS, POLICY);
         for (int i = 0; i < 5; i++) {
             String socket = "192.0.2." + (10 + i);
             assertNoToken(submitFrom("viewer", "opaque", socket, null), 409, "CHALLENGE_INVALID");
@@ -343,6 +347,7 @@ class FaceLoginIntegrationTest {
 
     @Test
     void ipLimitUsesSocketRatherThanClientForwardedHeaders() throws Exception {
+        seedActive(1, MODEL, PREPROCESS, POLICY);
         String socket = "192.0.2.42";
         for (int i = 0; i < 20; i++) {
             assertNoToken(submitFrom("fixture-user-" + i, "opaque", socket, "198.51.100." + (i + 1)),

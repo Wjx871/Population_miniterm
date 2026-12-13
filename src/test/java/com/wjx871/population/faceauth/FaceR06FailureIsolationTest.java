@@ -294,8 +294,13 @@ class FaceR06FailureIsolationTest {
         String faceBearer = "Bearer " + data(mvc.perform(upload(VIEWER, issuedForSuccess))
                 .andExpect(status().isOk())).path("token").asText();
         mvc.perform(get(ME).header("Authorization", faceBearer)).andExpect(status().isOk());
-        String issuedForRejection = issueChallenge("r06-synthetic-unknown-username");
-        faceFailure(upload("r06-synthetic-unknown-username", issuedForRejection), 401, "FACE_AUTH_FAILED");
+        faceFailure(challengeRequest("r06-synthetic-unknown-username"), 401, "FACE_LOGIN_INELIGIBLE");
+        String issuedForRejection = issueChallenge(VIEWER);
+        var different = new float[128];
+        different[2] = 1;
+        when(inference.analyze(anyString(), anyString(), anyList()))
+                .thenReturn(new FaceInferenceResult(MODEL, PREPROCESS, POLICY, different));
+        faceFailure(upload(VIEWER, issuedForRejection), 401, "FACE_AUTH_FAILED");
         mvc.perform(get(ME).header("Authorization", passwordBearer)).andExpect(status().isOk());
 
         String issuedForException = issueChallenge(VIEWER);

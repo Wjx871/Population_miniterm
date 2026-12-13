@@ -26,13 +26,14 @@ class FaceLoginChallengeService {
         try {
             var snapshot = snapshots.findActiveSnapshot(normalizedUsername);
             // A database collation alias is not a separate eligible login name or rate-limit bucket.
-            if (snapshot != null && (!normalizedUsername.equals(snapshot.username())
+            if (snapshot == null || !normalizedUsername.equals(snapshot.username())
                     || !"ENABLED".equals(snapshot.userStatus()) || !"ENABLED".equals(snapshot.roleStatus())
-                    || FaceStatusService.restricted(snapshot.roleCode()))) {
-                snapshot = null;
+                    || snapshot.roleCode() == null || FaceStatusService.restricted(snapshot.roleCode())
+                    || snapshot.templateVersion() == null || snapshot.templateVersion().isBlank()) {
+                throw new FaceAuthException(FaceErrorCode.FACE_LOGIN_INELIGIBLE);
             }
-            return challenges.issueLoginChallenge(normalizedUsername, snapshot == null ? null : snapshot.userId(),
-                    snapshot == null ? null : snapshot.templateVersion());
+            return challenges.issueLoginChallenge(normalizedUsername, snapshot.userId(),
+                    snapshot.templateVersion());
         } catch (DataAccessException | TransactionException ex) {
             throw unavailable();
         }

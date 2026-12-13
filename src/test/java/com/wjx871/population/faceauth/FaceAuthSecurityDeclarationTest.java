@@ -133,9 +133,7 @@ class FaceAuthSecurityDeclarationTest {
         error(mvc.perform(upload(LOGIN, "p1-security-fixture", "frames[]", "opaque")), 400, "INVALID_REQUEST");
 
         enableFaceAuth();
-        mvc.perform(jsonPost(CHALLENGE, challengeBody)).andExpect(status().isOk())
-                .andExpect(jsonPath("$.data.purpose").value("LOGIN"))
-                .andExpect(jsonPath("$.data.challengeId").isNotEmpty());
+        error(mvc.perform(jsonPost(CHALLENGE, challengeBody)), 401, "FACE_LOGIN_INELIGIBLE");
     }
 
     @Test

@@ -5,6 +5,7 @@ import org.springframework.http.HttpStatus;
 public enum FaceErrorCode {
     INVALID_REQUEST(HttpStatus.BAD_REQUEST, "请求内容无效，请检查后重试"),
     AUTH_REQUIRED(HttpStatus.UNAUTHORIZED, "请重新登录"),
+    FACE_LOGIN_INELIGIBLE(HttpStatus.UNAUTHORIZED, "当前无法使用人脸登录，请使用密码登录。"),
     FACE_AUTH_FAILED(HttpStatus.UNAUTHORIZED, "人脸验证未通过，请重试或使用密码登录"),
     FACE_FORBIDDEN(HttpStatus.FORBIDDEN, "当前账号不允许执行此操作"),
     TEMPLATE_CONFLICT(HttpStatus.CONFLICT, "人脸模板状态已变更，请刷新后重试"),

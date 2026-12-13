@@ -179,7 +179,10 @@ export function useFaceFlow() {
     } catch (error) {
       if (!current(id)) return
       const code = extractFaceErrorCode(error)
-      if (code === 'REAUTH_FAILED' || code === 'CONSENT_REQUIRED') {
+      if (isLogin.value && code === 'FACE_LOGIN_INELIGIBLE') {
+        inlineError.value = faceErrorText(error)
+        step.value = 'account'
+      } else if (code === 'REAUTH_FAILED' || code === 'CONSENT_REQUIRED') {
         inlineError.value = faceErrorText(error)
         step.value = 'consent'
       } else if (

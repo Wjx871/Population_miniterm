@@ -115,7 +115,7 @@ class FaceR06AccountConsistencyTest {
 
     @Test
     @Order(1)
-    void samePassProbeKeepsAccountFailuresUniformAndMeasuresBothEndpoints() throws Exception {
+    void onlyEligibleAccountsProceedToComparison() throws Exception {
         // The service clears each buffer after inference, so return a fresh copy of the same synthetic value.
         when(inference.analyze(anyString(), anyString(), anyList()))
                 .thenAnswer(ignored -> new FaceInferenceResult(MODEL, PREPROCESS, POLICY, unit(0)));
@@ -133,7 +133,7 @@ class FaceR06AccountConsistencyTest {
             exerciseRound(rotation++, null);
             for (int i = 0; i < SAMPLES_PER_BATCH; i++) exerciseRound(rotation++, warm);
         }
-        verify(inference, times(Bucket.values().length * (1 + WARMUP_ROUNDS + BATCHES * (1 + SAMPLES_PER_BATCH))))
+        verify(inference, times(2 * (1 + WARMUP_ROUNDS + BATCHES * (1 + SAMPLES_PER_BATCH))))
                 .analyze(anyString(), anyString(), anyList());
         System.out.println("R06 CP-33 MockMvc/H2, ms: cold=first pair per fixture in one initialized Spring context; "
                 + "warm=rotated sequential rounds with prefilled rate buckets; percentiles=nearest rank");
@@ -145,20 +145,20 @@ class FaceR06AccountConsistencyTest {
 
     @Test
     @Order(2)
-    void visualAndServiceFailuresPrecedeAccountRejectionAndSubmitLimitIsUniform() throws Exception {
+    void eligibleChallengesRetainVisualErrorsAndSubmitLimits() throws Exception {
         for (var code : List.of(FaceErrorCode.NO_FACE, FaceErrorCode.MULTI_FACE, FaceErrorCode.LOW_QUALITY,
                 FaceErrorCode.LIVENESS_FAILED, FaceErrorCode.FACE_SERVICE_UNAVAILABLE)) {
             doThrow(new FaceAuthException(code)).when(inference).analyze(anyString(), anyString(), anyList());
-            for (var bucket : Bucket.values()) {
+            for (var bucket : List.of(Bucket.ACTIVE_MATCH, Bucket.ACTIVE_NONMATCH)) {
                 var challenge = challengeData(perform(challenge(bucket, bucket.address())).response());
                 assertError(perform(login(bucket, challenge)).response(), code);
             }
         }
-        for (var bucket : Bucket.values()) {
+        for (var bucket : List.of(Bucket.ACTIVE_MATCH, Bucket.ACTIVE_NONMATCH)) {
             var challenge = challengeData(perform(challenge(bucket, bucket.address())).response());
             assertError(perform(login(bucket, challenge)).response(), FaceErrorCode.RATE_LIMITED);
         }
-        verify(inference, times(5 * Bucket.values().length)).analyze(anyString(), anyString(), anyList());
+        verify(inference, times(5 * 2)).analyze(anyString(), anyString(), anyList());
         when(inference.isConfigured()).thenReturn(false);
         for (var bucket : Bucket.values()) {
             assertError(perform(challenge(bucket, bucket.address())).response(), FaceErrorCode.FACE_SERVICE_UNAVAILABLE);
@@ -170,7 +170,12 @@ class FaceR06AccountConsistencyTest {
     void challengeUsesSameTtlAndUserAndAddressLimitsForEveryAccountState() throws Exception {
         for (var bucket : Bucket.values()) {
             for (int i = 0; i < 10; i++) {
-                var data = challengeData(perform(challenge(bucket, bucket.address())).response());
+                var response = perform(challenge(bucket, bucket.address())).response();
+                if (!bucket.eligible()) {
+                    assertError(response, FaceErrorCode.FACE_LOGIN_INELIGIBLE);
+                    continue;
+                }
+                var data = challengeData(response);
                 if (i == 0) assertStoredTtl(data);
             }
             assertError(perform(challenge(bucket, "198.51.100.100")).response(), FaceErrorCode.RATE_LIMITED);
@@ -179,7 +184,9 @@ class FaceR06AccountConsistencyTest {
         String sharedAddress = "192.0.2.250";
         for (int i = 0; i < 30; i++) {
             var bucket = Bucket.values()[i % Bucket.values().length];
-            challengeData(perform(challenge(bucket, sharedAddress)).response());
+            var response = perform(challenge(bucket, sharedAddress)).response();
+            if (bucket.eligible()) challengeData(response);
+            else assertError(response, FaceErrorCode.FACE_LOGIN_INELIGIBLE);
         }
         for (var bucket : Bucket.values()) {
             assertError(perform(challenge(bucket, sharedAddress)).response(), FaceErrorCode.RATE_LIMITED);
@@ -198,6 +205,10 @@ class FaceR06AccountConsistencyTest {
 
     private Pair exercisePair(Bucket bucket) throws Exception {
         var issued = perform(challenge(bucket, bucket.address()));
+        if (!bucket.eligible()) {
+            assertError(issued.response(), FaceErrorCode.FACE_LOGIN_INELIGIBLE);
+            return new Pair(issued.nanos(), 0, null);
+        }
         var challenge = challengeData(issued.response());
         var submitted = perform(login(bucket, challenge));
         if (bucket == Bucket.ACTIVE_MATCH) {
@@ -305,6 +316,7 @@ class FaceR06AccountConsistencyTest {
 
     private static void report(Bucket bucket, String phase, List<Pair> samples) {
         reportEndpoint(bucket, phase, "FAPI06", samples.stream().mapToLong(Pair::issueNs).sorted().toArray());
+        if (!bucket.eligible()) return;
         reportEndpoint(bucket, phase, "FAPI07", samples.stream().mapToLong(Pair::submitNs).sorted().toArray());
         if ("warm".equals(phase)) {
             long left = samples.stream().filter(pair -> "TURN_LEFT".equals(pair.action())).count();
@@ -323,6 +335,7 @@ class FaceR06AccountConsistencyTest {
         ACTIVE_MATCH, ACTIVE_NONMATCH, UNKNOWN, NOT_ENROLLED, REVOKED, DISABLED_USER, DISABLED_ROLE,
         SYSTEM_ADMIN_LEGACY_ACTIVE;
 
+        boolean eligible() { return this == ACTIVE_MATCH || this == ACTIVE_NONMATCH; }
         long userId() { return 9_000L + ordinal(); }
         String username() { return "r06-fixture-" + ordinal(); }
         String address() { return "192.0.2." + (100 + ordinal()); }

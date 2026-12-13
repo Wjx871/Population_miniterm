@@ -107,6 +107,7 @@ export function extractRetryAfter(err) {
 export function faceErrorText(err) {
   const code = extractFaceErrorCode(err)
   const text = {
+    FACE_LOGIN_INELIGIBLE: '当前无法使用人脸登录，请使用密码登录。',
     FACE_AUTH_FAILED: '人脸验证未通过，请重试或使用密码登录',
     AUTH_REQUIRED: '登录状态已失效，请重新登录',
     FACE_FORBIDDEN: '当前账号不支持此操作，请刷新本人状态',

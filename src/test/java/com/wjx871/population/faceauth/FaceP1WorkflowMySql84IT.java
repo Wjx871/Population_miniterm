@@ -265,16 +265,12 @@ class FaceP1WorkflowMySql84IT {
         error(reauth(admin, "UPDATE", true, CONSENT, PASSWORD), 403, "FACE_FORBIDDEN");
 
         for (String name : List.of(promoted.name(), revoked.name(), "p1-unknown-" + UUID.randomUUID())) {
-            var id = loginChallenge(name, IP);
-            assertThat(challenge(id).userId()).isNull();
-            assertThat(challenge(id).template()).isNull();
-            noToken(faceLogin(name, id, IP), 401, "FACE_AUTH_FAILED");
-            assertThat(challenge(id).status()).isEqualTo("CONSUMED");
+            rejectChallenge(name);
         }
         var result = data(revoke(admin, PASSWORD).andExpect(status().isOk()));
         assertThat(result.path("status").asText()).isEqualTo("REVOKED");
         assertThat(result.path("canEnroll").asBoolean()).isFalse();
-        assertThat(provider.calls.get()).isEqualTo(5);
+        assertThat(provider.calls.get()).isEqualTo(2);
     }
 
     @Test
@@ -475,17 +471,10 @@ class FaceP1WorkflowMySql84IT {
                 SELECT COUNT(*) FROM face_challenge WHERE challenge_id_hash=? AND normalized_username=?
                 """, Integer.class, hash(canonicalId), alias))
                 .as("historical MySQL collation really equates the spellings").isEqualTo(1);
-        var aliasId = loginChallenge(alias, IP);
-        assertThat(challenge(aliasId).userId()).isNull();
-        assertThat(challenge(aliasId).template()).isNull();
-
+        rejectChallenge(alias);
         noToken(faceLogin(alias, canonicalId, IP), 409, "CHALLENGE_INVALID");
         assertThat(challenge(canonicalId).status()).isEqualTo("ISSUED");
         assertThat(provider.calls.get()).isEqualTo(1);
-        noToken(faceLogin(exact, aliasId, IP), 409, "CHALLENGE_INVALID");
-        assertThat(challenge(aliasId).status()).isEqualTo("ISSUED");
-        noToken(faceLogin(alias, aliasId, IP), 401, "FACE_AUTH_FAILED");
-        assertThat(challenge(aliasId).status()).isEqualTo("CONSUMED");
         faceLogin(exact, canonicalId, IP).andExpect(status().isOk());
         assertThat(challenge(canonicalId).status()).isEqualTo("CONSUMED");
     }
@@ -502,13 +491,17 @@ class FaceP1WorkflowMySql84IT {
         assertThat(retryAfter(faceLogin(exact, matched, IP))).isEqualTo(60);
         assertThat(challenge(matched).status()).isEqualTo("ISSUED");
         String alias = exact.toUpperCase(Locale.ROOT);
-        var unmatched = loginChallenge(alias, IP);
-        assertThat(challenge(unmatched).userId()).isNull();
-        assertThat(challenge(unmatched).template()).isNull();
+        rejectChallenge(alias);
         noToken(faceLogin(alias, matched, IP), 409, "CHALLENGE_INVALID");
-        noToken(faceLogin(alias, unmatched, IP), 401, "FACE_AUTH_FAILED");
         assertThat(challenge(matched).status()).isEqualTo("ISSUED");
-        assertThat(provider.calls.get()).isEqualTo(2);
+        assertThat(provider.calls.get()).isEqualTo(1);
+    }
+
+    private void rejectChallenge(String name) throws Exception {
+        keepRate("LOGIN_CHALLENGE_USER", name);
+        keepRate("LOGIN_CHALLENGE_IP", IP);
+        error(mvc.perform(remote(jsonPost(CHALLENGE, Map.of("username", name)), IP)), 401, "FACE_LOGIN_INELIGIBLE")
+                .andExpect(jsonPath("$.data.challengeId").doesNotExist());
     }
 
     private Account account(String role) {
