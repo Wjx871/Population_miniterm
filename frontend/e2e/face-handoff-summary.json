@@ -1,0 +1,148 @@
+{
+  "date": "2026-12-13",
+  "baseline": "5ef2a86c10c108f66a8319ff76c37f75d8b1c961",
+  "branch": "personal/zhangrui/face-auth/vue-integration",
+  "scope": "Vue frontend + isolated Java face-mock with synthetic frames; not real identity verification",
+  "unit": {
+    "passed": 265,
+    "failed": 0
+  },
+  "build": "PASS",
+  "scenarios": [
+    {
+      "scenario": "M01",
+      "variant": "",
+      "result": "PASS"
+    },
+    {
+      "scenario": "M01",
+      "variant": "enroll422",
+      "result": "PASS"
+    },
+    {
+      "scenario": "M02",
+      "variant": "",
+      "result": "PASS"
+    },
+    {
+      "scenario": "M03",
+      "variant": "",
+      "result": "PASS"
+    },
+    {
+      "scenario": "M04",
+      "variant": "",
+      "result": "PASS"
+    },
+    {
+      "scenario": "M05",
+      "variant": "",
+      "result": "PASS"
+    },
+    {
+      "scenario": "M06",
+      "variant": "",
+      "result": "PASS"
+    },
+    {
+      "scenario": "M06",
+      "variant": "LIVENESS_FAILED",
+      "result": "PASS"
+    },
+    {
+      "scenario": "M06",
+      "variant": "LOW_QUALITY",
+      "result": "PASS"
+    },
+    {
+      "scenario": "M06",
+      "variant": "MULTI_FACE",
+      "result": "PASS"
+    },
+    {
+      "scenario": "M07",
+      "variant": "",
+      "result": "PASS"
+    },
+    {
+      "scenario": "M07",
+      "variant": "update-failed",
+      "result": "PASS"
+    },
+    {
+      "scenario": "M08",
+      "variant": "",
+      "result": "PASS"
+    },
+    {
+      "scenario": "M09",
+      "variant": "",
+      "result": "PASS"
+    },
+    {
+      "scenario": "M10",
+      "variant": "",
+      "result": "PASS"
+    },
+    {
+      "scenario": "M11",
+      "variant": "",
+      "result": "PASS"
+    },
+    {
+      "scenario": "M11",
+      "variant": "template-conflict",
+      "result": "PASS"
+    },
+    {
+      "scenario": "M12",
+      "variant": "",
+      "result": "PASS"
+    },
+    {
+      "scenario": "M13",
+      "variant": "",
+      "result": "PASS"
+    },
+    {
+      "scenario": "M14",
+      "variant": "",
+      "result": "PASS"
+    },
+    {
+      "scenario": "M14",
+      "variant": "eight",
+      "result": "PASS"
+    }
+  ],
+  "ux": [
+    {
+      "name": "mobile-password-fallback",
+      "result": "PASS"
+    },
+    {
+      "name": "cancel-during-capture",
+      "result": "PASS"
+    },
+    {
+      "name": "late-challenge-cancel",
+      "result": "PASS"
+    },
+    {
+      "name": "cancel-upload-query-result",
+      "result": "PASS"
+    },
+    {
+      "name": "non-json-413",
+      "result": "PASS"
+    },
+    {
+      "name": "non-json-502",
+      "result": "PASS"
+    }
+  ],
+  "limitations": [
+    "Real camera/MediaPipe asset admission and hosting are pending backend-owner integration.",
+    "No Azure, real MySQL, accuracy, PAD, HTTPS or multi-instance acceptance is claimed."
+  ]
+}

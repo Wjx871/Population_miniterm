@@ -14,6 +14,9 @@
             {{ userStore.roleLabel }}
           </el-tag>
         </span>
+        <el-button class="logout-btn" text @click="router.push('/face/manage')">
+          <el-icon><UserFilled /></el-icon> 个人安全
+        </el-button>
         <el-button class="logout-btn" text @click="handleLogout">
           <el-icon class="logout-icon"><SwitchButton /></el-icon> 退出
         </el-button>
@@ -249,7 +252,8 @@ function getGroupIcon(groupName) {
     '业务办理': 'Switch',
     '扩展业务': 'StarFilled',
     '查询统计': 'DataAnalysis',
-    '系统管理': 'Setting'
+    '系统管理': 'Setting',
+    '个人安全': 'UserFilled'
     ,'智能办理助手': 'ChatDotRound'
   };
   return map[groupName] || 'Menu';
