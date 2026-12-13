@@ -1,9 +1,10 @@
-import { defineConfig } from 'vite'
+import { defineConfig, loadEnv } from 'vite'
+import { faceGuide } from './tools/face-guide-dev.mjs'
 import vue from '@vitejs/plugin-vue'
 
 // https://vite.dev/config/
-export default defineConfig({
-  plugins: [vue()],
+export default defineConfig(({ command, mode, isPreview }) => ({
+  plugins: [vue(), faceGuide(command === 'serve' && !isPreview, loadEnv(mode, process.cwd(), 'VITE_FACE_'))],
   server: {
     // 端口由启动脚本通过 VITE_DEV_PORT 传入，默认 5180
     port: Number(process.env.VITE_DEV_PORT) || 5180,
@@ -18,4 +19,4 @@ export default defineConfig({
       },
     },
   }
-})
+}))

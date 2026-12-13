@@ -2,9 +2,12 @@ import { createHash } from 'node:crypto';
 import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { homedir } from 'node:os';
+import { existsSync } from 'node:fs';
 import { gunzipSync } from 'node:zlib';
 
-export const ASSET_ROOT = 'D:/CodexTemp/p2-d2-guide-assets';
+export const ASSET_ROOT = process.platform === 'win32' && existsSync('D:/CodexTemp/p2-d2-guide-assets')
+  ? 'D:/CodexTemp/p2-d2-guide-assets' : join(homedir(), '.yixun', 'p2-d2-guide-assets');
 export const LOCK_URL = new URL('manifest.lock.json', import.meta.url);
 const REPO_ROOT = fileURLToPath(new URL('../../../', import.meta.url));
 const VERSION = '0.10.35';

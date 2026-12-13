@@ -14,6 +14,18 @@ export const routes = [
     meta: { title: '登录' }
   },
   {
+    path: '/face/login',
+    name: 'FaceLogin',
+    component: () => import('../views/face/FaceScan.vue'),
+    meta: { title: '人脸登录' }
+  },
+  {
+    path: '/face/register',
+    name: 'FaceRegister',
+    component: () => import('../views/face/FaceScan.vue'),
+    meta: { title: '人脸登记', requiresAuth: true }
+  },
+  {
     path: '/app',
     name: 'AppShell',
     component: () => import('../layouts/MainLayout.vue'),
@@ -25,6 +37,13 @@ export const routes = [
         name: 'PolicyAssistant',
         component: () => import('../views/assistant/PolicyAssistant.vue'),
         meta: { title: '政策办理知识助手', minLevel: 1, permission: PERMISSIONS.POPULATION_VIEW, menu: false, group: '智能办理助手', order: 20, icon: 'ChatDotRound' }
+      },
+      {
+        path: '/face/manage',
+        name: 'FaceManage',
+        component: () => import('../views/face/FaceManage.vue'),
+        // 本人安全设置：所有有效会话可查询；各操作由服务端能力字段决定。
+        meta: { title: '人脸登录管理', minLevel: 1, menu: true, group: '个人安全', order: 90, icon: 'UserFilled' }
       },
       {
         path: '/home',

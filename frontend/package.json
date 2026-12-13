@@ -4,6 +4,7 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
+    "face:assets": "node tools/p2-d2-guide-assets/fetch_and_verify_assets.mjs",
     "dev": "vite --open",
     "build": "vite build",
     "preview": "vite preview",

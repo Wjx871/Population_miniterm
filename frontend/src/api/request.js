@@ -42,7 +42,9 @@ function handleForbidden(message, config) {
 
 request.interceptors.request.use((config) => {
   const userStore = useUserStore()
-  if (userStore.accessToken) {
+  if (config.facePublic) {
+    delete config.headers.Authorization
+  } else if (userStore.accessToken) {
     config.headers.Authorization = `${userStore.tokenType || 'Bearer'} ${userStore.accessToken}`
   }
   if (config.data instanceof FormData) delete config.headers['Content-Type']
@@ -50,14 +52,15 @@ request.interceptors.request.use((config) => {
 }, (error) => Promise.reject(error))
 
 request.interceptors.response.use((response) => {
-  if (response.config.rawResponse) return response
   const result = response.data
-  if (!result || typeof result.code === 'undefined') return result
-  if (result.code >= 200 && result.code < 300) return result.data
+  if (!result || typeof result.code === 'undefined') return response.config.rawResponse ? response : result
+  if (result.code >= 200 && result.code < 300) return response.config.rawResponse ? response : result.data
   if (result.code === 401) {
-    void handleUnauthorized(result.message)
-    return Promise.reject(new Error(result.message || '未授权'))
+    // 公开人脸登录的 401 是本次验证失败，不触发全局退出跳转（接口契约 12 节）
+    if (!response.config?.facePublic) void handleUnauthorized(result.message)
+    return Promise.reject(response.config?.faceLocal ? { config: response.config, response } : result)
   }
+  if (response.config?.faceLocal) return Promise.reject({ config: response.config, response: { ...response, status: result.code } })
   if (result.code === 403) {
     handleForbidden(result.message, response.config)
     return Promise.reject(new Error(result.message || '无权执行该操作'))
@@ -67,19 +70,21 @@ request.interceptors.response.use((response) => {
 }, (error) => {
   const status = error.response?.status
   const message = error.response?.data?.message
+  const faceLocal = !!error.config?.faceLocal
   if (status === 409 || error.response?.data?.code === 409) return Promise.reject(error)
   if (status === 401) {
-    void handleUnauthorized(message)
+    // 公开人脸登录的 401 是本次验证失败，不触发全局退出跳转（接口契约 12 节）
+    if (!error.config?.facePublic) void handleUnauthorized(message)
   } else if (status === 403) {
-    handleForbidden(message || '无权执行该操作 (403)', error.config)
+    if (!faceLocal) handleForbidden(message || '无权执行该操作 (403)', error.config)
   } else if (status === 410) {
     // 由下载等业务调用方解释资源已失效。
   } else if (status === 404) {
-    ElMessage.error(message || '请求的资源不存在或无权查看')
+    if (!faceLocal) ElMessage.error(message || '请求的资源不存在或无权查看')
   } else if (error.response) {
-    ElMessage.error(message || '请求失败')
+    if (!faceLocal) ElMessage.error(message || '请求失败')
   } else {
-    ElMessage.error(message || '网络异常，请检查后端服务是否启动')
+    if (!faceLocal) ElMessage.error(message || '网络异常，请检查后端服务是否启动')
   }
   return Promise.reject(error)
 })

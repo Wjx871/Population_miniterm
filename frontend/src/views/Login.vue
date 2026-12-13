@@ -137,6 +137,12 @@
             </el-form-item>
           </el-form>
 
+          <div class="face-login-entry">
+            <el-button type="primary" plain class="face-login-button" @click="goFaceLogin">
+              <el-icon><Camera /></el-icon>&nbsp;人脸登录
+            </el-button>
+          </div>
+
           <div class="mock-tip">
             <el-icon><CircleCheck /></el-icon>
             <span>测试账号: admin / 123456</span>
@@ -160,8 +166,8 @@
 <script setup>
 import { ref, reactive, onMounted, nextTick } from 'vue';
 import { useRouter, useRoute } from 'vue-router';
-import { 
-  User, Lock, Warning, StarFilled, UserFilled, HomeFilled, Switch, Postcard, TrendCharts, CircleCheck, Setting
+import {
+  User, Lock, Warning, StarFilled, UserFilled, HomeFilled, Switch, Postcard, TrendCharts, CircleCheck, Setting, Camera
 } from '@element-plus/icons-vue';
 import { ElMessage } from 'element-plus';
 import { useUserStore } from '../stores/user';
@@ -192,12 +198,16 @@ const rules = {
 };
 
 onMounted(() => {
-  const savedUsername = localStorage.getItem('saved_username');
+  const savedUsername = typeof route.query.username === 'string' ? route.query.username : localStorage.getItem('saved_username');
   if (savedUsername) {
     loginForm.username = savedUsername;
     rememberMe.value = true;
   }
 });
+
+const goFaceLogin = () => {
+  router.push({ path: '/face/login', query: { ...(loginForm.username ? { username: loginForm.username } : {}), ...(typeof route.query.redirect === 'string' ? { redirect: route.query.redirect } : {}) } });
+};
 
 const handleLoginSubmit = () => {
   if (!loginFormRef.value) return;
@@ -491,6 +501,15 @@ const handleLoginSubmit = () => {
 .login-button:hover {
   background-color: #1d4ed8;
   border-color: #1d4ed8;
+}
+
+.face-login-entry {
+  margin-top: 18px;
+}
+.face-login-button {
+  width: 100%;
+  height: 42px;
+  border-radius: 6px;
 }
 
 .mock-tip {
