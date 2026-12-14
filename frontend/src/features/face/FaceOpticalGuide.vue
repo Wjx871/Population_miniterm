@@ -1,194 +1,227 @@
 <template>
-  <div class="optical-capture">
-    <div
-      class="optical-stage"
-      :class="[
-        `is-${tone}`,
-        { 'is-ready': ready, 'is-locked': isLocked, 'is-turning': ready && phase === 1 },
-      ]"
-    >
-      <video
-        v-show="!syntheticEnabled"
-        :ref="bindVideo"
-        autoplay
-        playsinline
-        muted
-        aria-label="本人摄像头预览"
-      ></video>
-      <canvas
-        v-if="syntheticEnabled"
-        :ref="bindSynthetic"
-        width="640"
-        height="480"
-        aria-label="合成帧联调预览"
-        class="optical-synthetic-canvas"
-      ></canvas>
-
-      <!-- Precision optical HUD & three-stage arc reticle -->
-      <svg
-        class="optical-reticle"
-        viewBox="0 0 400 300"
-        preserveAspectRatio="xMidYMid slice"
-        aria-hidden="true"
-      >
-        <defs>
-          <mask :id="maskId">
-            <rect width="400" height="300" fill="white" />
-            <ellipse cx="200" cy="146" rx="90" ry="110" fill="black" />
-          </mask>
-        </defs>
-
-        <!-- Calibrated vignette mask -->
-        <rect width="400" height="300" class="optical-scrim" :mask="`url(#${maskId})`" />
-
-        <!-- Subtle optical hairline guides -->
-        <g class="optical-axis-ticks">
-          <line x1="200" y1="24" x2="200" y2="32" />
-          <line x1="200" y1="260" x2="200" y2="268" />
-          <line x1="98" y1="146" x2="106" y2="146" />
-          <line x1="294" y1="146" x2="302" y2="146" />
-        </g>
-
-        <!-- Four precision corner brackets -->
-        <g class="optical-corners">
-          <path d="M94 52 V34 H112" />
-          <path d="M288 34 H306 V52" />
-          <path d="M94 240 V258 H112" />
-          <path d="M288 258 H306 V240" />
-        </g>
-
-        <!-- Inner contour reference ring -->
-        <ellipse cx="200" cy="146" rx="90" ry="110" class="optical-inner-ring" />
-
-        <!-- 3-segment progress track (Front / Turn / Return) -->
-        <g class="optical-track-group">
-          <path
-            v-for="(seg, idx) in segments"
-            :key="`track-${idx}`"
-            :d="seg.d"
-            pathLength="100"
-            class="optical-arc-track"
-          />
-          <path
-            v-for="(seg, idx) in segments"
-            :key="`fill-${idx}`"
-            :d="seg.d"
-            pathLength="100"
-            class="optical-arc-fill"
-            :class="{ 'is-active': phase === idx && !seg.complete, 'is-complete': seg.complete }"
-            :style="{ strokeDashoffset: `${100 - seg.percent}` }"
-          />
-        </g>
-
-        <!-- Directional turn guide (Left / Right) -->
-        <g v-if="ready && phase === 1 && direction === '左'" class="optical-turn-cue is-left">
-          <path d="M84 114 Q68 146 84 178" class="optical-cue-arc" />
-          <path d="M68 124 Q55 146 68 168" class="optical-cue-arc is-outer" />
-          <path d="M52 146 H34 M42 138 L34 146 L42 154" class="optical-cue-arrow" />
-        </g>
-        <g v-else-if="ready && phase === 1 && direction === '右'" class="optical-turn-cue is-right">
-          <path d="M316 114 Q332 146 316 178" class="optical-cue-arc" />
-          <path d="M332 124 Q345 146 332 168" class="optical-cue-arc is-outer" />
-          <path d="M348 146 H366 M358 138 L366 146 L358 154" class="optical-cue-arrow" />
-        </g>
-        <!-- Return-to-center balanced ticks -->
-        <g v-else-if="ready && phase === 2" class="optical-return-cue">
-          <path d="M72 146 H86 M80 140 L86 146 L80 152" />
-          <path d="M328 146 H314 M320 140 L314 146 L320 152" />
-        </g>
-      </svg>
-
-      <!-- Minimal top HUD strip -->
-      <div class="optical-hud-top">
-        <span class="optical-badge">
-          {{ syntheticEnabled ? '联调合成预览' : '镜像预览' }}
-        </span>
-        <div v-if="ready" class="optical-stability" :aria-label="`姿态稳定进度 ${stableClamped}/${stableTarget}`">
-          <span class="optical-stability-label">{{ isLocked ? '姿态已锁定' : '稳态校准' }}</span>
-          <span class="optical-stability-bars" aria-hidden="true">
-            <i
-              v-for="idx in stableTarget"
-              :key="idx"
-              :class="{ filled: idx <= stableClamped }"
-            ></i>
-          </span>
+  <div class="optical-studio" :class="[`is-${tone}`, { 'is-ready': ready }]">
+    <!-- Left / Main Visual Hero: Precision Machined Porcelain-Glass Optical Barrel -->
+    <div class="optical-lens-stage">
+      <div class="optical-instrument">
+        <!-- Subtle floating status pill anchored directly above the lens so left/right centers lock-align -->
+        <div class="optical-live-pill" role="status" aria-live="polite">
+          <span class="optical-live-dot" aria-hidden="true"></span>
+          <span class="optical-live-text">{{ livePillLabel }}</span>
         </div>
-      </div>
 
-      <!-- Camera warm-up overlay -->
-      <div v-if="!ready" class="optical-preparing" role="status">
-        <div class="optical-spinner" aria-hidden="true"></div>
-        <div class="optical-preparing-text">
-          <b>{{ hint || '正在准备采集' }}</b>
-          <small>请保持光线均匀，仅本人面对镜头</small>
-        </div>
-      </div>
-    </div>
+        <!-- Soft state-reactive studio fill glow (doubles as gentle natural face lighting) -->
+        <div class="optical-halo" aria-hidden="true"></div>
 
-    <!-- Live guidance bar -->
-    <div class="optical-guidance" :class="`is-${tone}`" aria-live="polite">
-      <div class="optical-guidance-main">
-        <span class="optical-status-dot" aria-hidden="true"></span>
-        <div class="optical-guidance-copy">
-          <strong>{{ hint }}</strong>
-          <p>{{ actionInstruction }}</p>
-        </div>
-      </div>
-      <div class="optical-pose-chip" :class="{ 'is-turn': phase === 1 }" aria-hidden="true">
-        <svg viewBox="0 0 40 40" width="32" height="32">
-          <circle cx="20" cy="20" r="17" fill="none" stroke="currentColor" stroke-opacity="0.22" stroke-width="1.5" />
-          <g
-            class="optical-head-glyph"
-            :style="{
-              transform:
-                phase === 1
-                  ? direction === '左'
-                    ? 'translateX(-4px)'
-                    : 'translateX(4px)'
-                  : 'translateX(0)',
-            }"
-          >
-            <ellipse cx="20" cy="20" rx="8.5" ry="10.5" fill="none" stroke="currentColor" stroke-width="1.6" />
-            <circle cx="17" cy="18.5" r="1.15" fill="currentColor" />
-            <circle cx="23" cy="18.5" r="1.15" fill="currentColor" />
-            <path d="M17.5 23.5 Q20 25.3 22.5 23.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+        <!-- Tactile multi-layered sculpted porcelain & brushed titanium bezel -->
+        <div class="optical-bezel" aria-hidden="true"></div>
+
+        <!-- Tightly-fitted precision outer SVG dial: 60 machined ticks + 3-arc progress + directional arc cues -->
+        <svg
+          class="optical-dial"
+          viewBox="-54 -16 568 492"
+          fill="none"
+          aria-hidden="true"
+        >
+          <!-- Outer hairline precision groove -->
+          <circle cx="230" cy="230" r="228" class="optical-outer-hairline" />
+
+          <!-- 60 radial precision vernier ticks -->
+          <g class="optical-ticks">
+            <line
+              v-for="tick in radialTicks"
+              :key="tick.index"
+              :x1="tick.x1"
+              :y1="tick.y1"
+              :x2="tick.x2"
+              :y2="tick.y2"
+              class="optical-tick"
+              :class="{
+                'is-major': tick.major,
+                'is-lit': tick.lit,
+                'is-lead': tick.lead,
+              }"
+            />
+          </g>
+
+          <!-- 3-segment smooth perimeter progress arcs -->
+          <g class="optical-arcs">
+            <path
+              v-for="(seg, idx) in segments"
+              :key="`track-${idx}`"
+              :d="seg.d"
+              pathLength="100"
+              class="optical-arc-track"
+            />
+            <path
+              v-for="(seg, idx) in segments"
+              v-show="seg.percent > 0"
+              :key="`fill-${idx}`"
+              :d="seg.d"
+              pathLength="100"
+              class="optical-arc-fill"
+              :class="{ 'is-active': phase === idx && !seg.complete, 'is-complete': seg.complete }"
+              :style="{ strokeDashoffset: `${100 - seg.percent}` }"
+            />
+          </g>
+
+          <!-- Phase 1: External Left Turn Light-Guide Arcs (outside r=228, never blocking video) -->
+          <g v-if="ready && phase === 1 && direction === '左'" class="optical-turn-cue is-left">
+            <path d="M-4 176 A 244 244 0 0 0 -4 284" class="optical-cue-arc" />
+            <path d="M-18 194 A 258 258 0 0 0 -18 266" class="optical-cue-arc is-outer" />
+            <path d="M-24 230 L-47 230 M-37 220 L-48 230 L-37 240" class="optical-cue-arrow" />
+          </g>
+
+          <!-- Phase 1: External Right Turn Light-Guide Arcs (outside r=228, never blocking video) -->
+          <g v-else-if="ready && phase === 1 && direction === '右'" class="optical-turn-cue is-right">
+            <path d="M464 176 A 244 244 0 0 1 464 284" class="optical-cue-arc" />
+            <path d="M478 194 A 258 258 0 0 1 478 266" class="optical-cue-arc is-outer" />
+            <path d="M484 230 L507 230 M497 220 L508 230 L497 240" class="optical-cue-arrow" />
+          </g>
+
+          <!-- Phase 2: Symmetrical Return-to-Center Convergence Cues -->
+          <g v-else-if="ready && phase === 2" class="optical-return-cue">
+            <path d="M-44 230 H-14 M-24 221 L-14 230 L-24 239" class="optical-return-left" />
+            <path d="M504 230 H474 M484 221 L474 230 L484 239" class="optical-return-right" />
           </g>
         </svg>
-        <span>{{ poseBadgeText }}</span>
+
+        <!-- Large Circular Live Camera Aperture (~496px live view on 1080p desktop) -->
+        <div class="optical-aperture face-camera">
+          <video
+            v-show="!syntheticEnabled"
+            :ref="bindVideo"
+            autoplay
+            playsinline
+            muted
+            disablepictureinpicture
+            controlslist="nodownload noplaybackrate noremoteplayback"
+            aria-label="本人摄像头预览"
+          ></video>
+          <canvas
+            v-if="syntheticEnabled"
+            :ref="bindSynthetic"
+            width="640"
+            height="480"
+            aria-label="合成帧联调预览"
+            class="optical-synthetic-canvas"
+          ></canvas>
+
+          <!-- Transparent interaction shield prevents Edge / Chromium floating video PiP overlay -->
+          <div class="optical-video-shield" aria-hidden="true"></div>
+
+          <!-- Minimal precision optical reticle inside lens (hidden while camera warms up to prevent ghosting) -->
+          <svg v-if="ready" class="optical-lens-overlay" viewBox="0 0 320 320" fill="none" aria-hidden="true">
+            <defs>
+              <clipPath :id="clipId">
+                <ellipse cx="160" cy="156" rx="96" ry="122" />
+              </clipPath>
+              <linearGradient :id="beamId" x1="62" y1="0" x2="258" y2="0" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#0F8A7E" stop-opacity="0" />
+                <stop offset="28%" stop-color="#2DD4BF" stop-opacity="0.46" />
+                <stop offset="50%" stop-color="#E6FFFA" stop-opacity="0.82" />
+                <stop offset="72%" stop-color="#2DD4BF" stop-opacity="0.46" />
+                <stop offset="100%" stop-color="#0F8A7E" stop-opacity="0" />
+              </linearGradient>
+            </defs>
+
+            <!-- 4 minimal cardinal fiducial hairlines -->
+            <line x1="160" y1="10" x2="160" y2="21" class="optical-lens-tick" />
+            <line x1="160" y1="299" x2="160" y2="310" class="optical-lens-tick" />
+            <line x1="10" y1="160" x2="21" y2="160" class="optical-lens-tick" />
+            <line x1="299" y1="160" x2="310" y2="160" class="optical-lens-tick" />
+
+            <!-- Soft face placement contour -->
+            <ellipse cx="160" cy="156" rx="96" ry="122" class="optical-face-contour" />
+
+            <!-- Clipped feathered optical scan plane -->
+            <g v-if="ready && (tone === 'guiding' || tone === 'locked')" :clip-path="`url(#${clipId})`">
+              <line
+                x1="62"
+                y1="156"
+                x2="258"
+                y2="156"
+                :stroke="`url(#${beamId})`"
+                class="optical-scan-beam"
+              />
+            </g>
+          </svg>
+
+          <!-- Warm-up overlay -->
+          <div v-if="!ready" class="optical-preparing" role="status">
+            <div class="optical-spinner" aria-hidden="true"></div>
+            <b>{{ hint || '正在启动摄像头' }}</b>
+            <small>请保持光线均匀，正视镜头</small>
+          </div>
+        </div>
       </div>
     </div>
 
-    <!-- Three-phase progress stepper -->
-    <div class="optical-phases" role="list" aria-label="采集动作阶段">
-      <div
-        v-for="(item, idx) in phaseItems"
-        :key="item.label"
-        role="listitem"
-        class="optical-phase-card"
-        :class="{ active: phase === idx && !item.complete, complete: item.complete }"
-      >
-        <div class="optical-phase-top">
-          <span class="optical-phase-index">{{ item.complete ? '✓' : idx + 1 }}</span>
-          <b>{{ item.label }}</b>
-          <small class="optical-tabular">{{ item.count }}/{{ item.target }}</small>
-        </div>
-        <div class="optical-phase-bar">
-          <span :style="{ width: `${item.percent}%` }"></span>
-        </div>
+    <!-- Right Editorial Guidance Console with 3D Kinetic Head-Pose Demonstration -->
+    <aside class="optical-coach-panel" aria-live="polite">
+      <div class="optical-coach-header">
+        <span class="optical-stage-index optical-tabular">
+          <b>0{{ Math.min(3, phase + 1) }}</b>
+          <small>/ 03</small>
+        </span>
+        <span class="optical-stage-label">{{ currentPhaseBadge }}</span>
       </div>
-    </div>
 
-    <div class="optical-footer">
-      <p class="face-form-footnote">姿态到位后自动采集，无需手动拍照。未到位时会持续等待。</p>
-      <el-button class="face-full face-secondary-btn" @click="$emit('cancel')">
-        取消采集{{ isLogin ? '，改用密码登录' : '' }}
-      </el-button>
-    </div>
+      <!-- True CSS 3D Sculptural Head-Pose Demonstration Widget -->
+      <FacePoseModel3D
+        :ready="ready"
+        :phase="phase"
+        :direction="direction"
+        :tone="tone"
+        :hint-code="hintCode"
+      />
+
+      <div class="optical-coach-copy">
+        <h2 class="optical-prompt-title">{{ hint }}</h2>
+        <p class="optical-prompt-sub">{{ actionInstruction }}</p>
+      </div>
+
+      <!-- Tactile 3-Stage Vertical Motion Timeline -->
+      <ol class="optical-timeline" aria-label="采集动作阶段">
+        <li
+          v-for="(item, idx) in phaseItems"
+          :key="item.label"
+          class="optical-timeline-item"
+          :class="{ active: phase === idx && !item.complete, complete: item.complete }"
+        >
+          <span class="optical-tl-node" aria-hidden="true">
+            <svg v-if="item.complete" viewBox="0 0 12 12" width="11" height="11" fill="none">
+              <path d="M2.2 6.2L4.8 8.8L9.8 3.4" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span v-else>{{ idx + 1 }}</span>
+          </span>
+          <div class="optical-tl-body">
+            <div class="optical-tl-head">
+              <b>{{ item.label }}</b>
+              <span>{{ item.complete ? '已完成' : phase === idx ? '进行中' : '等待中' }}</span>
+            </div>
+            <div class="optical-tl-bar" aria-hidden="true">
+              <i :style="{ width: `${item.percent}%` }"></i>
+            </div>
+          </div>
+        </li>
+      </ol>
+
+      <div class="optical-coach-foot">
+        <button
+          type="button"
+          :class="isLogin ? 'optical-subtle-exit' : 'optical-ghost-btn'"
+          @click="$emit('cancel', $event)"
+        >
+          {{ isLogin ? '返回密码登录' : '取消采集' }}
+        </button>
+      </div>
+    </aside>
   </div>
 </template>
 
 <script setup>
 import { computed, useId } from 'vue'
+import FacePoseModel3D from './FacePoseModel3D.vue'
 
 const props = defineProps({
   ready: { type: Boolean, default: false },
@@ -210,7 +243,9 @@ const props = defineProps({
 
 defineEmits(['cancel'])
 
-const maskId = `optical-mask-${useId()}`
+const uid = useId()
+const clipId = `optical-clip-${uid}`
+const beamId = `optical-beam-${uid}`
 
 const WARNING_CODES = new Set([
   'MULTIPLE_FACES',
@@ -247,54 +282,96 @@ const tone = computed(() => {
   return 'guiding'
 })
 
-const actionInstruction = computed(() => {
-  if (!props.ready) return '摄像头启动中，请稍候'
-  if (props.phase === 1) {
-    return `向自己${props.direction}侧轻轻转头约 25° 并保持片刻`
-  }
-  if (props.phase === 2) {
-    return '缓慢转回正面，双眼平视摄像头'
-  }
-  return '正对镜头并将面部置于中央椭圆框内'
+const livePillLabel = computed(() => {
+  if (!props.ready) return '正在校准摄像头'
+  if (tone.value === 'warning') return '请按提示纠正姿态'
+  if (tone.value === 'adjust') return '请微调距离与居中位置'
+  if (tone.value === 'locked') return '已锁定 · 保持当前姿态'
+  if (props.phase === 1) return `请向${props.direction}轻轻转头`
+  if (props.phase === 2) return '请缓慢回正平视镜头'
+  return '请将面部置于取景框中央'
 })
 
-const poseBadgeText = computed(() => {
-  if (props.phase === 1) return `向${props.direction}微转`
-  if (props.phase === 2) return '平缓回正'
-  return '正脸对齐'
+const currentPhaseBadge = computed(() => {
+  if (!props.ready) return '设备就绪中'
+  if (props.phase === 1) return `第 2 步 · 向${props.direction}微转`
+  if (props.phase === 2) return '第 3 步 · 回正收尾'
+  return '第 1 步 · 正脸对齐'
+})
+
+const actionInstruction = computed(() => {
+  if (!props.ready) return '正在启动摄像头与姿态引导，请保持光线均匀'
+  if (props.phase === 1) {
+    return `跟随立体示范，向自己${props.direction}侧平稳转头约 25°`
+  }
+  if (props.phase === 2) {
+    return '缓慢转回正面并平视摄像头，即将完成本次核验'
+  }
+  return '请将面部自然置于圆形取景框中央，保持片刻'
 })
 
 const phaseItems = computed(() => {
-  const labels = ['正脸对齐', `向${props.direction}微转`, '平缓回正']
+  const labels = ['正脸对齐', `向${props.direction}微转`, '回正完成']
   return labels.map((label, idx) => {
     const target = Math.max(1, Number(props.planPhases?.[idx]) || 1)
     const count = Math.min(target, Math.max(0, Number(props.counts?.[idx]) || 0))
     const complete = count >= target
     const inFlightFraction =
       !complete && props.phase === idx && props.ready
-        ? (stableClamped.value / Math.max(1, props.stableTarget)) * (0.7 / target)
+        ? (stableClamped.value / Math.max(1, props.stableTarget)) * (0.72 / target)
         : 0
     const percent = complete
       ? 100
-      : Math.min(96, Math.round(((count / target) + inFlightFraction) * 100))
+      : Math.min(96, Math.round((count / target + inFlightFraction) * 100))
     return { label, count, target, complete, percent }
   })
 })
 
-function ellipseArcPath(cx, cy, rx, ry, startDeg, endDeg) {
+const overallFraction = computed(() => {
+  const sum = phaseItems.value.reduce((acc, item) => acc + item.percent / 100, 0)
+  return Math.min(1, Math.max(0, sum / 3))
+})
+
+const TICK_COUNT = 60
+const TICK_GEOMETRY = Array.from({ length: TICK_COUNT }, (_, index) => {
+  const deg = -90 + index * (360 / TICK_COUNT)
+  const rad = (deg * Math.PI) / 180
+  const major = index % 5 === 0
+  const rInner = major ? 216 : 219
+  const rOuter = 225
+  return {
+    index,
+    major,
+    x1: (230 + rInner * Math.cos(rad)).toFixed(2),
+    y1: (230 + rInner * Math.sin(rad)).toFixed(2),
+    x2: (230 + rOuter * Math.cos(rad)).toFixed(2),
+    y2: (230 + rOuter * Math.sin(rad)).toFixed(2),
+  }
+})
+
+const radialTicks = computed(() => {
+  const litCount = Math.round(overallFraction.value * TICK_COUNT)
+  return TICK_GEOMETRY.map((tick) => ({
+    ...tick,
+    lit: tick.index < litCount,
+    lead: props.ready && tick.index === Math.min(TICK_COUNT - 1, litCount),
+  }))
+})
+
+function circleArcPath(cx, cy, r, startDeg, endDeg) {
   const rad = (deg) => (deg * Math.PI) / 180
-  const x1 = cx + rx * Math.cos(rad(startDeg))
-  const y1 = cy + ry * Math.sin(rad(startDeg))
-  const x2 = cx + rx * Math.cos(rad(endDeg))
-  const y2 = cy + ry * Math.sin(rad(endDeg))
+  const x1 = cx + r * Math.cos(rad(startDeg))
+  const y1 = cy + r * Math.sin(rad(startDeg))
+  const x2 = cx + r * Math.cos(rad(endDeg))
+  const y2 = cy + r * Math.sin(rad(endDeg))
   const largeArc = Math.abs(endDeg - startDeg) > 180 ? 1 : 0
-  return `M ${x1.toFixed(2)} ${y1.toFixed(2)} A ${rx} ${ry} 0 ${largeArc} 1 ${x2.toFixed(2)} ${y2.toFixed(2)}`
+  return `M ${x1.toFixed(2)} ${y1.toFixed(2)} A ${r} ${r} 0 ${largeArc} 1 ${x2.toFixed(2)} ${y2.toFixed(2)}`
 }
 
 const ARC_PATHS = [
-  ellipseArcPath(200, 146, 97, 117, -144, -36),
-  ellipseArcPath(200, 146, 97, 117, -24, 84),
-  ellipseArcPath(200, 146, 97, 117, 96, 204),
+  circleArcPath(230, 230, 211, -86, 26),
+  circleArcPath(230, 230, 211, 34, 146),
+  circleArcPath(230, 230, 211, 154, 266),
 ]
 
 const segments = computed(() =>
@@ -304,9 +381,4 @@ const segments = computed(() =>
     complete: item.complete,
   })),
 )
-
-const totalPercent = computed(() => {
-  const denom = Math.max(1, props.targetFrames || 1)
-  return Math.min(100, Math.round((props.captured / denom) * 100))
-})
 </script>

@@ -16,6 +16,8 @@ import {
 } from '../../api/face.js'
 import { validateChallenge, challengeDeadline, GUIDE_CONFIG } from './policy.js'
 import { CaptureSession } from './captureSession.js'
+import { consumePendingFaceLogin } from './loginHandoff.js'
+import { resolveTransitionOrigin, runOpticalIrisNavigation } from './faceTransition.js'
 
 export function useFaceFlow() {
   const route = useRoute(),
@@ -60,7 +62,9 @@ export function useFaceFlow() {
   let serial = 0,
     controller = null,
     timer,
-    submitted = false
+    submitted = false,
+    autoStartedRoute = '',
+    cancelMountWait = null
   function releaseFrames() {
     frames.value = []
     if (previewUrl.value) URL.revokeObjectURL(previewUrl.value)
@@ -68,6 +72,8 @@ export function useFaceFlow() {
   }
   function invalidate() {
     serial++
+    cancelMountWait?.()
+    cancelMountWait = null
     controller?.abort()
     controller = null
     capture.stop()
@@ -114,7 +120,36 @@ export function useFaceFlow() {
     result.value = { title: '', detail: '', uncertain: false }
     clock.value = performance.now()
     if (isLogin.value) {
+      const handedOff = consumePendingFaceLogin()
+      if (handedOff?.challenge) {
+        try {
+          username.value = handedOff.username || username.value
+          plan.value = validateChallenge(handedOff.challenge, 'LOGIN')
+          challenge.value = handedOff.challenge
+          deadline.value = challengeDeadline(handedOff.challenge)
+          clock.value = performance.now()
+          submitted = false
+          if (deadline.value - clock.value <= GUIDE_CONFIG.submitReserveMs) throw new Error('EXPIRED')
+          await startCamera()
+          return
+        } catch (error) {
+          challenge.value = null
+          deadline.value = 0
+          if (error.message === 'EXPIRED') {
+            failLocal('本次验证已过期', '请重新开始，获取新的验证任务。')
+            return
+          }
+        }
+      }
       step.value = 'account'
+      const wantAutostart =
+        route.query.autostart === '1' &&
+        Boolean(username.value.trim()) &&
+        autoStartedRoute !== route.fullPath
+      if (wantAutostart) {
+        autoStartedRoute = route.fullPath
+        void start()
+      }
       return
     }
     step.value = 'loading'
@@ -203,6 +238,47 @@ export function useFaceFlow() {
       if (current(id)) busy.value = false
     }
   }
+  async function waitForCaptureMounts(id) {
+    const isMounted = () =>
+      Boolean(video.value) && (!faceSyntheticEnabled || Boolean(syntheticPreview.value))
+    await nextTick()
+    if (!current(id) || step.value !== 'camera' || !challenge.value) return false
+    if (isMounted()) return true
+    return new Promise((resolve) => {
+      let settled = false
+      let stopWatch = null
+      let fallbackTimer = 0
+      const finish = (ok) => {
+        if (settled) return
+        settled = true
+        if (fallbackTimer) {
+          clearTimeout(fallbackTimer)
+          fallbackTimer = 0
+        }
+        stopWatch?.()
+        stopWatch = null
+        if (cancelMountWait === cancelSelf) cancelMountWait = null
+        resolve(ok)
+      }
+      const cancelSelf = () => finish(false)
+      cancelMountWait?.()
+      cancelMountWait = cancelSelf
+      stopWatch = watch(
+        [video, syntheticPreview, step],
+        () => {
+          if (!current(id) || step.value !== 'camera' || !challenge.value) {
+            finish(false)
+            return
+          }
+          if (isMounted()) finish(true)
+        },
+        { flush: 'post' },
+      )
+      fallbackTimer = setTimeout(() => {
+        finish(current(id) && step.value === 'camera' && Boolean(challenge.value) && isMounted())
+      }, 2000)
+    })
+  }
   async function startCamera(reuse = false) {
     const id = serial
     if (!reuse) capture.stop()
@@ -214,8 +290,8 @@ export function useFaceFlow() {
     hintCode.value = 'LOAD_CAMERA'
     ready.value = false
     step.value = 'camera'
-    await nextTick()
-    if (!current(id) || !video.value || !challenge.value) return
+    const mounted = await waitForCaptureMounts(id)
+    if (!mounted || !current(id) || !video.value || !challenge.value) return
     void capture.start(video.value, challenge.value, {
       username: username.value.trim(),
       onPreparing: (text) => {
@@ -363,21 +439,29 @@ export function useFaceFlow() {
       if (current(id)) busy.value = false
     }
   }
-  function passwordLogin() {
+  function passwordLogin(event) {
     invalidate()
-    router.replace({
+    const target = {
       path: '/login',
       query: {
         ...(username.value ? { username: username.value } : {}),
         ...(typeof route.query.redirect === 'string' ? { redirect: route.query.redirect } : {}),
       },
-    })
+    }
+    if (event && (event.currentTarget || event.clientX || event.clientY)) {
+      void runOpticalIrisNavigation(() => router.replace(target), {
+        theme: 'to-login',
+        origin: resolveTransitionOrigin(event),
+      })
+      return
+    }
+    router.replace(target)
   }
   function manage() {
     invalidate()
     router.push('/face/manage')
   }
-  async function cancel() {
+  async function cancel(event) {
     const wasUploading = step.value === 'submitting'
     if (wasUploading && !isLogin.value) {
       invalidate()
@@ -398,7 +482,7 @@ export function useFaceFlow() {
       }
       return
     }
-    if (isLogin.value) passwordLogin()
+    if (isLogin.value) passwordLogin(event)
     else manage()
   }
   function interrupted() {

@@ -1,27 +1,61 @@
 <template>
-  <div class="face-shell" :class="{ 'is-login-flow': isLogin, 'is-manage-flow': !isLogin }">
-    <!-- Calibrated deep civic backdrop aligned with Login.vue -->
+  <div
+    class="face-shell"
+    :class="[
+      isLogin ? 'is-login-flow' : 'is-manage-flow',
+      `is-step-${step}`,
+      `is-aura-${auraTone}`,
+    ]"
+  >
+    <!-- Luminous porcelain optical studio backdrop -->
     <div class="face-backdrop" aria-hidden="true">
+      <div class="face-backdrop-aura"></div>
       <div class="face-backdrop-grid"></div>
       <div class="face-backdrop-vignette"></div>
     </div>
 
+    <!-- Minimal floating topbar -->
     <header class="face-topbar">
       <div class="face-brand">
-        <BrandMark :size="36" />
+        <BrandMark :size="30" />
         <div class="face-brand-copy">
           <span class="face-brand-name">邑循 <small>YIXUN</small></span>
-          <span class="face-brand-sub">人口治理平台 · 生物特征安全核验</span>
+          <span class="face-brand-sub">{{ title }}</span>
         </div>
       </div>
-      <button
-        type="button"
-        class="face-back-btn"
-        @click="isLogin ? passwordLogin() : manage()"
-      >
-        <el-icon><ArrowLeft /></el-icon>
-        <span>{{ isLogin ? '返回密码登录' : '返回安全设置' }}</span>
-      </button>
+
+      <!-- Compact centered horizontal 3-step indicator -->
+      <ol class="face-step-rail" aria-label="验证流程步骤">
+        <li
+          v-for="(item, i) in steps"
+          :key="item"
+          :class="{ active: activeStep === i, done: activeStep > i }"
+        >
+          <span class="face-rail-node">{{ activeStep > i ? '✓' : i + 1 }}</span>
+          <span class="face-rail-label">{{ item }}</span>
+        </li>
+      </ol>
+
+      <div class="face-topbar-right">
+        <div
+          v-if="['camera', 'confirm'].includes(step)"
+          class="face-countdown-pill"
+          :class="{ 'is-urgent': remaining < 25 }"
+          role="timer"
+          aria-live="off"
+        >
+          <el-icon><Clock /></el-icon>
+          <span class="optical-tabular">{{ remaining }}s</span>
+        </div>
+        <button
+          type="button"
+          class="face-back-btn"
+          @click="isLogin ? passwordLogin($event) : manage()"
+        >
+          <el-icon><ArrowLeft /></el-icon>
+          <span>{{ isLogin ? '返回密码登录' : '返回安全设置' }}</span>
+        </button>
+      </div>
     </header>
 
     <div v-if="faceSyntheticEnabled" class="face-demo-banner" role="note">
@@ -29,123 +63,37 @@
       <span>本地联调模式 · 合成画面与测试账号连接隔离后端，仅验证页面与接口，不代表真人身份核验。</span>
     </div>
 
-    <main class="face-workspace">
-      <!-- Left narrative & precision step rail -->
-      <aside class="face-intro">
-        <span class="face-scene-tag">
-          <i aria-hidden="true"></i>
-          {{ isLogin ? '账号 1:1 人脸核验' : purpose === 'UPDATE' ? '本人人脸模板更新' : '本人人脸模板登记' }}
-        </span>
-        <h1>{{ title }}</h1>
-        <p class="face-intro-lead">
-          {{
-            isLogin
-              ? '输入已登记的系统账号，按取景器引导完成正脸与微转头动作后自动核验登录。'
-              : '先复验当前账号密码并确认处理说明，完成动作采集后由本人核对预览再提交。'
-          }}
-        </p>
-
-        <ol class="face-step-list" aria-label="验证流程步骤">
-          <li
-            v-for="(item, i) in steps"
-            :key="item"
-            :class="{ active: activeStep === i, done: activeStep > i }"
-          >
-            <span class="face-step-node">{{ activeStep > i ? '✓' : i + 1 }}</span>
-            <div class="face-step-body">
-              <b>{{ item }}</b>
-              <small>{{ descriptions[i] }}</small>
-            </div>
-          </li>
-        </ol>
-
-        <div class="face-privacy-card">
-          <div class="face-privacy-head">
-            <el-icon><Lock /></el-icon>
-            <span>安全与隐私承诺</span>
-          </div>
-          <p>
-            人脸登录为自愿开启的辅助方式，原密码登录始终可用。采集画面仅在浏览器内存瞬时处理，默认不留存原始图像。
-          </p>
-        </div>
-
-        <button
-          v-if="isLogin"
-          type="button"
-          class="face-alt-login-btn"
-          @click="passwordLogin"
-        >
-          改用账号密码登录
-        </button>
-      </aside>
-
-      <!-- Right crafted operation stage -->
-      <section class="face-panel" aria-label="人脸验证操作区">
-        <!-- Mobile / tablet compact step rail -->
-        <div class="face-mobile-steps" aria-hidden="true">
-          <div
-            v-for="(item, i) in steps"
-            :key="`m-${item}`"
-            class="face-mobile-step"
-            :class="{ active: activeStep === i, done: activeStep > i }"
-          >
-            <span>{{ activeStep > i ? '✓' : i + 1 }}</span>
-            <b>{{ item }}</b>
-          </div>
-        </div>
-
-        <div class="face-panel-heading">
-          <div class="face-panel-title">
-            <i
-              class="face-heading-dot"
-              :class="{
-                'is-live': step === 'camera',
-                'is-error': step === 'error',
-                'is-success': step === 'success',
-              }"
-              aria-hidden="true"
-            ></i>
-            <span>{{ stepLabel }}</span>
-          </div>
-          <div
-            v-if="['camera', 'confirm'].includes(step)"
-            class="face-countdown-pill"
-            :class="{ 'is-urgent': remaining < 25 }"
-            role="timer"
-            aria-live="off"
-          >
-            <el-icon><Clock /></el-icon>
-            <span class="optical-tabular">{{ remaining }} 秒内完成</span>
-          </div>
-          <span v-else class="face-scope-pill">
-            {{ isLogin ? '仅核验本人账号' : '仅本人可操作' }}
-          </span>
-        </div>
-
+    <!-- Centered Optical Stage with smooth step-to-step morph transition -->
+    <main class="face-stage-center" aria-label="人脸验证操作区">
+      <Transition name="face-stage-morph" mode="out-in">
         <!-- Step: Loading -->
-        <div v-if="step === 'loading'" class="face-state-view" role="status">
-          <div class="face-optical-loader" aria-hidden="true">
-            <span class="face-loader-ring"></span>
-            <span class="face-loader-core"></span>
+        <section v-if="step === 'loading'" key="loading" class="face-focus-state" role="status">
+          <div class="face-orbital-emblem" aria-hidden="true">
+            <span class="face-orbital-ring"></span>
+            <span class="face-orbital-sweep"></span>
+            <span class="face-orbital-core"></span>
           </div>
-          <h2>正在读取本人安全状态</h2>
-          <p>请稍候，正在确认当前账号的人脸服务与授权状态。</p>
-        </div>
+          <h1>正在读取安全状态</h1>
+          <p class="face-stage-sub">请稍候，正在确认当前账号的人脸服务状态。</p>
+        </section>
 
-        <!-- Step: Account entry (Login) -->
-        <form v-else-if="step === 'account'" class="face-form" @submit.prevent="start">
-          <div class="face-form-hero">
-            <div class="face-emblem" aria-hidden="true">
-              <svg viewBox="0 0 48 48" width="28" height="28" fill="none">
-                <path d="M9 17V12a3 3 0 0 1 3-3h5M31 9h5a3 3 0 0 1 3 3v5M39 31v5a3 3 0 0 1-3 3h-5M17 39h-5a3 3 0 0 1-3-3v-5" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" />
-                <circle cx="24" cy="21" r="6" stroke="currentColor" stroke-width="2.2" />
-                <path d="M15.5 33.5c1.8-3.8 4.8-5.5 8.5-5.5s6.7 1.7 8.5 5.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" />
-              </svg>
-            </div>
-            <div>
-              <h2>输入账号以启动核验</h2>
-              <p class="face-muted">仅校验当前账号对应的已登记模板，不执行跨账号检索。</p>
-            </div>
+        <!-- Step: Account Entry (Fallback for direct /face/login URL access) -->
+        <form v-else-if="step === 'account'" key="account" class="face-glass-card face-account-card" @submit.prevent="start">
+          <div class="face-lens-emblem" aria-hidden="true">
+            <svg viewBox="0 0 120 120" width="84" height="84" fill="none">
+              <circle cx="60" cy="60" r="54" stroke="rgba(15, 36, 56, 0.16)" stroke-width="1" />
+              <g stroke="rgba(15, 138, 126, 0.48)" stroke-width="1.5" stroke-linecap="round">
+                <line v-for="t in EMBLEM_TICKS" :key="t.i" :x1="t.x1" :y1="t.y1" :x2="t.x2" :y2="t.y2" />
+              </g>
+              <circle cx="60" cy="60" r="36" fill="#F2F7FA" stroke="#0F8A7E" stroke-width="1.5" />
+              <circle cx="60" cy="54" r="9.5" stroke="#102D40" stroke-width="1.8" />
+              <path d="M45 76C48 70 53 67 60 67C67 67 72 70 75 76" stroke="#102D40" stroke-width="1.8" stroke-linecap="round" />
+            </svg>
+          </div>
+
+          <div class="face-card-header">
+            <h1>人脸登录</h1>
+            <p class="face-stage-sub">输入已开启人脸登录的账号，按屏幕提示完成验证。</p>
           </div>
 
           <div class="face-field">
@@ -155,40 +103,16 @@
               v-model="username"
               size="large"
               autocomplete="username"
-              placeholder="请输入已开启人脸登录的系统账号"
+              placeholder="请输入系统账号"
               maxlength="50"
               :disabled="busy"
               clearable
+              class="face-studio-input"
             >
               <template #prefix>
                 <el-icon><User /></el-icon>
               </template>
             </el-input>
-          </div>
-
-          <!-- Pre-flight readiness strip -->
-          <div class="face-readiness-strip" aria-label="采集环境建议">
-            <div class="face-readiness-item">
-              <el-icon><Sunny /></el-icon>
-              <div>
-                <b>光线均匀</b>
-                <small>避免强逆光与阴影</small>
-              </div>
-            </div>
-            <div class="face-readiness-item">
-              <el-icon><View /></el-icon>
-              <div>
-                <b>正面平视</b>
-                <small>取下遮挡物</small>
-              </div>
-            </div>
-            <div class="face-readiness-item">
-              <el-icon><UserFilled /></el-icon>
-              <div>
-                <b>单人入镜</b>
-                <small>画面仅限本人</small>
-              </div>
-            </div>
           </div>
 
           <div v-if="inlineError" class="face-inline-alert" role="alert">
@@ -204,43 +128,62 @@
             :loading="busy"
             :disabled="!username.trim() || retrySeconds > 0"
           >
-            {{ retrySeconds ? `${retrySeconds} 秒后可重试` : '开启摄像头并开始核验' }}
+            {{ retrySeconds ? `${retrySeconds} 秒后可重试` : '开始人脸验证' }}
           </el-button>
 
-          <p class="face-form-footnote">点击后将请求本机摄像头权限，全程可随时取消并改用密码登录。</p>
+          <div class="face-card-footer">
+            <button type="button" class="face-link-btn" @click="passwordLogin($event)">
+              改用账号密码登录
+            </button>
+            <p class="face-privacy-note">仅用于本次身份验证，默认不留存原始照片</p>
+          </div>
         </form>
 
         <!-- Step: Consent & Password Reauth (Enroll / Update) -->
-        <form v-else-if="step === 'consent'" class="face-form" @submit.prevent="start">
-          <div class="face-form-hero">
-            <div class="face-emblem" aria-hidden="true">
-              <el-icon><ShieldIcon /></el-icon>
+        <form v-else-if="step === 'consent'" key="consent" class="face-glass-card face-consent-card" @submit.prevent="start">
+          <div class="face-consent-top">
+            <div class="face-mini-emblem" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="none">
+                <path
+                  d="M12 2.8L19.5 5.6V11.4C19.5 16.2 16.3 20.1 12 21.5C7.7 20.1 4.5 16.2 4.5 11.4V5.6L12 2.8Z"
+                  stroke="currentColor"
+                  stroke-width="1.75"
+                  stroke-linejoin="round"
+                />
+                <path
+                  d="M8.8 12.1L11.1 14.4L15.4 9.8"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
             </div>
             <div>
-              <h2>确认说明并复验身份</h2>
-              <p class="face-muted">
+              <h1>{{ purpose === 'UPDATE' ? '更新人脸信息' : '开启人脸登录' }}</h1>
+              <p class="face-stage-sub">
                 {{
                   purpose === 'UPDATE'
-                    ? '更新完成前，现有人脸模板继续保持有效。'
-                    : '复验密码仅用于核实本人操作，不会立即生效。'
+                    ? '请阅读说明并验证当前密码。新信息提交前，原有设置继续有效。'
+                    : '请阅读说明并验证当前密码，确认由本人开启人脸登录。'
                 }}
               </p>
             </div>
           </div>
 
-          <div class="face-consent">
-            <div class="face-consent-header">
+          <div class="face-consent-box">
+            <div class="face-consent-head">
               <b>人脸信息处理说明</b>
               <span class="optical-tabular">版本 {{ status?.consent?.version }}</span>
             </div>
-            <div class="face-consent-body">
+            <div class="face-consent-scroll">
               <p>{{ status?.consent?.text }}</p>
             </div>
           </div>
 
           <label class="face-consent-check" :class="{ 'is-checked': accepted }">
             <el-checkbox v-model="accepted" class="face-checkbox" :disabled="busy">
-              我已仔细阅读并自愿同意上述人脸信息处理说明
+              我已阅读并自愿同意上述人脸信息处理说明
             </el-checkbox>
           </label>
 
@@ -253,8 +196,9 @@
               size="large"
               show-password
               autocomplete="current-password"
-              placeholder="请输入当前登录密码以确认身份"
+              placeholder="请输入当前登录密码"
               :disabled="busy"
+              class="face-studio-input"
             >
               <template #prefix>
                 <el-icon><Lock /></el-icon>
@@ -275,16 +219,18 @@
             :loading="busy"
             :disabled="!accepted || !password || retrySeconds > 0"
           >
-            {{ retrySeconds ? `${retrySeconds} 秒后可重试` : '复验密码并开始采集' }}
+            {{ retrySeconds ? `${retrySeconds} 秒后可重试` : '验证密码并开始采集' }}
           </el-button>
-          <el-button text class="face-text-cancel" @click="cancel">
+
+          <button type="button" class="face-link-btn" @click="cancel($event)">
             {{ purpose === 'UPDATE' ? '暂不更新，返回管理' : '暂不开启，返回管理' }}
-          </el-button>
+          </button>
         </form>
 
-        <!-- Step: Optical Live Capture -->
+        <!-- Step: Circular Optical Live Capture -->
         <FaceOpticalGuide
           v-else-if="step === 'camera'"
+          key="camera"
           :ready="ready"
           :phase="phase"
           :direction="direction"
@@ -300,30 +246,32 @@
           :synthetic-enabled="faceSyntheticEnabled"
           :bind-video="bindVideo"
           :bind-synthetic="bindSynthetic"
-          @cancel="cancel"
+          @cancel="cancel($event)"
         />
 
         <!-- Step: Preview & Confirm (Enroll / Update) -->
-        <div v-else-if="step === 'confirm'" class="face-confirm">
-          <div class="face-confirm-head">
-            <h2>核对本次采集画面</h2>
-            <p class="face-muted">请确认画面为本人且面部清晰无遮挡，确认后才会提交服务端。</p>
-          </div>
-
-          <div class="face-confirm-frame">
+        <section v-else-if="step === 'confirm'" key="confirm" class="face-confirm-stage">
+          <div class="face-confirm-aperture">
             <img
               class="face-confirm-image"
               :src="previewUrl"
               alt="本次采集的非镜像正脸预览，仅保存在内存中"
             />
-            <div class="face-confirm-badge">
+            <div class="face-confirm-verified">
               <el-icon><CircleCheck /></el-icon>
-              <span>全部 3 个动作已完成 · 摄像头已停止</span>
+              <span>采集完成</span>
             </div>
           </div>
 
-          <div class="face-button-row">
-            <el-button size="large" class="face-secondary-btn" @click="retake">重新采集</el-button>
+          <div class="face-confirm-copy">
+            <h1>确认本次采集</h1>
+            <p class="face-stage-sub">请确认画面清晰且为本人，确认后提交。</p>
+          </div>
+
+          <div class="face-confirm-actions">
+            <el-button size="large" class="face-studio-secondary-btn" @click="retake">
+              重新采集
+            </el-button>
             <el-button
               type="primary"
               size="large"
@@ -335,44 +283,47 @@
             </el-button>
           </div>
 
-          <el-button text class="face-full face-text-cancel" @click="cancel">
-            取消并立即清除本次画面
-          </el-button>
-          <p class="face-form-footnote">在当前有效期内重新采集，无需再次输入密码。</p>
-        </div>
+          <button type="button" class="face-link-btn" @click="cancel($event)">
+            取消并清除本次画面
+          </button>
+          <p class="face-confirm-note">在当前有效期内重新采集，无需再次输入密码。</p>
+        </section>
 
         <!-- Step: Submitting -->
-        <div v-else-if="step === 'submitting'" class="face-state-view" role="status">
-          <div class="face-optical-loader is-verifying" aria-hidden="true">
-            <span class="face-loader-ring"></span>
-            <span class="face-loader-sweep"></span>
-            <span class="face-loader-core"></span>
+        <section v-else-if="step === 'submitting'" key="submitting" class="face-focus-state" role="status">
+          <div class="face-orbital-emblem is-verifying" aria-hidden="true">
+            <span class="face-orbital-ring"></span>
+            <span class="face-orbital-sweep"></span>
+            <span class="face-orbital-inner"></span>
+            <span class="face-orbital-core"></span>
           </div>
-          <h2>正在{{ isLogin ? '核验身份特征' : '安全提交采集序列' }}</h2>
-          <p>请稍候，正在完成活体与特征比对，本次仅提交一次。</p>
-          <el-button class="face-secondary-btn" @click="cancel">
+          <h1>正在{{ isLogin ? '验证身份' : '保存人脸信息' }}</h1>
+          <p class="face-stage-sub">请稍候，正在完成安全核验。</p>
+          <el-button size="large" class="face-studio-secondary-btn face-state-cancel-btn" @click="cancel($event)">
             停止等待{{ isLogin ? '并返回密码登录' : '并查询结果' }}
           </el-button>
-          <small v-if="!isLogin">停止等待不会撤回已经送达服务端的请求。</small>
-        </div>
+          <small v-if="!isLogin" class="face-state-footnote">停止等待不会撤回已经送达服务端的请求。</small>
+        </section>
 
         <!-- Step: Result (Success / Error) -->
-        <div
+        <section
           v-else
-          class="face-state-view face-result"
+          key="result"
+          class="face-focus-state face-result-stage face-result"
           :class="{ 'is-success': step === 'success', 'is-uncertain': result.uncertain }"
         >
-          <div class="face-result-icon" aria-hidden="true">
+          <div class="face-result-seal" aria-hidden="true">
             <el-icon>
               <CircleCheckFilled v-if="step === 'success'" />
               <WarningFilled v-else />
             </el-icon>
           </div>
-          <h2 ref="resultHeading" tabindex="-1">{{ result.title }}</h2>
-          <p>{{ result.detail }}</p>
+          <h2 ref="resultHeading" class="face-result-heading" tabindex="-1">{{ result.title }}</h2>
+          <p class="face-stage-sub">{{ result.detail }}</p>
           <p v-if="retrySeconds" class="face-cooldown optical-tabular">
             触发频率保护，请等待 {{ retrySeconds }} 秒后重试
           </p>
+
           <div class="face-result-actions">
             <el-button
               v-if="!isLogin"
@@ -388,23 +339,23 @@
               v-if="step !== 'success' && !result.uncertain"
               :type="isLogin ? 'primary' : 'default'"
               size="large"
-              :class="isLogin ? 'face-primary-cta' : 'face-secondary-btn'"
+              :class="isLogin ? 'face-primary-cta' : 'face-studio-secondary-btn'"
               :disabled="retrySeconds > 0"
               @click="reset"
             >
-              重新开始核验
+              重新开始
             </el-button>
             <el-button
               v-if="isLogin"
               size="large"
-              class="face-secondary-btn"
-              @click="passwordLogin"
+              class="face-studio-secondary-btn"
+              @click="passwordLogin($event)"
             >
               使用密码登录
             </el-button>
           </div>
-        </div>
-      </section>
+        </section>
+      </Transition>
     </main>
   </div>
 </template>
@@ -414,16 +365,12 @@ import { computed, ref, watch, nextTick } from 'vue'
 import {
   ArrowLeft,
   User,
-  UserFilled,
   Lock,
   Clock,
-  Sunny,
-  View,
   InfoFilled,
   CircleCheck,
   CircleCheckFilled,
   WarningFilled,
-  Key as ShieldIcon,
 } from '@element-plus/icons-vue'
 import BrandMark from '../../components/BrandMark.vue'
 import FaceOpticalGuide from '../../features/face/FaceOpticalGuide.vue'
@@ -475,16 +422,61 @@ const bindSynthetic = (el) => {
   syntheticPreview.value = el
 }
 
+const EMBLEM_TICKS = Array.from({ length: 24 }, (_, i) => {
+  const rad = ((-90 + i * 15) * Math.PI) / 180
+  const r1 = i % 3 === 0 ? 44 : 46
+  const r2 = 50
+  return {
+    i,
+    x1: (60 + r1 * Math.cos(rad)).toFixed(2),
+    y1: (60 + r1 * Math.sin(rad)).toFixed(2),
+    x2: (60 + r2 * Math.cos(rad)).toFixed(2),
+    y2: (60 + r2 * Math.sin(rad)).toFixed(2),
+  }
+})
+
+const WARNING_CODES = new Set([
+  'MULTIPLE_FACES',
+  'WRONG_LEFT',
+  'WRONG_RIGHT',
+  'FACE_LOST',
+  'ANALYSIS_GAP',
+  'SOURCE_CHANGED',
+  'TRACK_BROKEN',
+])
+
+const ADJUST_CODES = new Set([
+  'NO_FACE',
+  'TOO_CLOSE',
+  'TOO_FAR',
+  'OUT_OF_BOUNDS',
+  'OFF_CENTER',
+  'LOW_LIGHT',
+  'TOO_BRIGHT',
+  'BLURRY',
+  'LOW_QUALITY',
+  'TURN_TOO_FAR',
+  'ENCODE_RETRY',
+])
+
+const auraTone = computed(() => {
+  if (step.value === 'success') return 'success'
+  if (step.value === 'error') return 'warning'
+  if (step.value === 'camera') {
+    if (!ready.value) return 'calm'
+    if (WARNING_CODES.has(hintCode.value)) return 'danger'
+    if (ADJUST_CODES.has(hintCode.value)) return 'warning'
+    if (hintCode.value === 'HOLD' || stable.value > 0) return 'locked'
+    return 'live'
+  }
+  if (step.value === 'submitting') return 'live'
+  return 'calm'
+})
+
 const steps = computed(() =>
   isLogin.value
-    ? ['输入系统账号', '光学活体采集', '核验并登录']
-    : ['复验密码与同意', '光学活体采集', '预览并确认提交'],
-)
-
-const descriptions = computed(() =>
-  isLogin.value
-    ? ['仅比对当前账号模板', '正脸对齐 · 微转头 · 回正', '沿用原有权限与会话']
-    : ['确认说明并核实本人', '姿态到位后自动采帧', '核对清晰后再提交'],
+    ? ['确认账号', '活体采集', '完成登录']
+    : ['验证身份', '活体采集', '确认提交'],
 )
 
 const lastReachedStep = ref(0)
@@ -511,25 +503,15 @@ const activeStep = computed(() =>
           : 0,
 )
 
-const stepLabel = computed(
-  () =>
-    ({
-      account: '核验前准备',
-      consent: '知情同意与密码复验',
-      loading: '读取本人状态',
-      camera: '实时光学引导采集',
-      confirm: '采集画面确认',
-      submitting: '特征核验中',
-      success: '操作完成',
-      error: '请确认后续操作',
-    })[step.value],
-)
-
 const resultHeading = ref(null)
-watch(step, async (s) => {
-  if (['success', 'error'].includes(s)) {
-    await nextTick()
-    resultHeading.value?.focus()
-  }
-})
+watch(
+  [step, resultHeading],
+  async ([s, heading]) => {
+    if (['success', 'error'].includes(s) && heading) {
+      await nextTick()
+      heading.focus()
+    }
+  },
+  { flush: 'post' },
+)
 </script>

@@ -2,11 +2,8 @@
   <div class="face-manage">
     <header class="face-manage-header">
       <div>
-        <span class="face-manage-kicker">
-          <i aria-hidden="true"></i>个人安全中心
-        </span>
         <h1>人脸登录管理</h1>
-        <p>管理本人账号的人脸生物特征绑定状态，随时开启、更新或撤销。</p>
+        <p>管理本人账号的人脸登录设置，随时开启、更新或关闭。</p>
       </div>
       <el-button class="face-refresh-btn" :loading="loading" :disabled="revoking" @click="loadStatus">
         <el-icon><Refresh /></el-icon>
@@ -41,15 +38,23 @@
         class="face-manage-notice"
       />
 
-      <!-- Deep civic biometric hero overview -->
-      <section class="face-hero-card" aria-label="人脸绑定状态概览">
+      <!-- Luminous porcelain biometric hero overview -->
+      <section
+        class="face-hero-card face-overview"
+        :class="{
+          'is-active': status.status === 'ACTIVE',
+          'is-revoked': status.status === 'REVOKED',
+        }"
+        aria-label="人脸绑定状态概览"
+      >
         <div class="face-hero-top">
           <div class="face-hero-identity">
             <div class="face-hero-emblem" aria-hidden="true">
-              <svg viewBox="0 0 48 48" width="28" height="28" fill="none">
-                <path d="M9 17V12a3 3 0 0 1 3-3h5M31 9h5a3 3 0 0 1 3 3v5M39 31v5a3 3 0 0 1-3 3h-5M17 39h-5a3 3 0 0 1-3-3v-5" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" />
-                <circle cx="24" cy="21" r="6" stroke="currentColor" stroke-width="2.2" />
-                <path d="M15.5 33.5c1.8-3.8 4.8-5.5 8.5-5.5s6.7 1.7 8.5 5.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" />
+              <svg viewBox="0 0 64 64" width="44" height="44" fill="none">
+                <circle cx="32" cy="32" r="28" stroke="#0F8A7E" stroke-opacity="0.52" stroke-width="1.6" stroke-dasharray="18 6" />
+                <circle cx="32" cy="32" r="22" stroke="rgba(15, 36, 56, 0.14)" stroke-width="1" />
+                <circle cx="32" cy="28" r="6.5" stroke="#102D40" stroke-width="1.9" />
+                <path d="M22 42.5c2-4 5.4-5.8 10-5.8s8 1.8 10 5.8" stroke="#102D40" stroke-width="1.9" stroke-linecap="round" />
               </svg>
             </div>
             <div>
@@ -121,7 +126,6 @@
             <div class="face-action-icon">
               <el-icon><Camera /></el-icon>
             </div>
-            <span class="face-action-tag">光学活体采集</span>
           </div>
           <h3>
             {{
@@ -135,8 +139,8 @@
           <p>
             {{
               status.status === 'ACTIVE'
-                ? '重新完成正脸与微转头采集并确认提交。新模板生效前，现有模板保持可用。'
-                : '复验当前密码并确认说明，按取景器引导完成动作采集后启用。'
+                ? '重新完成采集并确认提交。新信息生效前，现有设置保持可用。'
+                : '验证当前密码并阅读说明，按引导完成采集后即可开启。'
             }}
           </p>
           <div class="face-action-foot">
@@ -144,10 +148,10 @@
               type="primary"
               class="face-primary-cta"
               :disabled="!canCapture || revoking"
-              @click="goCapture"
+              @click="goCapture($event)"
             >
-              <span>{{ status.status === 'ACTIVE' ? '更新人脸模板' : '开始登记' }}</span>
-              <el-icon><ArrowRight /></el-icon>
+              <span>{{ status.status === 'ACTIVE' ? '更新人脸信息' : '开始登记' }}</span>
+              <el-icon class="face-cta-arrow"><ArrowRight /></el-icon>
             </el-button>
             <small v-if="!canCapture">
               {{ !status.faceServiceAvailable ? '服务恢复后可发起采集' : '当前状态不支持采集，请刷新确认' }}
@@ -160,11 +164,10 @@
             <div class="face-action-icon is-danger">
               <el-icon><SwitchButton /></el-icon>
             </div>
-            <span class="face-action-tag">独立密码复验</span>
           </div>
-          <h3>{{ restricted ? '清理本人遗留模板' : '关闭人脸登录' }}</h3>
+          <h3>{{ restricted ? '清理本人遗留登记' : '关闭人脸登录' }}</h3>
           <p>
-            立即撤销当前有效模板并阻止后续人脸登录。原账号密码与当前登录会话不受影响，全程无需摄像头。
+            立即关闭人脸登录并清除当前登记。原账号密码与当前登录会话不受影响，全程无需摄像头。
           </p>
           <div class="face-action-foot">
             <el-button
@@ -210,14 +213,25 @@
 
     <el-dialog
       v-model="dialog"
+      align-center
       class="face-revoke-dialog"
-      title="确认撤销本人人脸登记"
       width="min(460px, calc(100vw - 32px))"
       :close-on-click-modal="false"
       :close-on-press-escape="!revoking"
       :show-close="!revoking"
       @closed="clearRevokeForm"
     >
+      <template #header>
+        <div class="face-dialog-head">
+          <span class="face-dialog-icon" aria-hidden="true">
+            <el-icon><WarningFilled /></el-icon>
+          </span>
+          <div>
+            <h4>确认撤销本人人脸登记</h4>
+            <p>需要复验当前账号密码</p>
+          </div>
+        </div>
+      </template>
       <p class="face-revoke-explanation">
         撤销后将无法继续使用当前人脸信息登录系统。你的账号密码与当前在线会话不受影响。
       </p>
@@ -233,16 +247,24 @@
           :disabled="revoking"
           placeholder="请输入当前账号密码以确认撤销"
           class="face-revoke-input"
-        />
+        >
+          <template #prefix>
+            <el-icon><Lock /></el-icon>
+          </template>
+        </el-input>
         <p v-if="revokeError" class="face-inline-error" role="alert">{{ revokeError }}</p>
         <p v-if="retrySeconds" class="face-cooldown optical-tabular">
           触发频率保护，请等待 {{ retrySeconds }} 秒后重试
         </p>
         <div class="face-dialog-actions">
-          <el-button :disabled="revoking" @click="dialog = false">保留登记</el-button>
+          <el-button size="large" class="face-dialog-keep" :disabled="revoking" @click="dialog = false">
+            保留登记
+          </el-button>
           <el-button
             native-type="submit"
             type="danger"
+            size="large"
+            class="face-dialog-confirm"
             :loading="revoking"
             :disabled="!password || retrySeconds > 0"
           >
@@ -257,7 +279,7 @@
 <script setup>
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import { useRouter } from 'vue-router'
-import { Refresh, Camera, ArrowRight, SwitchButton, InfoFilled } from '@element-plus/icons-vue'
+import { Refresh, Camera, ArrowRight, SwitchButton, InfoFilled, Lock, WarningFilled } from '@element-plus/icons-vue'
 import { useUserStore } from '../../stores/user.js'
 import {
   apiGetFaceStatus,
@@ -267,6 +289,7 @@ import {
   faceErrorText,
   faceSyntheticEnabled,
 } from '../../api/face.js'
+import { resolveTransitionOrigin, runOpticalIrisNavigation } from '../../features/face/faceTransition.js'
 import '../../features/face/face.css'
 
 const router = useRouter(),
@@ -303,7 +326,7 @@ const stateDescription = computed(() =>
     ? '当前角色使用密码登录，可清理本人遗留模板。'
     : status.value?.status === 'ACTIVE'
       ? status.value.faceServiceAvailable
-        ? '已开启辅助登录方式，可更新模板或随时撤销。'
+        ? '已开启辅助登录方式，可更新人脸信息或随时撤销。'
         : '现有登记仍保持有效，采集与核验服务暂不可用。'
       : '你可继续使用密码登录，也可自愿登记本人人脸信息。',
 )
@@ -335,12 +358,20 @@ async function loadStatus() {
   }
 }
 
-function goCapture() {
-  if (canCapture.value)
-    router.push({
-      path: '/face/register',
-      query: { purpose: status.value.status === 'ACTIVE' ? 'update' : 'enroll' },
+function goCapture(event) {
+  if (!canCapture.value) return
+  const target = {
+    path: '/face/register',
+    query: { purpose: status.value.status === 'ACTIVE' ? 'update' : 'enroll' },
+  }
+  if (event && (event.currentTarget || event.clientX || event.clientY)) {
+    void runOpticalIrisNavigation(() => router.push(target), {
+      theme: 'to-studio',
+      origin: resolveTransitionOrigin(event),
     })
+    return
+  }
+  router.push(target)
 }
 
 function openRevoke() {
@@ -412,6 +443,17 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .face-manage {
+  --face-surface: #ffffff;
+  --face-surface-subtle: #f2f7fa;
+  --face-border: #d7e3ec;
+  --face-border-soft: #e6eef4;
+  --face-ink: #0f2438;
+  --face-ink-secondary: #365063;
+  --face-muted: #556b7d;
+  --face-accent: #0f8a7e;
+  --face-accent-soft: rgba(15, 138, 126, 0.11);
+  --face-danger: #c83232;
+  --face-danger-soft: #fef1f1;
   max-width: 1080px;
   margin: 0 auto;
   padding: 20px 16px 48px;
@@ -462,17 +504,36 @@ onBeforeUnmount(() => {
   border-radius: 8px;
 }
 
-/* Deep civic hero status panel */
+/* Luminous porcelain hero status panel */
 .face-hero-card {
+  position: relative;
+  overflow: hidden;
   border-radius: 16px;
-  padding: 24px;
+  padding: 24px 26px 20px;
   margin-bottom: 20px;
-  color: #edf5f8;
+  color: #0f2438;
   background:
-    radial-gradient(ellipse 46% 80% at 92% 16%, rgba(78, 210, 188, 0.14) 0%, transparent 70%),
-    linear-gradient(135deg, #0c2133 0%, #113046 100%);
-  border: 1px solid #1e4661;
-  box-shadow: 0 12px 32px rgba(12, 31, 48, 0.14);
+    radial-gradient(ellipse 48% 85% at 96% 8%, rgba(15, 36, 56, 0.045) 0%, transparent 70%),
+    linear-gradient(160deg, #ffffff 0%, #f6fafc 100%);
+  border: 1px solid #d7e3ec;
+  box-shadow:
+    0 10px 28px rgba(15, 36, 56, 0.05),
+    0 1px 3px rgba(15, 36, 56, 0.03),
+    inset 0 1px 0 rgba(255, 255, 255, 0.96);
+}
+
+.face-hero-card.is-active {
+  background:
+    radial-gradient(ellipse 46% 90% at 96% 6%, rgba(15, 138, 126, 0.09) 0%, transparent 68%),
+    linear-gradient(160deg, #ffffff 0%, #f5fbfa 100%);
+  border-color: #c4e2dd;
+}
+
+.face-hero-card.is-revoked {
+  background:
+    radial-gradient(ellipse 46% 90% at 96% 6%, rgba(217, 119, 6, 0.075) 0%, transparent 68%),
+    linear-gradient(160deg, #ffffff 0%, #fafbfd 100%);
+  border-color: #dde5ec;
 }
 
 .face-hero-top {
@@ -489,13 +550,16 @@ onBeforeUnmount(() => {
 }
 
 .face-hero-emblem {
-  width: 52px;
-  height: 52px;
+  width: 58px;
+  height: 58px;
   flex: none;
-  border-radius: 14px;
-  background: rgba(6, 17, 27, 0.56);
-  border: 1px solid rgba(99, 216, 195, 0.3);
-  color: var(--face-accent-bright);
+  border-radius: 50%;
+  background: linear-gradient(155deg, #ffffff 0%, #ebf3f7 100%);
+  border: 1px solid #d2e2ec;
+  box-shadow:
+    0 6px 16px rgba(15, 36, 56, 0.06),
+    inset 0 1px 0 rgba(255, 255, 255, 0.95);
+  color: var(--face-accent);
   display: grid;
   place-items: center;
 }
@@ -503,7 +567,8 @@ onBeforeUnmount(() => {
 .face-hero-account {
   display: block;
   font-size: 12px;
-  color: rgba(222, 236, 245, 0.88);
+  font-weight: 500;
+  color: #556b7d;
   margin-bottom: 4px;
 }
 
@@ -511,14 +576,15 @@ onBeforeUnmount(() => {
   margin: 0 0 4px;
   font-size: 21px;
   font-weight: 600;
-  color: #ffffff;
+  color: #0f2438;
   line-height: 1.3;
+  letter-spacing: -0.01em;
 }
 
 .face-hero-identity p {
   margin: 0;
   font-size: 13px;
-  color: rgba(214, 232, 242, 0.78);
+  color: #52687a;
   line-height: 1.55;
 }
 
@@ -526,41 +592,41 @@ onBeforeUnmount(() => {
   flex: none;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 6px 12px;
+  gap: 7px;
+  padding: 6px 13px;
   border-radius: 999px;
   font-size: 12.5px;
   font-weight: 600;
-  background: rgba(255, 255, 255, 0.1);
-  border: 1px solid rgba(255, 255, 255, 0.18);
-  color: #dbeaf2;
+  background: #eff4f8;
+  border: 1px solid #d5e1ea;
+  color: #496073;
 }
 
 .face-status-pill i {
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: #9bb4c4;
+  background: #7b92a6;
 }
 
 .face-status-pill.is-active {
-  background: rgba(22, 143, 130, 0.28);
-  border-color: rgba(78, 210, 188, 0.48);
-  color: #a4f0e2;
+  background: #e6f7f4;
+  border-color: #a9e0d6;
+  color: #0b6e64;
 }
 
 .face-status-pill.is-active i {
-  background: var(--face-accent-bright);
+  background: #0f8a7e;
 }
 
 .face-status-pill.is-revoked {
-  background: rgba(183, 117, 22, 0.24);
-  border-color: rgba(240, 180, 75, 0.42);
-  color: #f6d598;
+  background: #fef6e7;
+  border-color: #f3d29b;
+  color: #9a5b13;
 }
 
 .face-status-pill.is-revoked i {
-  background: #f0b44b;
+  background: #d97706;
 }
 
 .face-date-grid {
@@ -571,52 +637,54 @@ onBeforeUnmount(() => {
 }
 
 .face-date-item {
-  padding: 12px 14px;
-  border-radius: 10px;
-  background: rgba(7, 19, 30, 0.42);
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  padding: 13px 15px;
+  border-radius: 11px;
+  background: rgba(242, 247, 250, 0.85);
+  border: 1px solid #e1ebf2;
 }
 
 .face-date-item small {
   display: block;
   font-size: 12px;
-  color: rgba(218, 234, 244, 0.84);
+  color: #5b7184;
   margin-bottom: 6px;
 }
 
 .face-date-item b {
   font-size: 13.5px;
-  font-weight: 500;
-  color: #ffffff;
+  font-weight: 600;
+  color: #0f2438;
 }
 
 .face-hero-footer {
   margin-top: 18px;
   padding-top: 14px;
-  border-top: 1px solid rgba(255, 255, 255, 0.12);
+  border-top: 1px solid #e4edf3;
   display: flex;
   justify-content: space-between;
   align-items: center;
   gap: 12px;
   font-size: 12px;
-  color: rgba(224, 238, 246, 0.88);
+  color: #556b7d;
 }
 
 .face-service-state {
   display: inline-flex;
   align-items: center;
   gap: 8px;
+  font-weight: 500;
+  color: #365063;
 }
 
 .face-service-state i {
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: var(--face-accent-bright);
+  background: #0f8a7e;
 }
 
 .face-service-state i.offline {
-  background: #f0b44b;
+  background: #d97706;
 }
 
 /* Standard Cards */
@@ -626,6 +694,7 @@ onBeforeUnmount(() => {
   border-radius: 14px;
   padding: 24px;
   margin-bottom: 20px;
+  box-shadow: 0 4px 16px rgba(15, 36, 56, 0.035);
 }
 
 .face-manage-notice {
@@ -703,14 +772,28 @@ onBeforeUnmount(() => {
   gap: 8px;
 }
 
+.face-action-foot :deep(.face-primary-cta) {
+  width: auto;
+  min-width: 168px;
+  height: 40px;
+  padding: 0 22px;
+  border-radius: 10px;
+}
+
 .face-action-foot small {
   font-size: 12px;
   color: var(--face-muted);
 }
 
+.face-cta-arrow {
+  margin-left: 6px;
+}
+
 .face-revoke-trigger {
+  min-width: 168px;
   height: 40px;
-  border-radius: 8px;
+  padding: 0 22px;
+  border-radius: 10px;
   font-weight: 600;
   color: #b91c1c;
   background-color: #fff5f5;
@@ -804,8 +887,41 @@ onBeforeUnmount(() => {
 }
 
 /* Revoke Dialog */
+.face-dialog-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.face-dialog-icon {
+  width: 38px;
+  height: 38px;
+  flex: none;
+  border-radius: 10px;
+  background: #fef1f1;
+  border: 1px solid #f7c7c7;
+  color: #c63737;
+  display: grid;
+  place-items: center;
+  font-size: 19px;
+}
+
+.face-dialog-head h4 {
+  margin: 0 0 2px;
+  font-size: 16.5px;
+  font-weight: 600;
+  color: #0f2438;
+  line-height: 1.3;
+}
+
+.face-dialog-head p {
+  margin: 0;
+  font-size: 12px;
+  color: #5c7285;
+}
+
 .face-revoke-explanation {
-  margin: 0 0 16px;
+  margin: 0 0 18px;
   font-size: 13.5px;
   line-height: 1.75;
   color: var(--face-ink-secondary);
@@ -831,13 +947,40 @@ onBeforeUnmount(() => {
   display: flex;
   justify-content: flex-end;
   gap: 10px;
-  margin-top: 16px;
+  margin-top: 18px;
+  padding-top: 16px;
+  border-top: 1px solid #edf2f6;
+}
+
+.face-dialog-keep,
+.face-dialog-confirm {
+  min-width: 108px;
+  border-radius: 10px;
+  font-weight: 600;
+}
+
+.face-dialog-confirm.is-disabled,
+.face-dialog-confirm:disabled {
+  background-color: #f6e8e8 !important;
+  border-color: #ecd4d4 !important;
+  color: #b47c7c !important;
 }
 
 :global(.face-revoke-dialog.el-dialog) {
   background-color: #ffffff !important;
-  border-radius: 14px;
-  box-shadow: 0 24px 64px rgba(8, 21, 33, 0.28);
+  border-radius: 16px;
+  padding: 22px 24px 20px;
+  box-shadow: 0 28px 72px rgba(8, 21, 33, 0.32);
+}
+
+:global(.face-revoke-dialog .el-dialog__header) {
+  padding-bottom: 14px;
+  margin-right: 0;
+  border-bottom: 1px solid #edf2f6;
+}
+
+:global(.face-revoke-dialog .el-dialog__body) {
+  padding-top: 16px;
 }
 
 @media (max-width: 720px) {
