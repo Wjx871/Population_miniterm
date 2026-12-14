@@ -1,5 +1,8 @@
 package com.wjx871.population.assistant;
 
+import com.fasterxml.jackson.annotation.JsonCreator;
+import com.fasterxml.jackson.annotation.JsonProperty;
+import com.wjx871.population.assistant.PolicyRagService.RetrievalMode;
 import com.wjx871.population.common.ApiResponse;
 import com.wjx871.population.common.BusinessException;
 import com.wjx871.population.s2.trace.S2TraceContext;
@@ -8,6 +11,7 @@ import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Size;
+import java.time.LocalDate;
 import java.util.List;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.HttpStatus;
@@ -43,8 +47,10 @@ public class PolicyAssistantController {
             if (httpResponse != null) {
                 httpResponse.setHeader(S2TraceContext.TRACE_HEADER, traceId);
             }
-            var baseline = taskAgentService.execute(request.question(), request.history(), traceId, !ragService.isEnabled());
-            return ApiResponse.ok(ragService.enhance(request.question(), request.history(), baseline));
+            boolean useLegacy = ragService.canUseLegacy(request.retrievalMode(), request.asOf());
+            var baseline = taskAgentService.execute(request.question(), request.history(), traceId, useLegacy);
+            return ApiResponse.ok(ragService.enhance(request.question(), request.history(), baseline,
+                    request.retrievalMode(), request.asOf()));
         }
     }
 
@@ -107,7 +113,24 @@ public class PolicyAssistantController {
     }
 
     public record QueryRequest(@NotBlank @Size(max = 500) String question,
-                               @Size(max = 6) List<PolicyTaskAgentService.ConversationTurn> history) {
+                               @Size(max = 6) List<PolicyTaskAgentService.ConversationTurn> history,
+                               RetrievalMode retrievalMode, LocalDate asOf) {
+        public QueryRequest(String question, List<PolicyTaskAgentService.ConversationTurn> history) {
+            this(question, history, RetrievalMode.RAG, null);
+        }
+
+        // 只接受模式名称和 ISO 日期，避免枚举序号或空日期被静默转换成其他检索条件。
+        @JsonCreator
+        public static QueryRequest fromJson(@JsonProperty("question") String question,
+                @JsonProperty("history") List<PolicyTaskAgentService.ConversationTurn> history,
+                @JsonProperty("retrievalMode") String retrievalMode, @JsonProperty("asOf") String asOf) {
+            RetrievalMode mode = retrievalMode == null ? RetrievalMode.RAG : RetrievalMode.valueOf(retrievalMode);
+            LocalDate date = asOf == null ? null : LocalDate.parse(asOf);
+            if (date != null && (date.getYear() < 1 || asOf.length() != 10)) {
+                throw new IllegalArgumentException("asOf 必须是有效的 yyyy-MM-dd 日期");
+            }
+            return new QueryRequest(question, history, mode, date);
+        }
     }
 
     public record ChecklistRequest(@NotBlank @Size(max = 500) String question, boolean idCardRecognized) {

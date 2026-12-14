@@ -31,6 +31,7 @@ class Chunk:
     expires_on: str | None = None
     source_url: str | None = None
     aliases: tuple[str, ...] = ()
+    guide_topic: str | None = None
 
     @property
     def key(self) -> str:
@@ -41,6 +42,7 @@ class KnowledgeIndex:
     engine = "java-bigram-bm25-style-v1"
 
     def __init__(self, directory: Path):
+        self.directory = directory
         files = sorted(directory.glob("*.md"))
         if not files:
             raise ValueError("Knowledge directory has no Markdown documents")
@@ -88,7 +90,8 @@ class KnowledgeIndex:
                                     meta.get("effectiveDate"), content,
                                     tuple(v.strip() for v in meta.get("regionCodes", "").split(",") if v.strip()),
                                     meta.get("expiresOn"), meta.get("sourceUrl"),
-                                    tuple(v.strip() for v in meta.get("aliases", "").split(";") if v.strip())))
+                                    tuple(v.strip() for v in meta.get("aliases", "").split(";") if v.strip()),
+                                    meta.get("guideTopic")))
 
         for line in parts[2].splitlines():
             if line.startswith("## "):

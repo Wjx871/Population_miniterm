@@ -43,6 +43,7 @@ frontend/.env
 设计约束/前端开发提示词/
 项目记忆.md
 data/uploads/
+data/private-knowledge/
 data/exports/
 .env
 .env.local

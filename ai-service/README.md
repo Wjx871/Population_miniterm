@@ -1,6 +1,10 @@
 # 邑循轻量 RAG 服务 V0.3
 
-当前使用 **DeepSeek 官方 API**。本机禁止下载或运行模型，运行方式见 [远程部署说明](../docs/assistant/deepseek-deployment.md)。
+[个人文档入库和关系检索](../docs/assistant/private-library.md)使用本地独立存储，执行 `bash ai-service/start.sh --library` 启用。私库默认本地增强，另支持逐次授权的单文档远程向量检索和重排，见[同题评测](../evaluation/private-semantic.md)。下文的远程生成服务用于公共政策问答。
+
+第二阶段新增[按渠道和条件检索的政策证据图谱](../docs/assistant/stage2-graph.md)，支持内存图和独立 Neo4j 快照。
+
+第一阶段远程环境使用 **DeepSeek 官方 API**。本机禁止下载或运行模型，运行方式见 [远程部署说明](../docs/assistant/deepseek-deployment.md)。
 
 ```text
 问题与用户历史 → 敏感/地区/日期/来源检查

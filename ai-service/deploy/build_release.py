@@ -7,13 +7,19 @@ import tarfile
 
 ROOT = Path(__file__).resolve().parents[2]
 SERVICE = ROOT / "ai-service"
-MODULES = ("__init__.py", "app.py", "models.py", "knowledge.py", "policy.py", "rag.py", "generation.py", "remote_retrieval.py")
+MODULES = ("__init__.py", "app.py", "models.py", "knowledge.py", "policy.py", "rag.py", "generation.py",
+           "remote_retrieval.py", "policy_graph.py", "neo4j_graph.py",
+           "private_api.py", "private_library.py", "private_parser.py", "private_extract.py", "private_search.py", "private_neo4j.py",
+           "private_semantic.py", "private_remote.py", "private_dense.py", "private_config.py",
+           "private_extraction.py", "private_review.py", "private_candidates.py", "private_model.py",
+           "private_entities.py", "private_agents.py", "private_collaboration.py")
 
 
 def build():
     files = {"yixun_ai/" + name: (SERVICE / "yixun_ai" / name).read_bytes() for name in MODULES}
-    for path in (ROOT / "src/main/resources/policy-knowledge").glob("*.md"):
-        files["knowledge/" + path.name] = path.read_bytes()
+    for pattern in ("*.md", "*.graph.json"):
+        for path in (ROOT / "src/main/resources/policy-knowledge").glob(pattern):
+            files["knowledge/" + path.name] = path.read_bytes()
     for name in ("requirements-api.lock", "deploy/bootstrap.sh", "deploy/yixun-ai.service", "deploy/set-deepseek-key.py"):
         files[name] = (SERVICE / name).read_bytes()
     requirements = files["requirements-api.lock"].decode().lower()

@@ -1,7 +1,12 @@
 <template>
-  <div class="layout-container">
+  <div class="layout-container" @keydown.esc="closeDrawer">
     <header class="navbar" v-if="!isImmersive">
       <div class="logo-area">
+        <button ref="navSwitch" type="button" class="nav-switch" aria-controls="main-navigation"
+          :aria-expanded="expanded" :title="expanded ? '收起侧边栏' : '展开侧边栏'"
+          :aria-label="expanded ? '收起侧边栏' : '展开侧边栏'" @click="toggleNavigation">
+          <el-icon><Fold v-if="expanded" /><Expand v-else /></el-icon>
+        </button>
         <BrandMark :size="40" />
         <span class="system-title">{{ BRAND.name }} <small>{{ BRAND.latin }}</small></span>
         <span class="brand-product">{{ BRAND.product }}</span>
@@ -21,12 +26,15 @@
     </header>
 
     <div class="main-layout">
-      <aside class="sidebar" v-if="!isImmersive">
+      <div v-if="drawer && !isImmersive" class="nav-scrim" @click="closeDrawer"></div>
+      <aside v-if="!isImmersive" v-show="!mobile || drawer" id="main-navigation" aria-label="主导航"
+        class="sidebar" :class="{ compact: compactNavigation }">
         <el-menu
           router
           :default-active="activeMenu"
           :collapse="compactNavigation"
           :collapse-transition="false"
+          @select="closeDrawer"
           class="side-menu"
         >
           <!-- 动态渲染菜单 -->
@@ -39,7 +47,7 @@
                 :index="item.path"
               >
                 <el-icon><component :is="item.menuIcon" /></el-icon>
-                <span>{{ item.meta.title }}</span>
+                <template #title>{{ item.meta.title }}</template>
               </el-menu-item>
             </template>
             <!-- 分组子菜单 -->
@@ -60,17 +68,18 @@
           </template>
         </el-menu>
         <div class="sidebar-footer">
-          <button v-if="userStore.canAccess({ minLevel: 1, permission: PERMISSIONS.STATISTICS_VIEW })" class="dashboard-shortcut" type="button" @click="router.push('/statistics/dashboard')">
+          <button v-if="userStore.canAccess({ minLevel: 1, permission: PERMISSIONS.STATISTICS_VIEW })" class="dashboard-shortcut" type="button"
+            title="数据大屏" aria-label="数据大屏" @click="router.push('/statistics/dashboard')">
             <el-icon><DataAnalysis /></el-icon>
-            <span><b>数据大屏</b><small>演示数据总览</small></span>
-            <span class="shortcut-arrow">→</span>
+            <span v-if="!compactNavigation"><b>数据大屏</b><small>人口统计总览</small></span>
+            <span v-if="!compactNavigation" class="shortcut-arrow">→</span>
           </button>
           <p>系统版本 V1.0</p>
           <p>{{ BRAND.tagline }}</p>
         </div>
       </aside>
 
-      <main class="main-content" :class="{ 'is-immersive': isImmersive }">
+      <main class="main-content" :inert="drawer" :class="{ 'is-immersive': isImmersive }">
         <!-- 面包屑导航 -->
         <div class="breadcrumb-container" v-if="$route.path !== '/home' && !isImmersive">
           <el-breadcrumb separator="/">
@@ -95,7 +104,7 @@
       </main>
     </div>
   </div>
-  <AssistantRobot v-if="userStore.isLoggedIn && !isImmersive && route.path !== '/assistant/policy'" />
+  <AssistantRobot v-if="showAssistantEntry && !drawer" />
 </template>
 
 <script setup>
@@ -104,6 +113,8 @@ import {
   Platform,
   User,
   HomeFilled,
+  Fold,
+  Expand,
   Switch,
   Postcard,
   Setting,
@@ -123,6 +134,7 @@ import {
   ChatDotRound
 } from '@element-plus/icons-vue';
 import { useUserStore } from '../stores/user';
+import { resolveLandingPath } from '../utils/routeAccess.js';
 import { ROLE_BADGE_TYPE } from '../constants/roles';
 import { PERMISSIONS } from '../constants/permissions.js';
 import { useRouter, useRoute } from 'vue-router';
@@ -134,16 +146,38 @@ import { BRAND } from '../constants/brand.js';
 const userStore = useUserStore();
 const router = useRouter();
 const route = useRoute();
-const compactScreen = window.matchMedia('(max-width: 640px)')
-const compactNavigation = ref(compactScreen.matches)
+const compactScreen = window.matchMedia('(max-width: 760px)')
+const navKey = 'yixun.sidebar.collapsed'
+const mobile = ref(compactScreen.matches)
+const drawer = ref(false)
+const navSwitch = ref(null)
+const collapsed = ref(false)
+try { collapsed.value = localStorage.getItem(navKey) === '1' } catch { /* 禁止存储时仍可切换 */ }
+const compactNavigation = computed(() => !mobile.value && collapsed.value)
+const expanded = computed(() => mobile.value ? drawer.value : !collapsed.value)
+function closeDrawer() {
+  if (!drawer.value) return
+  drawer.value = false
+  navSwitch.value?.focus()
+}
+function toggleNavigation() {
+  if (mobile.value) {
+    drawer.value = !drawer.value
+    return
+  }
+  collapsed.value = !collapsed.value
+  try { localStorage.setItem(navKey, collapsed.value ? '1' : '0') } catch { /* 仅本次有效 */ }
+}
 function syncNavigation(event) {
-  compactNavigation.value = event.matches
+  mobile.value = event.matches
+  closeDrawer()
 }
 onMounted(() => compactScreen.addEventListener('change', syncNavigation))
 onUnmounted(() => compactScreen.removeEventListener('change', syncNavigation))
 const pageRenderError = ref(null)
 const pageReloadToken = ref(0)
-const pageRenderKey = computed(() => `${route.fullPath}:${pageReloadToken.value}`)
+// 助手的 tab 切换仅变更查询参数，保留本页输入和运行记录。
+const pageRenderKey = computed(() => `${route.name === 'PolicyAssistant' ? route.path : route.fullPath}:${pageReloadToken.value}`)
 
 // 子页面运行时异常不再直接留下空白内容区，而是提供就地恢复入口。
 onErrorCaptured((error, _instance, info) => {
@@ -153,6 +187,7 @@ onErrorCaptured((error, _instance, info) => {
 })
 
 watch(() => route.fullPath, () => {
+  closeDrawer()
   pageRenderError.value = null
 })
 
@@ -167,6 +202,9 @@ function goHome() {
 }
 
 const isImmersive = computed(() => route.meta.immersive === true);
+const assistantRoute = router.resolve({ name: 'PolicyAssistant' });
+const showAssistantEntry = computed(() => userStore.isLoggedIn && !isImmersive.value
+  && route.name !== assistantRoute.name && userStore.canAccess(assistantRoute.meta));
 
 /** 菜单图标映射：路由 meta.icon 为字符串名，这里转为真实组件 */
 const MENU_ICON_MAP = Object.freeze({
@@ -304,7 +342,7 @@ export default {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  padding: 0 40px 0 30px;
+  padding: 0 28px 0 12px;
   box-shadow: 0 1px 4px rgba(0,21,41,0.08);
   z-index: 10;
 }
@@ -314,6 +352,13 @@ export default {
   align-items: center;
   gap: 12px;
 }
+.nav-switch {
+  display: grid; place-items: center; width: 40px; height: 40px;
+  border: 0; border-radius: 7px; color: #e3eff8; font-size: 21px;
+  background: transparent; cursor: pointer;
+}
+.nav-switch:hover { background: #ffffff1a; color: white; }
+.nav-switch:focus-visible { outline: 2px solid #7ce5d3; }
 
 .logo-icon {
   font-size: 24px;
@@ -368,14 +413,17 @@ export default {
 }
 
 .main-layout {
+  position: relative;
   display: flex;
   flex: 1;
   overflow: hidden;
 }
 
 .sidebar {
-  width: 254px;
-  flex: 0 0 254px;
+  width: 224px;
+  flex: none;
+  min-height: 0;
+  overflow: hidden;
   background-color: white;
   border-right: 1px solid var(--el-border-color-light, #e4e7ed);
   display: flex;
@@ -384,6 +432,7 @@ export default {
 
 .side-menu {
   flex: 1;
+  min-height: 0;
   border-right: none;
   overflow-y: auto;
   padding: 20px 15px 0;
@@ -457,13 +506,15 @@ export default {
   background: transparent;
 }
 
-@media (max-width: 640px) {
-  .navbar { padding-inline: 12px; }
+@media (max-width: 760px) {
+  .navbar { padding-inline: 8px 12px; }
+  .logo-area { gap: 6px; }
   .user-area { gap: 6px; }
   .username { display: none; }
-  .sidebar { width: 64px; flex-basis: 64px; }
-  .side-menu { padding: 12px 0 0; }
-  .sidebar-footer { display: none; }
+  .sidebar { position: absolute; inset: 0 auto 0 0; width: min(258px, 82vw); z-index: 101; }
+  .nav-scrim { position: absolute; inset: 0; z-index: 100; background: rgb(10 27 51 / 38%); }
+  .breadcrumb-container { padding: 12px 12px 0; }
+  .breadcrumb-container :deep(.el-breadcrumb) { font-size: 12px; line-height: 1.7; }
   .page-wrapper { padding: 12px; }
 }
 
@@ -493,6 +544,19 @@ export default {
 .dashboard-shortcut b { font-size: 14px; }
 .dashboard-shortcut small { font-size: 11px; opacity: .78; }
 .shortcut-arrow { font-size: 18px; opacity: .86; }
+.sidebar.compact { width: 64px; }
+.compact .side-menu { width: 100%; padding: 14px 7px; overflow-x: hidden; }
+.compact :deep(.el-menu-item), .compact :deep(.el-sub-menu__title),
+.compact :deep(.el-menu-tooltip__trigger) { justify-content: center; padding: 0 !important; height: 46px; }
+.compact :deep(.el-icon) { margin: 0; }
+.compact :deep(.el-sub-menu.is-active > .el-sub-menu__title) { background: #edf4ff; color: #2861d5; }
+.compact .sidebar-footer { padding: 12px 9px; }
+.compact .sidebar-footer p { display: none; }
+.compact .dashboard-shortcut { justify-content: center; margin: 0; box-shadow: none; }
+@media (min-width: 761px) and (prefers-reduced-motion: no-preference) {
+  .sidebar { transition: width .2s cubic-bezier(.2,.8,.2,1); }
+  .sidebar:not(.compact) .side-menu { min-width: 222px; }
+}
 
 .assistant-page-enter-active,.assistant-page-leave-active{transition:opacity .24s ease,transform .24s cubic-bezier(.2,.8,.2,1)}.assistant-page-enter-from{opacity:0;transform:translateY(14px) scale(.985)}.assistant-page-leave-to{opacity:0;transform:translateY(-8px)}
 </style>

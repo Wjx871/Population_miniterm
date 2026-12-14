@@ -6,8 +6,9 @@ from threading import BoundedSemaphore
 
 from .generation import GenerationError
 from .knowledge import normalize
-from .models import Citation, PolicyQuery, PolicyResult, ScopeSource
-from .policy import REGIONS, eligible, plan_query, region_contains
+from .models import Citation, GraphPath, PolicyQuery, PolicyResult, ScopeSource
+from .policy import REGIONS, eligible, guide_topic, plan_query, region_contains
+from .policy_graph import GraphUnavailable, PolicyGraph, describe, outside_reviewed_scope
 from .remote_retrieval import RemotePolicyRetrieval, RemoteRetrievalError
 
 NOTICE = "以上依据项目/系统指南；正式办理要求以主管部门最新规定为准。"
@@ -19,8 +20,10 @@ class RagBusy(RuntimeError):
 
 
 class RagPipeline:
-    def __init__(self, index, semantic=None, generator=None, *, rerank=True, query_expansion=False, selection_candidates=0):
+    def __init__(self, index, semantic=None, generator=None, *, rerank=True, query_expansion=False,
+                 selection_candidates=0, graph_store=None):
         self.index, self.semantic, self.generator, self.rerank = index, semantic, generator, rerank
+        self.graph = PolicyGraph(index, graph_store)
         self.query_expansion = query_expansion
         self.selection_candidates = selection_candidates
         if not 0 <= selection_candidates <= 32:
@@ -56,7 +59,7 @@ class RagPipeline:
             if plan.block_reason == "OUT_OF_SCOPE":
                 return empty("OUT_OF_SCOPE", "该问题不在当前人口业务指南范围内，无法据此回答。")
             if plan.block_reason in ("INVALID_DATE", "CONFLICTING_DATE"):
-                return empty(plan.block_reason, "查询日期无效或问题中的日期与 asOf 不一致，请确认需要查询的日期。")
+                return empty(plan.block_reason, "日期无效或问题中的日期与所选办理日期不一致，请核对后再试。")
             if plan.block_reason == "CONFLICTING_REGION":
                 return empty(plan.block_reason, "请确认实际办理地的城市，再按当地政策查询。")
             if plan.block_reason == "NO_APPLICABLE_SOURCE":
@@ -87,6 +90,55 @@ class RagPipeline:
                                  for c in self.index.chunks):
                 return empty("NO_APPLICABLE_SOURCE", f"知识库暂缺适用于{place}的正式政策，不能确认当地是否采用同样条件。请核对{place}主管部门的文件。")
             return empty("NO_APPLICABLE_SOURCE", "知识库缺少办理地和所问时段适用的政策依据，无法确认。请核对当地主管部门的正式文件。")
+        if plan.official_required:
+            # 图谱只查询核对过的关系。普通检索在日期和地域筛选后再按事项缩小范围。
+            if plan.region and region_contains(REGIONS["青岛"], plan.region):
+                topic = None if payload.retrievalMode == "GRAPH_RAG" else guide_topic(plan.question)
+                allowed = {key: c for key, c in allowed.items() if c.guide_topic == topic}
+            if not allowed or outside_reviewed_scope(plan.question, allowed):
+                return empty("NO_DIRECT_EVIDENCE", "当前收录的条款未涵盖所问事项，无法据此确认。请向办理地主管部门核实。")
+        if payload.retrievalMode == "GRAPH_RAG":
+            t = perf_counter()
+            try:
+                facts = self.graph.search(plan.question, allowed)
+            except GraphUnavailable:
+                return empty("GRAPH_UNAVAILABLE", "图谱服务不可用或关系版本不一致，暂时无法核对，请稍后重试。")
+            finally:
+                timings["graphSearch"] = round((perf_counter() - t) * 1000, 3)
+            base["retrievalEngine"] = "policy-path-v1+" + self.graph.engine
+            keys = list(dict.fromkeys(f.key for f in facts))
+            if diagnostics is not None:
+                diagnostics["graph"] = keys
+            if not keys:
+                return empty("NO_GRAPH_EVIDENCE", "现有图谱缺少能够支持该问题的完整条款。请确认办理地和落户渠道，或使用普通检索查找其他资料。")
+            if len(keys) > payload.topK or len(facts) > 32:
+                return empty("INCOMPLETE_GRAPH_SCOPE", "需要核对的条款较多，请缩小查询范围。")
+            citations = [self._citation(allowed[key], i, 1.0) for i, key in enumerate(keys, 1)]
+            numbers = {c.chunkId: c.index for c in citations}
+            paths = [GraphPath(citationIndex=numbers[f.key], subject=f.subject, relation=f.relation,
+                               object=f.target, quote=f.quote) for f in facts]
+            mode, generation_mode = "RETRIEVAL_ONLY", "DISABLED"
+            if self.generator:
+                t = perf_counter()
+                try:
+                    picks = self.generator.generate(plan.question, citations)
+                    if not picks:
+                        return empty("NO_DIRECT_EVIDENCE", "候选条款无法直接回答这个问题，请补充具体情况。",
+                                     generation_mode="MODEL_ABSTENTION")
+                    # 不让生成器只留下其中一个渠道，或用同条款的另一句话替代关系依据。
+                    if not all(any(n == path.citationIndex and path.quote in quote for n, quote in picks)
+                               for path in paths):
+                        raise GenerationError("INCOMPLETE_GRAPH_SELECTION")
+                    mode, generation_mode = "AI_ASSISTED", "VERIFIED_EXTRACTIVE"
+                except GenerationError as exc:
+                    warnings.append(str(exc))
+                    generation_mode = "EXTRACTIVE_FALLBACK"
+                finally:
+                    timings["generation"] = round((perf_counter() - t) * 1000, 3)
+            return PolicyResult(**base, mode=mode, evidenceStatus="CANDIDATES_ONLY",
+                                answer=describe(paths)+"\n\n"+OFFICIAL_NOTICE, citations=citations,
+                                graphPaths=paths, warnings=warnings, generationMode=generation_mode,
+                                stageTimingsMs=timings, timingMs=round((perf_counter()-started)*1000, 3))
         queries = [plan.question]
         provider_error = None
         if self.query_expansion and self.generator:
@@ -164,14 +216,8 @@ class RagPipeline:
             counts[path] = counts.get(path, 0) + 1
             if len(selected) >= max(payload.topK, self.selection_candidates):
                 break
-        citations = []
-        for i, key in enumerate(selected, 1):
-            c = allowed[key]
-            citations.append(Citation(index=i, logicalPath=c.logical_path, chunkId=key, section=c.section,
-                                      title=c.title, category=c.category, sourceType=c.source_type,
-                                      sourceVersion=c.version, effectiveDate=c.effective_date, excerpt=c.content[:260],
-                                      retrievalScore=round(fused[key], 6), semanticScore=dense_scores.get(key),
-                                      rerankScore=rerank_scores.get(key), sourceUrl=c.source_url, regionCodes=list(c.region_codes)))
+        citations = [self._citation(allowed[key], i, round(fused[key], 6), dense_scores.get(key), rerank_scores.get(key))
+                     for i, key in enumerate(selected, 1)]
         mode, generation_mode = "RETRIEVAL_ONLY", "DISABLED"
         candidate_citations = citations
         citations = candidate_citations[:1 if plan.official_required else payload.topK]
@@ -209,3 +255,11 @@ class RagPipeline:
         return PolicyResult(**base, mode=mode, evidenceStatus="CANDIDATES_ONLY", answer=answer+"\n\n"+notice,
                             citations=citations, timingMs=round((perf_counter()-started)*1000, 3),
                             warnings=warnings, generationMode=generation_mode, stageTimingsMs=timings)
+
+    @staticmethod
+    def _citation(c, i, score, semantic=None, rerank=None):
+        return Citation(index=i, logicalPath=c.logical_path, chunkId=c.key, section=c.section,
+                        title=c.title, category=c.category, sourceType=c.source_type,
+                        sourceVersion=c.version, effectiveDate=c.effective_date, excerpt=c.content[:260],
+                        retrievalScore=score, semanticScore=semantic, rerankScore=rerank,
+                        sourceUrl=c.source_url, regionCodes=list(c.region_codes))

@@ -1,9 +1,32 @@
 import { defineConfig } from 'vite'
+import { readFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import vue from '@vitejs/plugin-vue'
+import { officialEntry, officialTitles } from './src/components/assistant/officialCatalog.js'
+
+const policyFile = filename => readFileSync(
+  new URL('../src/main/resources/policy-knowledge/' + filename, import.meta.url), 'utf8')
+const catalog = Object.keys(officialTitles).map(id => officialEntry(id, policyFile(id + '.md')))
+const excerpt = catalog.find(entry => entry.id === 'qingdao-household-reform-2023').raw
+const graph = JSON.parse(policyFile('qingdao-household-reform-2023.graph.json'))
+// 只把已与图谱逐节核对过的公开摘要用于条件匹配。
+for (const section of graph.sections) {
+  const body = excerpt.replaceAll('\r\n', '\n').split('## ' + section.section + '\n')[1]?.split('\n## ')[0].trim()
+  if (!body || createHash('sha256').update(body).digest('hex') !== section.sha256) {
+    throw new Error('青岛政策摘要与图谱不一致，请重新核对 ' + section.section)
+  }
+  section.summary = body
+}
 
 // https://vite.dev/config/
 export default defineConfig({
   plugins: [vue()],
+  // 仅打包已公开的政策摘编正文，私库导入仍走文件解析及索引流程。
+  define: {
+    __QINGDAO_CATALOG__: JSON.stringify(catalog),
+    __QINGDAO_CATALOG_SIZE__: catalog.length,
+    __QINGDAO_MATCH_GRAPH__: JSON.stringify(graph),
+  },
   server: {
     // 端口由启动脚本通过 VITE_DEV_PORT 传入，默认 5180
     port: Number(process.env.VITE_DEV_PORT) || 5180,

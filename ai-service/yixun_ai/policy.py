@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import date
 import re
 
-from .knowledge import Chunk
+from .knowledge import Chunk, normalize
 from .models import PolicyQuery
 
 TOPICS = ("迁入", "迁出", "居住证", "家庭户", "审批", "注销", "人口", "落户", "材料", "权限", "申请")
@@ -18,7 +18,7 @@ REGIONS = {"山东": "370000", "济南": "370100", "青岛": "370200", "淄博":
            "济宁": "370800", "泰安": "370900", "威海": "371000", "日照": "371100",
            "临沂": "371300", "德州": "371400", "聊城": "371500", "滨州": "371600",
            "菏泽": "371700", "北京": "110000", "上海": "310000"}
-LOCAL_RULE = re.compile(r"落户|户口|户籍|迁入|居住证|现行|通知|文号|政策|规定")
+LOCAL_RULE = re.compile(r"落户|户口|户籍|迁入|居住证|居住登记|居住地址|流动人口|身份证|出生登记|投靠|工作调动|现行|通知|文号|政策|规定")
 SOFTWARE = re.compile(r"系统里|平台里|页面|按钮|菜单|系统操作")
 FOLLOWUP = re.compile(r"上一问|上面|刚才|那如果|这个条件|这个政策|换成|改成")
 DATE = re.compile(r"((?:19|20)\d{2})\s*[-年]\s*(\d{1,2})\s*[-月]\s*(\d{1,2})\s*日?")
@@ -46,6 +46,39 @@ def region_contains(code: str, region: str) -> bool:
 
 def region_codes(text: str) -> set[str]:
     return {code for name, code in REGIONS.items() if name in text}
+
+
+def guide_topic(question: str) -> str | None:
+    """办事指南按事项限定检索范围，避免把材料清单当作其他渠道的准入依据。"""
+    text = normalize(question)
+    if re.search(r"投靠|新生儿|出生登记|工作调动|入学迁|学生迁|考入|录取通知书|大学生入学|(?:大学|高校)新生|跨域通办", text):
+        return "transfer"
+    if re.search(r"落户|迁户|迁入|户口迁移", text):
+        details = re.search(r"材料|手续|带什么|带哪些|准备|补充|凭证|派出所|哪里办|去哪|办理地点|怎么办|怎么备案|身份证", text)
+        if details and re.search(r"租房|租赁|稳定居住", text):
+            return "rental"
+        if (re.search(r"创业|投资|营业执照|车库|厂房|仓库|购房落户|买房落户|不动产|房产证|权属证明", text)
+                or details and re.search(r"产权房|购房|买房|亲属房", text)):
+            return "property"
+        # 其他落户条件仍由原审核条款支持，不因问题中有“居住登记”就召回登记指南。
+        return None
+    if re.search(r"居住登记|居住地址|流动人口|居住证|青政办发〔2023〕10号", text):
+        # 规定使用“半年”，未定义可等价换算的日数，也未列出签注及制证时限。
+        if "居住证" in text and re.search(r"(?:多少|几|\d+)天|签注|续签|制证|办结|办理.{0,3}多久|多久.{0,3}办好", text):
+            return None
+        if "居住证" in text and re.search(r"亮证|查看|在哪看|哪里看|出示|关联", text):
+            return "online-display"
+        if ("居住证" in text and re.search(r"电子|网上|线上|爱山东|手机", text)
+                and not re.search(r"代办|条件|有效期|不便|不会|收费", text)):
+            return "online-application"
+        return "residence"
+    if "身份证" in text:
+        if "临时" in text:
+            return "temp-idcard"
+        if re.search(r"丢|遗失|补办|补领|邮寄|制发周期|取证|怎么领取", text):
+            return "lost-idcard"
+        return "idcard"
+    return None
 
 
 def plan_query(payload: PolicyQuery, today: date) -> QueryPlan:
@@ -95,6 +128,7 @@ def plan_query(payload: PolicyQuery, today: date) -> QueryPlan:
     if payload.regionCode and region and region_contains(region, payload.regionCode):
         region = payload.regionCode
     official = bool(OFFICIAL_REQUEST.search(question) or REGIONAL_REQUEST.search(question)
+                    or payload.retrievalMode == "GRAPH_RAG"
                     or (region and LOCAL_RULE.search(question) and not SOFTWARE.search(question))
                     or (change and (region or LOCAL_RULE.search(" ".join(users[-1:] + [question]))))
                     or (requested_date and requested_date > today))

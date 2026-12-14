@@ -3,6 +3,18 @@ WORKDIR /build
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci
 COPY frontend/ ./
+COPY src/main/resources/policy-knowledge/qingdao-household-reform-2023.md \
+     src/main/resources/policy-knowledge/qingdao-household-reform-2023.graph.json \
+     src/main/resources/policy-knowledge/qingdao-guide-rental-2024.md \
+     src/main/resources/policy-knowledge/qingdao-guide-property-2023.md \
+     src/main/resources/policy-knowledge/qingdao-guide-transfer-2024.md \
+     src/main/resources/policy-knowledge/qingdao-guide-residence-2023.md \
+     src/main/resources/policy-knowledge/qingdao-guide-online-application-2024.md \
+     src/main/resources/policy-knowledge/qingdao-guide-online-display-2024.md \
+     src/main/resources/policy-knowledge/qingdao-guide-idcard-2025.md \
+     src/main/resources/policy-knowledge/qingdao-guide-lost-idcard-2026.md \
+     src/main/resources/policy-knowledge/qingdao-guide-temp-idcard-2024.md \
+     /src/main/resources/policy-knowledge/
 ENV VITE_API_BASE_URL=/api
 RUN npm run build
 

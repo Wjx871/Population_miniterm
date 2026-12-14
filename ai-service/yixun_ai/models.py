@@ -15,6 +15,7 @@ class PolicyQuery(StrictModel):
     history: list["ConversationTurn"] = Field(default_factory=list, max_length=6)
     regionCode: str | None = Field(default=None, pattern=r"^\d{6}$")
     asOf: date | None = None
+    retrievalMode: Literal["RAG", "GRAPH_RAG"] = "RAG"
 
     @field_validator("question")
     @classmethod
@@ -66,6 +67,14 @@ class ScopeSource(StrictModel):
     expiresOn: str | None = None
 
 
+class GraphPath(StrictModel):
+    citationIndex: int = Field(ge=1, le=8)
+    subject: str = Field(min_length=1, max_length=80)
+    relation: Literal["要求", "申请时段", "可落入"]
+    object: str = Field(min_length=1, max_length=80)
+    quote: str = Field(min_length=1, max_length=260)
+
+
 class PolicyResult(StrictModel):
     schemaVersion: Literal["1.0"] = "1.0"
     traceId: str
@@ -73,6 +82,7 @@ class PolicyResult(StrictModel):
     evidenceStatus: Literal["CANDIDATES_ONLY", "INSUFFICIENT", "REFUSED"]
     answer: str
     citations: list[Citation]
+    graphPaths: list[GraphPath] = Field(default_factory=list, max_length=32)
     knowledgeVersion: str
     retrievalEngine: str
     timingMs: float

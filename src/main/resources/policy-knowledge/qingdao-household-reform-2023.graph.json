@@ -1,0 +1,129 @@
+{
+  "logicalPath": "qingdao-household-reform-2023",
+  "sourceVersion": "青政字〔2023〕32号",
+  "sourceUrl": "https://www.qingdao.gov.cn/zwgk/xxgk/bgt/gkml/gwfg/202311/t20231117_7662257.shtml",
+  "regionCodes": [
+    "370200"
+  ],
+  "effectiveDate": "2023-11-07",
+  "expiresOn": null,
+  "sections": [
+    {
+      "section": "第二条第一项 · 近亲属产权房落户",
+      "sha256": "1885c3ac2f84a20c725eaac1e75dc55c0ccf94df904f26695fcf588081dbe8a4",
+      "aliases": [
+        "近亲属产权房",
+        "亲属产权房",
+        "亲属的房",
+        "亲属家",
+        "亲属住房",
+        "亲属的产权房"
+      ],
+      "facts": [
+        {
+          "sentence": 1,
+          "relation": "要求",
+          "object": "拟落户房屋未登记户口"
+        },
+        {
+          "sentence": 1,
+          "relation": "要求",
+          "object": "本人及配偶在青岛均无合法产权住房"
+        },
+        {
+          "sentence": 1,
+          "relation": "要求",
+          "object": "产权人书面同意"
+        }
+      ]
+    },
+    {
+      "section": "第二条第二项 · 租房落户",
+      "sha256": "f5319e6ce0ac25e8dda9a5842464d96aa7d6a971ed67818f65af993cf2991ba7",
+      "aliases": [
+        "租房",
+        "租赁住房",
+        "租住",
+        "租户"
+      ],
+      "facts": [
+        {
+          "sentence": 1,
+          "relation": "要求",
+          "object": "租赁合同备案"
+        },
+        {
+          "sentence": 1,
+          "relation": "要求",
+          "object": "居住登记"
+        },
+        {
+          "sentence": 2,
+          "relation": "要求",
+          "object": "本人及配偶在青岛均无合法产权住房"
+        },
+        {
+          "sentence": 2,
+          "relation": "申请时段",
+          "object": "租赁期内"
+        },
+        {
+          "sentence": 3,
+          "relation": "可落入",
+          "object": "城镇近亲属家庭户"
+        },
+        {
+          "sentence": 3,
+          "relation": "可落入",
+          "object": "租住房屋所在地的城镇社区集体户"
+        }
+      ]
+    },
+    {
+      "section": "第四条 · 稳定就业落户",
+      "sha256": "fcb1e2461fb0de9cd2c0585e77a886a1fbde11fedb643271e340d4f4bcc82646",
+      "aliases": [
+        "就业",
+        "稳定工作",
+        "工作落户"
+      ],
+      "facts": [
+        {
+          "sentence": 1,
+          "relation": "要求",
+          "object": "稳定就业"
+        },
+        {
+          "sentence": 1,
+          "relation": "要求",
+          "object": "居住登记"
+        },
+        {
+          "sentence": 2,
+          "relation": "要求",
+          "object": "本人及配偶在青岛均无合法产权住房"
+        },
+        {
+          "sentence": 2,
+          "relation": "申请时段",
+          "object": "就业期间"
+        },
+        {
+          "sentence": 3,
+          "relation": "可落入",
+          "object": "城镇近亲属家庭户"
+        },
+        {
+          "sentence": 3,
+          "relation": "可落入",
+          "object": "单位集体户"
+        },
+        {
+          "sentence": 3,
+          "relation": "可落入",
+          "object": "就业地的城镇社区集体户"
+        }
+      ]
+    }
+  ]
+}

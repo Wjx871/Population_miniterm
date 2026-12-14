@@ -17,10 +17,14 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.security import APIKeyHeader
 
+from .private_api import register_library
+from .private_library import Library
+from .private_neo4j import PrivateGraph
 from .knowledge import KnowledgeIndex
 from .models import DocumentAnalysis, PolicyQuery, PolicyResult, ServiceError
 from .generation import GeneratorConfig, GroundedGenerator
 from .rag import RagBusy, RagPipeline
+from .neo4j_graph import Neo4jGraph
 from .remote_retrieval import RemotePolicyRetrieval
 
 LOGGER = logging.getLogger("uvicorn.error")
@@ -44,6 +48,13 @@ class Settings:
     retrieval_key: str = field(default="", repr=False)
     embedding_model: str = ""
     rerank_model: str = ""
+    library_dir: Path | None = None
+    private_graph_url: str = ""
+    private_graph_user: str = ""
+    private_graph_password: str = field(default="", repr=False)
+    graph_url: str = ""
+    graph_user: str = ""
+    graph_password: str = field(default="", repr=False)
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -60,7 +71,14 @@ class Settings:
                    retrieval_url=os.environ.get("YIXUN_AI_RETRIEVAL_URL", ""),
                    retrieval_key=os.environ.get("YIXUN_AI_RETRIEVAL_KEY", ""),
                    embedding_model=os.environ.get("YIXUN_AI_EMBEDDING_MODEL", ""),
-                   rerank_model=os.environ.get("YIXUN_AI_RERANK_MODEL", ""))
+                   rerank_model=os.environ.get("YIXUN_AI_RERANK_MODEL", ""),
+                   library_dir=Path(os.environ["YIXUN_LIBRARY_DIR"]) if os.getenv("YIXUN_LIBRARY_DIR") else None,
+                   private_graph_url=os.getenv("YIXUN_LIBRARY_NEO4J_URL", ""),
+                   private_graph_user=os.getenv("YIXUN_LIBRARY_NEO4J_USER", "neo4j"),
+                   private_graph_password=os.getenv("YIXUN_LIBRARY_NEO4J_PASSWORD", ""),
+                   graph_url=os.environ.get("YIXUN_GRAPH_URL", ""),
+                   graph_user=os.environ.get("YIXUN_GRAPH_USER", ""),
+                   graph_password=os.environ.get("YIXUN_GRAPH_PASSWORD", ""))
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -85,10 +103,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         generator = GroundedGenerator(GeneratorConfig(config.generation_url, config.generation_model,
                                                       config.generation_key, config.generation_timeout,
                                                       config.generation_provider)) if config.generation_url else None
-        app.state.pipeline = RagPipeline(app.state.index, semantic, generator, rerank=config.rerank,
+        graph_store = (Neo4jGraph(app.state.index, config.graph_url, config.graph_user, config.graph_password)
+                       if config.graph_url else None)
+        app.state.pipeline = RagPipeline(app.state.index, semantic, generator, graph_store=graph_store, rerank=config.rerank,
                                          query_expansion=config.query_expansion,
                                          selection_candidates=16 if config.query_expansion else 0)
-        yield
+        library_graph = (PrivateGraph(config.private_graph_url, config.private_graph_user,
+                                      config.private_graph_password) if config.private_graph_url else None)
+        app.state.library = Library(config.library_dir, graph=library_graph) if config.library_dir else None
+        try:
+            yield
+        finally:
+            if app.state.library:
+                app.state.library.close()
 
     app = FastAPI(title="邑循内部 RAG 服务", version="0.3.0", lifespan=lifespan)
     api_key_header = APIKeyHeader(name="X-AI-Service-Key", auto_error=False)
@@ -119,6 +146,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return False
         return True
 
+    register_library(app, internal_auth)
+
     @app.get("/health")
     def health(request: Request):
         index = request.app.state.index
@@ -129,7 +158,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "modelVersions": pipeline.versions,
                 "generationConfigured": pipeline.generator is not None,
                 "generationProvider": pipeline.generator.provider if pipeline.generator else None,
-                "capabilities": {"lexicalRetrieval": True, "semanticRetrieval": pipeline.semantic is not None,
+                "graphBackend": pipeline.graph.engine,
+                "capabilities": {"privateLibrary": app.state.library is not None, "lexicalRetrieval": True, "semanticRetrieval": pipeline.semantic is not None,
                                  "reranking": pipeline.semantic is not None and pipeline.rerank,
                                  "queryExpansion": generation_ready and pipeline.query_expansion,
                                  "generation": generation_ready, "documentAnalysis": False}}

@@ -215,6 +215,7 @@ class PolicyPythonAdapterIntegrationTest {
                 .andExpect(jsonPath("$.data.steps").isArray())
                 .andExpect(jsonPath("$.data.warnings").isArray())
                 .andExpect(jsonPath("$.data.citations").isArray())
+                .andExpect(jsonPath("$.data.graphPaths").isEmpty())
                 .andExpect(jsonPath("$.data.nextActions").isArray())
                 .andExpect(jsonPath("$.data.evidenceStatus").value("SUFFICIENT"))
                 .andExpect(jsonPath("$.data.needHumanHelp").value(false))
@@ -240,6 +241,27 @@ class PolicyPythonAdapterIntegrationTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.checklist").isArray())
                 .andExpect(jsonPath("$.data.evidenceStatus").value("SUFFICIENT"));
+    }
+
+    @Test
+    void scopedRestRequestsCannotFallBackToOlderPythonAdapter() throws Exception {
+        String token = createBearerToken("110101", List.of("population:view"));
+        for (String option : List.of("\"retrievalMode\":\"GRAPH_RAG\"", "\"asOf\":\"2024-02-29\"")) {
+            mockMvc.perform(post("/api/assistant/policy/query")
+                            .header("Authorization", "Bearer " + token)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"question\":\"青岛迁入条件\"," + option + "}"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.mode").value("SERVICE_ERROR"))
+                    .andExpect(jsonPath("$.data.citations").isEmpty())
+                    .andExpect(jsonPath("$.data.graphPaths").isEmpty());
+        }
+        mockMvc.perform(post("/api/assistant/policy/query")
+                        .header("Authorization", "Bearer " + token)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"question\":\"青岛迁入条件\",\"asOf\":\"2025-02-29\"}"))
+                .andExpect(status().isBadRequest());
+        assertThat(mockPolicyQueryClient.getRecordedRequests()).isEmpty();
     }
 
     @Test

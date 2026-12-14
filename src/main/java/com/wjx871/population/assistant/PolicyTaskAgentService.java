@@ -217,7 +217,8 @@ public class PolicyTaskAgentService {
                 primary.modelVersion(),
                 primary.retrievalVersion(),
                 primary.rerankerVersion(),
-                primary.elapsedMs()
+                primary.elapsedMs(),
+                List.of()
         );
         return new OptionalPythonAgentOutcome(agentResponse, null);
     }
@@ -320,7 +321,8 @@ public class PolicyTaskAgentService {
                 finalModelVersion,
                 null,
                 null,
-                primary.elapsedMs()
+                primary.elapsedMs(),
+                List.of()
         );
     }
 
@@ -364,7 +366,8 @@ public class PolicyTaskAgentService {
                 primary.modelVersion(),
                 primary.retrievalVersion(),
                 primary.rerankerVersion(),
-                primary.elapsedMs()
+                primary.elapsedMs(),
+                List.of()
         );
     }
 
@@ -399,7 +402,8 @@ public class PolicyTaskAgentService {
                 null,
                 null,
                 null,
-                0L
+                0L,
+                List.of()
         );
     }
 
@@ -436,7 +440,8 @@ public class PolicyTaskAgentService {
                 null,
                 null,
                 null,
-                errorResp.elapsedMs()
+                errorResp.elapsedMs(),
+                List.of()
         );
     }
 
@@ -718,6 +723,9 @@ public class PolicyTaskAgentService {
     public record AllowedAction(String label, String path) {
     }
 
+    public record GraphPath(int citationIndex, String subject, String relation, String object, String quote) {
+    }
+
     public record AgentResponse(
             String intent,
             String intentLabel,
@@ -740,7 +748,8 @@ public class PolicyTaskAgentService {
             String modelVersion,
             String retrievalVersion,
             String rerankerVersion,
-            Long elapsedMs
+            Long elapsedMs,
+            List<GraphPath> graphPaths
     ) {
         public AgentResponse(String intent, String intentLabel, String standaloneQuestion, String answerSummary,
                              List<String> conditions, List<String> requiredMaterials, List<String> steps,
@@ -750,7 +759,7 @@ public class PolicyTaskAgentService {
             this(intent, intentLabel, standaloneQuestion, answerSummary, conditions, requiredMaterials,
                     steps, warnings, citations, nextActions, evidenceStatus, needHumanHelp, executionTrace,
                     mode, PolicyAssistantService.SOURCE_MODE_JAVA_LOCAL_FALLBACK, confidence, traceId,
-                    PolicyAssistantService.LOCAL_KB_VERSION, null, null, null, 0L);
+                    PolicyAssistantService.LOCAL_KB_VERSION, null, null, null, 0L, List.of());
         }
 
         public String answer() {
