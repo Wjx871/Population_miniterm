@@ -217,8 +217,12 @@ def overview(chunks: list[dict], segment: int | None = None) -> dict:
 def _subject_match(subject, q):
     name = _compact(subject)
     stem = SUFFIX.sub("", name)
-    return (name in q or len(stem) >= 2 and stem in q
-            or len(stem) >= 4 and stem[-2:] in q and stem[-2:] not in {"申请", "登记", "指南"})
+    if name in q or len(stem) >= 2 and stem in q:
+        return True
+    # “材料”“地点”等词表达查询意图，不能凭这两个字把另一份文档当成查询事项。
+    tail = stem[-2:]
+    return (len(stem) >= 4 and tail in q and tail not in {"申请", "登记", "指南"}
+            and not _intents(tail))
 
 
 def _target_match(target, q, anchors):

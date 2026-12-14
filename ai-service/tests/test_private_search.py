@@ -72,6 +72,20 @@ def test_second_hop_only_follows_explicit_material_to_exact_matching_subject():
     assert not search(chunks[:1], q, "GRAPH_RAG")["citations"]
 
 
+def test_material_suffix_of_an_unrelated_document_is_not_a_second_subject():
+    source = ingest("# 户籍迁入\n所需材料：居住证明。", "迁入.md")
+    place = ingest("# 居住证明\n办理地点：街道服务中心。", "证明.md")
+    other = ingest("# 居住证申请材料\n所需材料：申请表。", "申请材料.md")
+    question = "办理户籍迁入所需材料在哪里办理？"
+    for chunks in (source + other + place, other + place + source):
+        result = search(chunks, question, "GRAPH_RAG")
+        assert {(p["subject"], p["object"]) for p in result["graphPaths"]} == {
+            ("户籍迁入", "居住证明"), ("居住证明", "街道服务中心")}
+    assert not search(source + other, question, "GRAPH_RAG")["citations"]
+    explicit = search(other + source, "居住证申请材料需要哪些材料？", "GRAPH_RAG")
+    assert [p["object"] for p in explicit["graphPaths"]] == ["申请表"]
+
+
 def test_actual_policy_markdown_reverse_lookup_and_intersection():
     file = Path(__file__).resolve().parents[2] / "src/main/resources/policy-knowledge/qingdao-household-reform-2023.md"
     chunks = ingest(file.read_text(encoding="utf-8"), file.name)
