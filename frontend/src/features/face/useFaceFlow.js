@@ -275,7 +275,10 @@ export function useFaceFlow() {
         { flush: 'post' },
       )
       fallbackTimer = setTimeout(() => {
-        finish(current(id) && step.value === 'camera' && Boolean(challenge.value) && isMounted())
+        const active = current(id) && step.value === 'camera' && Boolean(challenge.value)
+        const mounted = active && isMounted()
+        finish(mounted)
+        if (active && !mounted) failLocal('采集界面加载超时', '请重新开始，或切回密码登录。')
       }, 2000)
     })
   }

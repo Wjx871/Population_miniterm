@@ -65,21 +65,21 @@
           </g>
 
           <!-- Phase 1: External Left Turn Light-Guide Arcs (outside r=228, never blocking video) -->
-          <g v-if="ready && phase === 1 && direction === '左'" class="optical-turn-cue is-left">
+          <g v-if="ready && tone !== 'locked' && phase === 1 && direction === '左'" class="optical-turn-cue is-left">
             <path d="M-4 176 A 244 244 0 0 0 -4 284" class="optical-cue-arc" />
             <path d="M-18 194 A 258 258 0 0 0 -18 266" class="optical-cue-arc is-outer" />
             <path d="M-24 230 L-47 230 M-37 220 L-48 230 L-37 240" class="optical-cue-arrow" />
           </g>
 
           <!-- Phase 1: External Right Turn Light-Guide Arcs (outside r=228, never blocking video) -->
-          <g v-else-if="ready && phase === 1 && direction === '右'" class="optical-turn-cue is-right">
+          <g v-else-if="ready && tone !== 'locked' && phase === 1 && direction === '右'" class="optical-turn-cue is-right">
             <path d="M464 176 A 244 244 0 0 1 464 284" class="optical-cue-arc" />
             <path d="M478 194 A 258 258 0 0 1 478 266" class="optical-cue-arc is-outer" />
             <path d="M484 230 L507 230 M497 220 L508 230 L497 240" class="optical-cue-arrow" />
           </g>
 
           <!-- Phase 2: Symmetrical Return-to-Center Convergence Cues -->
-          <g v-else-if="ready && phase === 2" class="optical-return-cue">
+          <g v-else-if="ready && tone !== 'locked' && phase === 2" class="optical-return-cue">
             <path d="M-44 230 H-14 M-24 221 L-14 230 L-24 239" class="optical-return-left" />
             <path d="M504 230 H474 M484 221 L474 230 L484 239" class="optical-return-right" />
           </g>
@@ -301,6 +301,7 @@ const currentPhaseBadge = computed(() => {
 
 const actionInstruction = computed(() => {
   if (!props.ready) return '正在启动摄像头与姿态引导，请保持光线均匀'
+  if (tone.value === 'locked') return '保持当前姿态，等待下一步提示'
   if (props.phase === 1) {
     return `跟随立体示范，向自己${props.direction}侧平稳转头约 25°`
   }

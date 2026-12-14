@@ -31,7 +31,7 @@ const motionMode = computed(() => {
   if (!props.ready) return 'idle'
   if (props.hintCode === 'TOO_FAR') return 'move-closer'
   if (props.hintCode === 'TOO_CLOSE') return 'move-back'
-  if (props.tone === 'locked') return 'locked'
+  if (props.tone === 'locked' && props.phase !== 1) return 'front'
   if (props.phase === 1) return props.direction === '左' ? 'turn-left' : 'turn-right'
   if (props.phase === 2) return props.direction === '左' ? 'return-from-left' : 'return-from-right'
   return 'front'
@@ -249,10 +249,6 @@ function samplePoseKinematics(mode, elapsedSec, reduced) {
     return { yawDeg: 0, pitchDeg: 0, scale: 1.08 - 0.18 * w }
   }
 
-  if (mode === 'locked') {
-    return { yawDeg: 0, pitchDeg: 0, scale: 1.03 }
-  }
-
   // Calm front alignment micro-breath
   return {
     yawDeg: Math.sin(elapsedSec * 1.15) * 3.5,
@@ -290,7 +286,7 @@ function drawFrame(now) {
   const accent = TONE_RGB[props.tone] || TONE_RGB.guiding
   const accentCss = `rgb(${accent[0]}, ${accent[1]}, ${accent[2]})`
   const elapsed = (now - startTs) / 1000
-  const { yawDeg, pitchDeg, scale } = samplePoseKinematics(mode, elapsed, reducedMotion)
+  const { yawDeg, pitchDeg, scale } = samplePoseKinematics(mode, elapsed, reducedMotion || props.tone === 'locked')
 
   const cx = cw * 0.5
   const orbitCy = ch - 52 // Generous 52px bottom clearance for labels + caption strip
@@ -375,7 +371,7 @@ function drawFrame(now) {
   // Degree tick marks & crisp non-overlapping labels
   const markers = [
     { deg: -25, label: '-25°', active: mode === 'turn-left' },
-    { deg: 0, label: '0°', active: mode === 'front' || mode === 'locked' || mode.startsWith('return') },
+    { deg: 0, label: '0°', active: mode === 'front' || mode.startsWith('return') },
     { deg: 25, label: '+25°', active: mode === 'turn-right' },
   ]
   ctx.font = '600 10px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif'
@@ -591,7 +587,7 @@ function restartLoop() {
     rafId = 0
   }
   startTs = performance.now()
-  if (reducedMotion) {
+  if (reducedMotion || props.tone === 'locked') {
     drawFrame(startTs)
   } else {
     rafId = window.requestAnimationFrame(loop)

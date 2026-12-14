@@ -71,8 +71,10 @@ export function resolveTransitionOrigin(event) {
  * Run a smooth optical iris transition wrapping a Vue Router navigation callback.
  * Falls back to immediate navigation under reduced-motion or headless/non-DOM environments.
  */
-export async function runOpticalIrisNavigation(navigate, { theme = 'to-studio', origin = null } = {}) {
+export async function runOpticalIrisNavigation(navigate, { theme = 'to-studio', origin = null, signal } = {}) {
+  if (signal?.aborted) return
   if (typeof window === 'undefined' || prefersReducedMotion()) {
+    resetIrisTransition()
     await navigate()
     return
   }
@@ -85,6 +87,10 @@ export async function runOpticalIrisNavigation(navigate, { theme = 'to-studio', 
   irisTransition.phase = 'expand'
   irisTransition.active = true
 
+  const cancel = () => {
+    if (token === activeRunToken) resetIrisTransition()
+  }
+  signal?.addEventListener('abort', cancel, { once: true })
   const completedExpand = await new Promise((resolve) => {
     resolvePendingExpand = resolve
     expandTimer = window.setTimeout(() => {
@@ -94,13 +100,15 @@ export async function runOpticalIrisNavigation(navigate, { theme = 'to-studio', 
     }, 320)
   })
 
-  if (!completedExpand || token !== activeRunToken) {
+  if (!completedExpand || signal?.aborted || token !== activeRunToken) {
+    signal?.removeEventListener('abort', cancel)
     return
   }
 
   try {
     await navigate()
   } finally {
+    signal?.removeEventListener('abort', cancel)
     if (token === activeRunToken) {
       // Allow one paint frame for the destination view before revealing it cleanly.
       const reveal = () => {

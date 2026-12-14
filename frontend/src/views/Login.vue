@@ -97,7 +97,7 @@
                 :aria-selected="authMode === 'password'"
                 class="auth-mode-tab"
                 :class="{ active: authMode === 'password' }"
-                @click="authMode = 'password'"
+                @click="switchMode('password')"
               >
                 <el-icon><Lock /></el-icon>
                 <span>账号密码</span>
@@ -108,7 +108,8 @@
                 :aria-selected="authMode === 'face'"
                 class="auth-mode-tab"
                 :class="{ active: authMode === 'face' }"
-                @click="authMode = 'face'"
+                :disabled="loading"
+                @click="switchMode('face')"
               >
                 <el-icon><Camera /></el-icon>
                 <span>人脸登录</span>
@@ -273,7 +274,7 @@
 
 <script setup>
 import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue';
-import { useRouter, useRoute } from 'vue-router';
+import { useRouter, useRoute, onBeforeRouteLeave, onBeforeRouteUpdate } from 'vue-router';
 import {
   User, Lock, Warning, HomeFilled, Switch, Postcard, TrendCharts, CircleCheck, Setting, Camera
 } from '@element-plus/icons-vue';
@@ -301,7 +302,28 @@ const faceErrorMessage = ref('');
 const faceRetryAt = ref(0);
 const faceNow = ref(performance.now());
 const faceRetrySeconds = computed(() => Math.max(0, Math.ceil((faceRetryAt.value - faceNow.value) / 1000)));
-let faceController = null;
+let faceAttempt = null;
+let leaving = false;
+
+function cancelFace() {
+  const attempt = faceAttempt;
+  faceAttempt = null;
+  faceLoading.value = false;
+  if (attempt?.challenge) clearPendingFaceLogin(attempt.challenge);
+  attempt?.controller.abort();
+}
+
+function switchMode(mode) {
+  if (loading.value || authMode.value === mode) return;
+  cancelFace();
+  faceErrorMessage.value = '';
+  authMode.value = mode;
+}
+
+onBeforeRouteUpdate(cancelFace);
+onBeforeRouteLeave((to) => {
+  if (to.fullPath !== faceAttempt?.destination) cancelFace();
+});
 let faceTimer = null;
 
 const loginForm = reactive({
@@ -331,11 +353,14 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
-  faceController?.abort();
+  leaving = true;
+  // The destination consumes this handoff on mount, after Login unmounts.
+  if (route.fullPath !== faceAttempt?.destination) cancelFace();
   clearInterval(faceTimer);
 });
 
 const handleFaceStart = async () => {
+  if (authMode.value !== 'face' || loading.value || leaving) return;
   const trimmed = loginForm.username.trim();
   if (!trimmed) {
     faceErrorMessage.value = '请输入系统账号';
@@ -344,29 +369,43 @@ const handleFaceStart = async () => {
   if (faceLoading.value || faceRetrySeconds.value) return;
   faceLoading.value = true;
   faceErrorMessage.value = '';
-  faceController?.abort();
-  faceController = new AbortController();
+  const attempt = { controller: new AbortController() };
+  faceAttempt = attempt;
+  const current = () => faceAttempt === attempt && !leaving && authMode.value === 'face';
   try {
-    const ch = await apiRequestLoginChallenge(trimmed, { signal: faceController.signal });
+    const ch = await apiRequestLoginChallenge(trimmed, { signal: attempt.controller.signal });
+    if (!current()) return;
     validateChallenge(ch, 'LOGIN');
     if (challengeDeadline(ch) - performance.now() <= GUIDE_CONFIG.submitReserveMs) {
       throw new Error('EXPIRED');
     }
-    setPendingFaceLogin(trimmed, ch);
     const origin = resolveTransitionOrigin({ currentTarget: faceStartWrapRef.value });
     await runOpticalIrisNavigation(
-      () =>
-        router.push({
+      async () => {
+        if (!current()) return;
+        const target = {
           path: '/face/login',
           query: {
             username: trimmed,
             ...(typeof route.query.redirect === 'string' ? { redirect: route.query.redirect } : {}),
           },
-        }),
-      { theme: 'to-studio', origin },
+        };
+        attempt.destination = router.resolve(target).fullPath;
+        attempt.challenge = ch;
+        setPendingFaceLogin(trimmed, ch);
+        // A lazy route can still be loading when the user changes tabs.
+        const removeGuard = router.beforeResolve(to => to.fullPath !== attempt.destination || current());
+        try {
+          if (current()) await router.push(target);
+        } finally {
+          removeGuard();
+          if (route.fullPath !== attempt.destination) clearPendingFaceLogin(ch);
+        }
+      },
+      { theme: 'to-studio', origin, signal: attempt.controller.signal },
     );
   } catch (error) {
-    if (error?.name === 'AbortError') return;
+    if (!current() || error?.name === 'AbortError') return;
     const wait = extractRetryAfter(error);
     if (wait > 0) faceRetryAt.value = performance.now() + wait * 1000;
     faceErrorMessage.value =
@@ -376,17 +415,22 @@ const handleFaceStart = async () => {
           ? '采集参数异常，请稍后重试或使用密码登录。'
           : faceErrorText(error);
   } finally {
-    faceLoading.value = false;
+    if (faceAttempt === attempt) {
+      faceAttempt = null;
+      faceLoading.value = false;
+    }
   }
 };
 
 const handleLoginSubmit = () => {
-  if (!loginFormRef.value) return;
+  if (!loginFormRef.value || authMode.value !== 'password' || loading.value || leaving) return;
+  loading.value = true;
 
   loginFormRef.value.validate(async (valid) => {
-    if (!valid) return;
-
-    loading.value = true;
+    if (!valid || leaving) {
+      loading.value = false;
+      return;
+    }
     errorMessage.value = '';
 
     try {
@@ -395,6 +439,7 @@ const handleLoginSubmit = () => {
         password: loginForm.password,
       });
 
+      if (leaving) return;
       if (rememberMe.value) {
         localStorage.setItem('saved_username', loginForm.username);
       } else {
@@ -404,14 +449,14 @@ const handleLoginSubmit = () => {
       ElMessage.success({ message: '登录成功', duration: 1500 });
       const redirect = route.query.redirect;
       if (redirect && typeof redirect === 'string' && redirect.startsWith('/') && !redirect.startsWith('//') && redirect !== '/login') {
-        router.replace(redirect);
+        await router.replace(redirect);
       } else {
         const landing = resolveLandingPath(
           userStore.permissions,
           userStore.permissionLevel,
           router.getRoutes()
         );
-        router.replace(landing);
+        await router.replace(landing);
       }
     } catch (error) {
       errorMessage.value = error.message || '账号或密码验证失败';

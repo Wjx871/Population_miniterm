@@ -12,6 +12,6 @@ export function consumePendingFaceLogin() {
   return value
 }
 
-export function clearPendingFaceLogin() {
-  pending = null
+export function clearPendingFaceLogin(challenge) {
+  if (!challenge || pending?.challenge === challenge) pending = null
 }
