@@ -69,8 +69,23 @@ if ! running tmp/backend.pid "$JAR"; then
     if [[ "${1:-}" == '--build' || ! -f "$JAR" ]]; then
         bash ./mvnw -B -DskipTests package > logs/build.log 2>&1
     fi
-    launch tmp/backend.pid logs/backend.log "$JAVA_HOME/bin/java" -Xms128m -Xmx512m -jar "$JAR" \
-        --server.address=127.0.0.1
+    (
+        # 只向新启动的后端传递人脸凭据。关闭调试输出后再加载短期环境文件。
+        set +x +v
+        export FACE_AUTH_ENABLED=false FACE_AUTH_SERVICE_AVAILABLE=false
+        face_runtime="$ROOT/tmp/face-auth-runtime.env"
+        if bash "$ROOT/scripts/macos/start-face-tunnel.sh" &&
+            [[ -f "$face_runtime" && -O "$face_runtime" && ! -L "$face_runtime" ]]; then
+            set -a
+            if ! source "$face_runtime"; then
+                export FACE_AUTH_ENABLED=false FACE_AUTH_SERVICE_AVAILABLE=false
+            fi
+            set +a
+            rm -f -- "$face_runtime" || echo '未能清理人脸临时环境文件，请在停止时重试。' >&2
+        fi
+        launch tmp/backend.pid logs/backend.log "$JAVA_HOME/bin/java" -Xms128m -Xmx512m \
+            -Djdk.httpclient.disableRetryConnect=true -jar "$JAR" --server.address=127.0.0.1
+    )
 fi
 
 # 必须等到数据库健康检查通过才启动前端。

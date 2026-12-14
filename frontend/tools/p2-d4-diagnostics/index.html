@@ -1,0 +1,413 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>邑循 · 人脸认证开发测试工作台</title>
+  <link rel="stylesheet" href="/diag.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="topbar-main">
+        <div class="brand-group">
+          <h1 class="brand-title">邑循 · 人脸认证开发测试工作台</h1>
+          <span id="mode-badge" class="badge badge-prereg">PREREGISTERED 正式预注册验收</span>
+          <span id="session-status-badge" class="badge badge-neutral">会话就绪</span>
+        </div>
+        <div class="topbar-actions">
+          <button type="button" id="check-health" class="btn btn-secondary btn-sm">检查诊断上游</button>
+          <button type="button" id="close-session" class="btn btn-danger-outline btn-sm" hidden>结束会话</button>
+        </div>
+      </div>
+      <div id="mode-notice" class="mode-notice" role="note">
+        仅本机回环隔离运行。运行模式由 Bridge 启动参数固定，真实测试开始后不可在界面切换。
+      </div>
+      <dl class="meta-strip">
+        <div>
+          <dt>客户端模型</dt>
+          <dd id="meta-client-model">MediaPipe 0.10.35 / float16/1</dd>
+        </div>
+        <div>
+          <dt>服务端协议基线</dt>
+          <dd id="meta-server-model">r02-bundle-v1 / r02-policy-v1</dd>
+        </div>
+        <div>
+          <dt>工作台诊断规则 · diagnosticRuleVersion</dt>
+          <dd id="meta-diagnostic-rule">待确认</dd>
+        </div>
+        <div>
+          <dt>诊断服务连接</dt>
+          <dd><span id="upstream" aria-live="polite">未检测</span></dd>
+        </div>
+        <div>
+          <dt>会话状态</dt>
+          <dd id="session-status">待初始化</dd>
+        </div>
+        <div>
+          <dt>脱敏记录文件</dt>
+          <dd id="evidence" aria-live="polite">仅内存（合成演示）</dd>
+        </div>
+      </dl>
+      <p id="diagnostic-rule-status" class="diagnostic-scope rule-status" role="status" hidden></p>
+      <section id="session-controls" class="session-controls" aria-label="自由调试会话管理" hidden>
+        <dl class="meta-strip session-meta">
+          <div><dt>会话编号</dt><dd id="session-short-id">—</dd></div>
+          <div><dt>到期时间 (UTC)</dt><dd id="session-expiry">—</dd></div>
+          <div><dt>安全锁</dt><dd id="session-lock-status">—</dd></div>
+          <div><dt>上游占用与退出确认</dt><dd id="session-upstream-status" aria-live="polite">待确认</dd></div>
+        </dl>
+        <div class="session-settings">
+          <label class="inline-select" for="session-ttl-min">会话时长（分钟）
+            <input type="number" id="session-ttl-min" min="5" max="720" step="1" value="240" required>
+          </label>
+          <label class="inline-select" for="session-max-trials">最大试次
+            <input type="number" id="session-max-trials" min="1" max="500" step="1" value="200" required>
+          </label>
+          <button type="button" id="new-session" class="btn btn-secondary btn-sm" disabled>创建新会话</button>
+        </div>
+        <div id="session-scope-controls" class="camera-gate-box" hidden>
+          <label class="approval-label">
+            <input id="scope-self-only" type="checkbox">
+            <span>本次会话只采集我本人（SELF_ONLY）；我确认采集、处理地点及传输路径已获书面授权，画面内无旁人。</span>
+          </label>
+          <div class="action-buttons">
+            <button type="button" id="confirm-scope" class="btn btn-secondary btn-sm" disabled>确认本人采集范围</button>
+            <span id="session-scope-status" class="rule-note" role="status">尚未确认</span>
+          </div>
+        </div>
+        <p id="session-action-status" class="rule-note" role="status"></p>
+      </section>
+    </header>
+
+    <nav class="module-nav" aria-label="测试功能模块导航">
+      <button type="button" class="nav-tab is-active" data-module="A_POSE_CAPTURE" aria-selected="true">
+        <span class="nav-key">模块 A</span>
+        <span class="nav-name">姿态与采集</span>
+        <span class="nav-tag tag-ready">已启用</span>
+      </button>
+      <button type="button" class="nav-tab" data-module="B_LIVENESS" aria-selected="false">
+        <span class="nav-key">模块 B</span>
+        <span class="nav-name">活体检测</span>
+        <span id="module-b-tag" class="nav-tag tag-pending">仅自由调试</span>
+      </button>
+      <button type="button" class="nav-tab" data-module="C_ENROLL_VERIFY" aria-selected="false">
+        <span class="nav-key">模块 C</span>
+        <span class="nav-name">登记与 1:1 核验</span>
+        <span id="module-c-tag" class="nav-tag tag-pending">仅自由调试</span>
+      </button>
+      <button type="button" class="nav-tab" data-module="D_FULL_AUTH_FLOW" aria-selected="false">
+        <span class="nav-key">模块 D</span>
+        <span class="nav-name">完整认证链路</span>
+        <span id="module-d-tag" class="nav-tag tag-pending">仅自由调试</span>
+      </button>
+    </nav>
+
+    <main class="workspace">
+      <section id="module-a-panel" class="module-panel">
+        <div class="workbench-grid">
+          <section class="panel capture-panel" aria-label="实时取景与采集控制">
+            <div class="panel-header">
+              <h2 id="capture-title">模块 A：实时姿态检测与自适应采集</h2>
+              <div class="status-pills">
+                <span class="pill">试次状态：<strong id="trial-state">IDLE</strong></span>
+                <span class="pill">采集 FSM：<strong id="state">IDLE</strong></span>
+                <span class="pill">进度：<output id="progress" data-count="0">0 / 6</output></span>
+              </div>
+            </div>
+
+            <div id="module-b-controls" class="diagnostic-options" hidden>
+              <label class="inline-select">
+                <span>专项类型</span>
+                <select id="test-type" aria-describedby="test-scope-note">
+                  <option value="B1_FULL_LIVENESS">B1 完整活体诊断</option>
+                  <option value="B2_PASSIVE_PAD_ONLY">B2 仅被动活体（PAD）</option>
+                  <option value="B3_ACTIVE_CONTINUITY">B3 仅主动动作与连续性</option>
+                </select>
+              </label>
+              <p id="test-scope-note" class="rule-note"></p>
+              <p id="b-sample-notice" class="sample-notice"></p>
+            </div>
+
+            <section id="module-c-controls" class="diagnostic-options identity-options" aria-label="临时登记与核验设置" hidden>
+              <div class="identity-template-header">
+                <h3>进程内临时模板</h3>
+                <span id="identity-template-status" class="badge badge-neutral" data-status="NOT_CHECKED" aria-live="polite">尚未查询</span>
+              </div>
+              <div id="identity-template-meta" class="kv-grid" hidden></div>
+              <p class="rule-note">仅限当前隔离会话，模板不写入磁盘，不绑定正式账号。核验匹配不等于正式登录。</p>
+              <div class="action-buttons">
+                <button id="identity-template-refresh" type="button" class="btn btn-secondary btn-xs">刷新模板状态</button>
+                <button id="identity-template-clear" type="button" class="btn btn-danger-outline btn-xs">清除临时模板</button>
+              </div>
+              <label class="inline-select">
+                <span>操作</span>
+                <select id="identity-test-type">
+                  <option value="C1_TEMPORARY_ENROLL">C1 临时登记</option>
+                  <option value="C2_IDENTITY_VERIFY">C2 1:1 身份核验</option>
+                </select>
+              </label>
+              <label id="identity-replace-wrap" class="approval-label" hidden>
+                <input type="checkbox" id="identity-replace">
+                <span>确认显式重新登记并替换当前有效临时模板；登记失败时保留原模板</span>
+              </label>
+              <p class="rule-note">登记与核验均采集独立 6 帧并执行完整活体门禁。核验统计只计已执行的 1:1 比较。</p>
+              <p id="c-sample-notice" class="sample-notice"></p>
+            </section>
+
+            <div class="stage-stepper" id="stage-stepper" aria-label="三阶段采集进度">
+              <div class="stage-step" data-step="FRONT">1. 正脸稳定</div>
+              <div class="stage-step" data-step="TURN">2. 指定方向转头</div>
+              <div class="stage-step" data-step="RETURN">3. 回正稳定</div>
+            </div>
+            <div class="stage-stepper" id="pad-stepper" aria-label="正脸采集进度" hidden>
+              <div class="stage-step" data-step="FRONT">保持正脸 · 采集 3 帧</div>
+            </div>
+
+            <div id="viewfinder" aria-label="非镜像预览与椭圆取景框">
+              <canvas id="canvas" width="640" height="480" aria-label="合成预览"></canvas>
+              <video id="video" muted playsinline hidden aria-label="相机预览"></video>
+              <div class="viewfinder-hud" aria-hidden="true">
+                <span id="hud-face-badge" class="hud-chip">单脸：待检测</span>
+                <span id="hud-quality-badge" class="hud-chip">画质：待检测</span>
+                <span id="hud-action-badge" class="hud-chip">动作：向左转头</span>
+              </div>
+            </div>
+
+            <p id="hint" class="guide-banner" role="status">请选择动作并开始本次测试。</p>
+
+            <section id="confirmation" class="confirm-box" hidden>
+              <div class="confirm-body">
+                <img id="preview" alt="本次正脸预览" width="200" height="150">
+                <div class="confirm-info">
+                  <h3>待确认提交（仅内存暂存）</h3>
+                  <p id="confirmation-note">已释放摄像头/帧源。点击「确认提交」后会重新解码并分析每一张最终 JPEG，再将同一组 6 帧 JPEG 送往诊断服务。</p>
+                  <div class="confirm-actions">
+                    <button type="button" id="confirm" class="btn btn-primary">确认提交诊断</button>
+                    <button type="button" id="recapture" class="btn btn-secondary">本地重拍</button>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <div class="controls-card">
+              <div id="direction-controls" class="direction-row">
+                <span class="field-label">目标动作（按自身肩侧，非镜像）</span>
+                <div class="segmented" role="group" aria-label="目标转头方向">
+                  <button type="button" id="dir-left" class="seg-btn is-selected" data-action="TURN_LEFT">向左转头（自身左肩）</button>
+                  <button type="button" id="dir-right" class="seg-btn" data-action="TURN_RIGHT">向右转头（自身右肩）</button>
+                </div>
+                <label class="inline-select">
+                  <span>动作选择</span>
+                  <select id="action">
+                    <option value="TURN_LEFT">向自己的左侧</option>
+                    <option value="TURN_RIGHT">向自己的右侧</option>
+                  </select>
+                </label>
+              </div>
+              <div class="direction-row" id="scenario-row">
+                <label id="scenario-wrap" class="inline-select">
+                  <span>合成场景</span>
+                  <select id="scenario">
+                    <option value="normal">正常三阶段</option>
+                    <option value="frontal-normal" hidden disabled>正常正脸</option>
+                    <option value="track-break">单脸瞬移后恢复</option>
+                    <option value="identity-a" hidden disabled>合成身份 A · 正常三阶段</option>
+                    <option value="identity-b" hidden disabled>合成身份 B · 异人正常三阶段</option>
+                    <option value="multi-face">多人入镜（安全锁验证）</option>
+                  </select>
+                </label>
+              </div>
+
+              <div id="camera-controls" class="camera-gate-box" hidden>
+                <label class="approval-label">
+                  <input id="approval" type="checkbox">
+                  <span>我已确认本次本人采集、处理地点、传输路径与运行模式授权均已获书面放行，且画面内无旁人</span>
+                </label>
+                <p id="camera-rule-text" class="rule-note">非镜像预览。左右按你自己的身体方向。先做左转；只有第一组全部通过且同帧一致，才会开放右转。</p>
+              </div>
+
+              <div id="exploratory-camera-controls" class="camera-gate-box" hidden>
+                <p class="rule-note">打开的是非镜像预览。左右按自身肩侧。开启后还须自行开始试次；再次测试须重新开启预览。</p>
+                <div class="action-buttons">
+                  <button type="button" id="open-preview" class="btn btn-secondary" disabled>开启真实摄像头预览</button>
+                  <button type="button" id="close-preview" class="btn btn-secondary" disabled>关闭摄像头预览</button>
+                  <span id="camera-preview-status" class="rule-note" role="status">预览已关闭</span>
+                </div>
+              </div>
+
+              <div class="action-buttons">
+                <button type="button" id="start" class="btn btn-primary">开始本次测试（合成）</button>
+                <button type="button" id="camera" class="btn btn-primary" disabled hidden>开始本次测试（开启真实摄像头）</button>
+                <button type="button" id="start-camera-trial" class="btn btn-primary" disabled hidden>开始本次真人测试</button>
+                <button type="button" id="cancel" class="btn btn-secondary" disabled>取消本次测试</button>
+                <button type="button" id="stop-calibration" class="btn btn-warning" disabled>实际方向与提示不一致</button>
+                <button type="button" id="security-lock" class="btn btn-danger-outline" hidden>旁人入镜 / 安全锁定</button>
+                <button type="button" id="password" class="btn btn-ghost" disabled>切回密码</button>
+              </div>
+            </div>
+          </section>
+
+          <aside class="side-column">
+            <section class="panel result-panel" aria-label="单次试次结构化结果">
+              <div class="panel-header">
+                <h2>单次诊断结果</h2>
+                <span id="result-overall-badge" class="badge badge-neutral">尚未运行</span>
+              </div>
+              <div id="result-card" class="result-card">
+                <p class="empty-state">完成一次试次后，这里将展示总体结论、五项推理子门禁、同帧一致计数及分阶段耗时。</p>
+              </div>
+              <details id="raw-details" class="details-drawer">
+                <summary>查看脱敏诊断详情（默认折叠，不含原图、向量或令牌）</summary>
+                <div class="details-body">
+                  <h3>客户端：编码后 JPEG 同帧复核</h3>
+                  <pre id="client-summary"></pre>
+                  <h3>服务端：子门禁与逐帧对照（脱敏摘要）</h3>
+                  <pre id="result" aria-live="polite"></pre>
+                </div>
+              </details>
+            </section>
+
+            <section class="panel stats-panel" aria-label="会话汇总统计">
+              <div class="panel-header">
+                <h2>本次会话汇总统计</h2>
+                <div class="export-actions">
+                  <button type="button" id="export-json" class="btn btn-secondary btn-xs">导出 JSON</button>
+                  <button type="button" id="export-csv" class="btn btn-secondary btn-xs">导出 CSV</button>
+                </div>
+              </div>
+              <div id="stats-card" class="stats-card"></div>
+            </section>
+          </aside>
+        </div>
+
+        <section id="history-section" class="panel history-panel" aria-label="本次会话历史记录">
+          <div class="panel-header">
+            <h2>试次历史记录（全量保留，含拒绝、中止与未确认）</h2>
+            <label id="history-test-filter-wrap" class="inline-select" hidden>
+              <span>专项筛选</span>
+              <select id="history-test-filter">
+                <option value="ALL">全部专项</option>
+                <option value="A_POSE_CAPTURE">A 姿态与采集</option>
+                <option value="B1_FULL_LIVENESS">B1 完整活体</option>
+                <option value="B2_PASSIVE_PAD_ONLY">B2 仅被动活体</option>
+                <option value="B3_ACTIVE_CONTINUITY">B3 主动动作与连续性</option>
+                <option value="C1_TEMPORARY_ENROLL">C1 临时登记</option>
+                <option value="C2_IDENTITY_VERIFY">C2 1:1 身份核验</option>
+              </select>
+            </label>
+            <label id="history-identity-filter-wrap" class="inline-select" hidden>
+              <span>登记 / 核验结果</span>
+              <select id="history-identity-filter">
+                <option value="ALL">所有结果</option>
+                <option value="ENROLL_SUCCESS">登记成功</option>
+                <option value="MATCH">身份匹配</option>
+                <option value="NO_MATCH">身份不匹配</option>
+                <option value="NO_TEMPLATE">无模板</option>
+                <option value="TEMPLATE_EXPIRED">模板过期</option>
+                <option value="TEMPLATE_ALREADY_EXISTS">需要替换确认</option>
+                <option value="VERSION_MISMATCH">版本不一致</option>
+                <option value="LIVENESS_REJECTED">门禁拒绝</option>
+                <option value="ABORTED">已中止</option>
+                <option value="UNKNOWN_RESULT">结果未确认</option>
+                <option value="SERVICE_UNAVAILABLE">服务暂不可用</option>
+              </select>
+            </label>
+            <div class="filter-bar" id="history-filters" role="group" aria-label="历史筛选">
+              <button type="button" class="filter-btn is-active" data-filter="ALL">全部</button>
+              <button type="button" class="filter-btn" data-filter="TURN_LEFT">左转</button>
+              <button type="button" class="filter-btn" data-filter="TURN_RIGHT">右转</button>
+              <button type="button" class="filter-btn" data-filter="PASS">通过</button>
+              <button type="button" class="filter-btn" data-filter="REJECT">拒绝</button>
+              <button type="button" class="filter-btn" data-filter="UNFINISHED">中止 / 未确认</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="history-table">
+              <thead>
+                <tr>
+                  <th>编号</th>
+                  <th>时间 (UTC)</th>
+                  <th>模块</th>
+                  <th>专项</th>
+                  <th>样本类别</th>
+                  <th>方向</th>
+                  <th>总体结果</th>
+                  <th>失败 / 中止类别</th>
+                  <th>采集耗时</th>
+                  <th>诊断往返</th>
+                  <th>有效帧</th>
+                </tr>
+              </thead>
+              <tbody id="history-tbody">
+                <tr><td colspan="11" class="empty-cell">本次会话尚无试次记录。</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div id="history-detail" class="history-detail" hidden></div>
+          <div id="history-template-events" hidden></div>
+        </section>
+      </section>
+
+      <section id="module-d-panel" class="module-panel" aria-label="隔离业务链路" hidden>
+        <div class="panel business-panel">
+          <div class="panel-header">
+            <h2>模块 D：完整认证业务链路测试</h2>
+            <span id="business-profile" class="badge badge-neutral">不可用</span>
+          </div>
+          <p id="business-availability" class="rule-note"></p>
+          <p id="business-recovery" class="business-recovery" role="status" hidden></p>
+          <div class="business-controls">
+            <label>隔离账号 <input id="business-username" type="text" maxlength="50" autocomplete="off" spellcheck="false" disabled></label>
+            <label>当前密码 <input id="business-password" type="password" maxlength="256" autocomplete="off" disabled></label>
+            <label id="business-identity-wrap">合成身份
+              <select id="business-identity" disabled>
+                <option value="identity-a">身份 A</option><option value="identity-b">异人身份 B</option>
+              </select>
+            </label>
+            <label class="business-consent"><input id="business-consent" type="checkbox" disabled> 明确同意隔离环境的测试登记／更新</label>
+          </div>
+          <p class="rule-note">复验时使用账号当前密码，输入仅发送到受控的隔离 Java 后端。每次使用后清空；人工复验请重新输入。请先查询本人状态与同意版本。</p>
+          <div class="business-actions">
+            <button type="button" id="business-health" class="btn btn-secondary" disabled>检查业务健康</button>
+            <button type="button" id="business-state-refresh" class="btn btn-secondary" disabled>刷新 Bridge 状态</button>
+            <button type="button" id="business-recover" class="btn btn-secondary" aria-describedby="business-recovery" hidden disabled>检查上游完成并恢复</button>
+            <button type="button" id="business-run-all" class="btn btn-primary" disabled>运行合成业务闭环（D-01～D-14）</button>
+            <button type="button" id="business-export" class="btn btn-secondary" disabled>导出脱敏步骤</button>
+            <button type="button" id="business-reset" class="btn btn-secondary" disabled>重置页面业务状态</button>
+          </div>
+          <p id="business-status" role="status" data-status="IDLE">尚未执行。</p>
+          <dl class="business-summary">
+            <div><dt>当前登录态</dt><dd id="business-auth-view">未登录</dd></div>
+            <div><dt>本人模板状态</dt><dd id="business-face-view">未查询本人状态</dd></div>
+            <div><dt>当前挑战（不显示 ID）</dt><dd id="business-challenge">未持有可提交的挑战</dd></div>
+          </dl>
+          <section id="business-capture" class="diagnostic-options" aria-label="业务采集" hidden>
+            <p id="business-capture-progress" role="status"></p>
+            <div class="business-viewfinder">
+              <video id="business-video" muted playsinline hidden></video>
+              <canvas id="business-canvas" width="640" height="480" hidden></canvas>
+              <img id="business-preview" alt="待确认的正脸帧（仅内存）" hidden>
+            </div>
+            <div class="business-actions">
+              <button type="button" id="business-camera-start" class="btn btn-primary" hidden disabled>开始采集（真人）</button>
+              <button type="button" id="business-confirm" class="btn btn-primary" hidden disabled>确认提交</button>
+              <button type="button" id="business-recapture" class="btn btn-secondary" hidden disabled>本地重拍</button>
+              <button type="button" id="business-cancel" class="btn btn-secondary" disabled>取消本次业务采集</button>
+            </div>
+          </section>
+          <div class="business-table-wrap">
+            <table class="business-table">
+              <caption>业务验证步骤</caption>
+              <thead><tr><th scope="col">步骤</th><th scope="col">操作</th><th scope="col">结果</th><th scope="col">HTTP / 业务码 / 错误</th><th scope="col">手动触发</th></tr></thead>
+              <tbody id="business-steps"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+      <section id="module-placeholder-panel" class="module-panel" hidden></section>
+    </main>
+  </div>
+  <script type="module" src="/diag-app.mjs"></script>
+</body>
+</html>

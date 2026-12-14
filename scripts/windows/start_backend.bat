@@ -147,9 +147,23 @@ if not errorlevel 1 (
     goto :fail
 )
 
-REM ---------- 9. Start Spring Boot ----------
-call "%ROOT_DIR%\mvnw.cmd" spring-boot:run
+REM ---------- 9. Prepare optional face tunnel and start Spring Boot ----------
+REM Default to password-only mode even if PowerShell cannot prepare the tunnel.
+set "FACE_AUTH_ENABLED=false"
+set "FACE_AUTH_SERVICE_AVAILABLE=false"
+if not exist "%SCRIPT_DIR%start-face-tunnel.ps1" goto :start_without_face
+where powershell >nul 2>&1
+if errorlevel 1 goto :start_without_face
+powershell -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT_DIR%start-face-tunnel.ps1" -LaunchBackend
 set "EXIT_CODE=%errorlevel%"
+goto :backend_exited
+
+:start_without_face
+echo [face-tunnel] Launcher unavailable; continuing with password login.
+call "%ROOT_DIR%\mvnw.cmd" spring-boot:run "-Dspring-boot.run.jvmArguments=-Djdk.httpclient.disableRetryConnect=true"
+set "EXIT_CODE=%errorlevel%"
+
+:backend_exited
 
 if not "%EXIT_CODE%"=="0" (
     echo.

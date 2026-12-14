@@ -11,6 +11,7 @@ import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
+import java.time.Instant;
 import lombok.RequiredArgsConstructor;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.context.SecurityContextHolder;
@@ -21,6 +22,13 @@ import org.springframework.web.filter.OncePerRequestFilter;
 @RequiredArgsConstructor
 public class JwtAuthenticationFilter extends OncePerRequestFilter {
 
+    public static final String VERIFIED_SESSION_ATTRIBUTE = JwtAuthenticationFilter.class.getName() + ".session";
+
+    public record VerifiedSession(String jti, Instant issuedAt, Instant expiresAt) {
+        @Override
+        public String toString() { return "VerifiedSession[redacted]"; }
+    }
+
     private final JwtService jwtService;
     private final AuthService authService;
     private final SecurityResponseWriter responseWriter;
@@ -28,9 +36,12 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
 
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
-        return "POST".equals(request.getMethod())
-                && ("/api/auth/login".equals(request.getRequestURI())
-                || (request.getContextPath() + "/api/auth/login").equals(request.getRequestURI()));
+        if (!"POST".equals(request.getMethod())) return false;
+        String uri = request.getRequestURI();
+        String context = request.getContextPath();
+        return "/api/auth/login".equals(uri) || (context + "/api/auth/login").equals(uri)
+                || (context + "/api/auth/face/challenge").equals(uri)
+                || (context + "/api/auth/face/login").equals(uri);
     }
 
     @Override
@@ -63,6 +74,8 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
             UsernamePasswordAuthenticationToken authentication =
                     new UsernamePasswordAuthenticationToken(user, null, user.getAuthorities());
             SecurityContextHolder.getContext().setAuthentication(authentication);
+            request.setAttribute(VERIFIED_SESSION_ATTRIBUTE, new VerifiedSession(claims.getId(),
+                    claims.getIssuedAt().toInstant(), claims.getExpiration().toInstant()));
             filterChain.doFilter(request, response);
         } catch (ExpiredJwtException exception) {
             SecurityContextHolder.clearContext();

@@ -1,0 +1,347 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "R00 Java / Python private face analysis contract",
+  "description": "Validate the named $defs at their HTTP boundary. Request metadata is extracted from bounded multipart text parts; fixtureRequestEnvelope is a synthetic descriptor for tests, not an HTTP JSON body. Evaluate additional wire and response-context rules alongside this schema.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/requestMetadata"
+    },
+    {
+      "$ref": "#/$defs/analyzeResponse"
+    },
+    {
+      "$ref": "#/$defs/healthResponse"
+    },
+    {
+      "$ref": "#/$defs/readyResponse"
+    },
+    {
+      "$ref": "#/$defs/fixtureRequestEnvelope"
+    }
+  ],
+  "$defs": {
+    "requestId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}(?![\\s\\S])"
+    },
+    "versionIdentifier": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}(?![\\s\\S])"
+    },
+    "requestMetadata": {
+      "description": "Six unique UTF-8 text parts; validate only after rejecting duplicate part names and unknown parts. Repeated frames are file parts, not properties of this object.",
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "$ref": "#/$defs/requestId"
+        },
+        "purpose": {
+          "type": "string",
+          "enum": [
+            "ENROLL",
+            "UPDATE",
+            "LOGIN"
+          ]
+        },
+        "expectedAction": {
+          "type": "string",
+          "enum": [
+            "TURN_LEFT",
+            "TURN_RIGHT"
+          ]
+        },
+        "policyVersion": {
+          "$ref": "#/$defs/versionIdentifier"
+        },
+        "modelBundleVersion": {
+          "$ref": "#/$defs/versionIdentifier"
+        },
+        "preprocessVersion": {
+          "$ref": "#/$defs/versionIdentifier"
+        }
+      },
+      "required": [
+        "requestId",
+        "purpose",
+        "expectedAction",
+        "policyVersion",
+        "modelBundleVersion",
+        "preprocessVersion"
+      ],
+      "additionalProperties": false
+    },
+    "frameDescriptor": {
+      "description": "Test-only description of an ordered JPEG part. Actual MIME, JPEG magic, pixel bounds, decoding, and byte count are checked against real input in adapters.",
+      "type": "object",
+      "properties": {
+        "mediaType": {
+          "type": "string",
+          "const": "image/jpeg"
+        },
+        "jpegMagic": {
+          "type": "string",
+          "const": "FFD8FF"
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 640
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 480
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 3,
+          "maximum": 204800
+        }
+      },
+      "required": [
+        "mediaType",
+        "jpegMagic",
+        "width",
+        "height",
+        "bytes"
+      ],
+      "additionalProperties": false
+    },
+    "fixtureRequestEnvelope": {
+      "description": "Default-limit fixture envelope; configured maxFrames can further restrict frames. bodyBytes counts multipart framing as well as payload.",
+      "type": "object",
+      "properties": {
+        "metadata": {
+          "$ref": "#/$defs/requestMetadata"
+        },
+        "frames": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 8,
+          "items": {
+            "$ref": "#/$defs/frameDescriptor"
+          }
+        },
+        "bodyBytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3145728
+        }
+      },
+      "required": [
+        "metadata",
+        "frames",
+        "bodyBytes"
+      ],
+      "additionalProperties": false
+    },
+    "qualitySummary": {
+      "type": "object",
+      "properties": {
+        "singleFace": {
+          "type": "boolean",
+          "const": true
+        },
+        "qualityGatePassed": {
+          "type": "boolean",
+          "const": true
+        }
+      },
+      "required": [
+        "singleFace",
+        "qualityGatePassed"
+      ],
+      "additionalProperties": false
+    },
+    "livenessSummary": {
+      "type": "object",
+      "properties": {
+        "activePassed": {
+          "type": "boolean",
+          "const": true
+        },
+        "passivePassed": {
+          "type": "boolean",
+          "const": true
+        },
+        "continuityPassed": {
+          "type": "boolean",
+          "const": true
+        }
+      },
+      "required": [
+        "activePassed",
+        "passivePassed",
+        "continuityPassed"
+      ],
+      "additionalProperties": false
+    },
+    "analyzePass": {
+      "description": "Only PASS carries an embedding. Consumers must additionally validate finite coordinates, nonzero L2 norm in [0.999,1.001], version/request echo and selectedFrameIndex against the actual upload.",
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "const": "PASS"
+        },
+        "requestId": {
+          "$ref": "#/$defs/requestId"
+        },
+        "modelVersion": {
+          "$ref": "#/$defs/versionIdentifier"
+        },
+        "preprocessVersion": {
+          "$ref": "#/$defs/versionIdentifier"
+        },
+        "policyVersion": {
+          "$ref": "#/$defs/versionIdentifier"
+        },
+        "selectedFrameIndex": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 7
+        },
+        "embedding": {
+          "type": "array",
+          "minItems": 128,
+          "maxItems": 128,
+          "items": {
+            "type": "number"
+          }
+        },
+        "qualitySummary": {
+          "$ref": "#/$defs/qualitySummary"
+        },
+        "livenessSummary": {
+          "$ref": "#/$defs/livenessSummary"
+        },
+        "elapsedMs": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "status",
+        "requestId",
+        "modelVersion",
+        "preprocessVersion",
+        "policyVersion",
+        "selectedFrameIndex",
+        "embedding",
+        "qualitySummary",
+        "livenessSummary",
+        "elapsedMs"
+      ],
+      "additionalProperties": false
+    },
+    "analyzeReject": {
+      "description": "Omission of requestId is allowed only for INVALID_REQUEST or PAYLOAD_TOO_LARGE when a valid ID could not be read. Other failures include the request echo. embedding, including null, is forbidden.",
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "const": "REJECT"
+        },
+        "requestId": {
+          "$ref": "#/$defs/requestId"
+        },
+        "errorCode": {
+          "type": "string",
+          "enum": [
+            "NO_FACE",
+            "MULTI_FACE",
+            "LOW_QUALITY",
+            "LIVENESS_FAILED",
+            "INVALID_REQUEST",
+            "PAYLOAD_TOO_LARGE",
+            "VERSION_MISMATCH",
+            "SERVICE_NOT_READY",
+            "INTERNAL_ERROR"
+          ]
+        }
+      },
+      "required": [
+        "status",
+        "errorCode"
+      ],
+      "additionalProperties": false,
+      "if": {
+        "required": [
+          "errorCode"
+        ],
+        "properties": {
+          "errorCode": {
+            "not": {
+              "enum": [
+                "INVALID_REQUEST",
+                "PAYLOAD_TOO_LARGE"
+              ]
+            }
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "requestId"
+        ]
+      }
+    },
+    "analyzeResponse": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/analyzePass"
+        },
+        {
+          "$ref": "#/$defs/analyzeReject"
+        }
+      ]
+    },
+    "healthResponse": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "const": "UP"
+        }
+      },
+      "required": [
+        "status"
+      ],
+      "additionalProperties": false
+    },
+    "readyResponse": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "string",
+              "const": "READY"
+            }
+          },
+          "required": [
+            "status"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "string",
+              "const": "NOT_READY"
+            }
+          },
+          "required": [
+            "status"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    }
+  }
+}

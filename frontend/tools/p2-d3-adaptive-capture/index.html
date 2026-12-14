@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>P2-D.3 · 自适应采集原型</title>
+</head>
+<body>
+  <main>
+    <h1>P2-D.3 自适应采集原型</h1>
+    <p>本机回环 · 仅合成输入 · 不打开摄像头。所有参数待 D.4 校准。</p>
+    <fieldset>
+      <legend>合成场景</legend>
+      <label>帧源 <select id="mode"><option value="signal">合成信号</option><option value="mediapipe">MediaPipe + 程序生成头像</option></select></label>
+      <label>用途 <select id="purpose"><option value="ENROLL">登记</option><option value="UPDATE">更新</option><option value="LOGIN">登录</option></select></label>
+      <label>挑战策略 <select id="policy"><option>6/500/8</option><option>8/750/8</option><option>3/500/3</option></select></label>
+      <label>动作 <select id="action"><option value="TURN_LEFT">自己的左侧</option><option value="TURN_RIGHT">自己的右侧</option></select></label>
+      <label>场景 <select id="scenario">
+        <option value="normal">正常</option><option value="wrong-direction">短时反向</option><option value="too-close">短时过近</option>
+        <option value="edge">短时贴边</option><option value="overturn">短时转头过猛</option><option value="jitter">同阶段短抖动</option>
+        <option value="multiple">短时多脸</option><option value="timeout">超时</option>
+      </select></label>
+      <button id="start" type="button">开始合成会话</button>
+      <button id="cancel" type="button" disabled>取消</button>
+      <button id="password" type="button" disabled>切回密码</button>
+    </fieldset>
+    <p>状态：<strong id="state">IDLE</strong> · 进度：<output id="progress" data-count="0">0 / 0</output></p>
+    <p id="hint" role="status">请选择合成场景。</p>
+    <canvas id="preview" width="480" height="360" aria-label="可选镜像预览与取景框"></canvas>
+    <section id="confirmation" hidden aria-label="本次正脸内存预览">
+      <p>仅预览本次正脸。确认会提交完整序列；重拍沿用当前未使用挑战。</p>
+      <img id="preview-ready" alt="本次合成正脸" width="240" height="180">
+      <button id="recapture" type="button">重拍</button>
+      <button id="confirm" type="button">确认提交</button>
+    </section>
+    <output id="result" aria-live="polite"></output>
+  </main>
+  <script type="module" src="/prototype-app.mjs"></script>
+</body>
+</html>

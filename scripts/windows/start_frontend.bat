@@ -98,7 +98,7 @@ if defined NODE_MAJOR (
 
 REM ---------- 4. 设置 Vite 环境变量（由 vite.config.js 读取） ----------
 set "BACKEND_URL=http://127.0.0.1:!SERVER_PORT!"
-set "FRONTEND_URL=http://localhost:!FRONTEND_PORT!"
+set "FRONTEND_URL=http://127.0.0.1:!FRONTEND_PORT!"
 set "VITE_DEV_PORT=!FRONTEND_PORT!"
 set "VITE_BACKEND_TARGET=http://127.0.0.1:!SERVER_PORT!"
 

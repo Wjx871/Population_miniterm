@@ -21,6 +21,13 @@ Get-Process java -ErrorAction SilentlyContinue | ForEach-Object {
     }
 }
 
+# Stop the optional local face tunnel without changing the backend stop result.
+$faceStop = Join-Path $PSScriptRoot 'stop-face-tunnel.ps1'
+if (Test-Path -LiteralPath $faceStop) {
+    $faceShell = if ($PSVersionTable.PSEdition -eq 'Desktop') { 'powershell.exe' } else { 'pwsh.exe' }
+    & (Join-Path $PSHOME $faceShell) -NoProfile -ExecutionPolicy Bypass -File $faceStop
+}
+
 # 3) Wait for port 8080 to free up
 for ($i = 0; $i -lt 10; $i++) {
     Start-Sleep -Seconds 1

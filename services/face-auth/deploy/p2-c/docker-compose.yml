@@ -1,0 +1,40 @@
+services:
+  face-auth:
+    image: ${P2C_RUNTIME_IMAGE:?set the reviewed local runtime image}
+    pull_policy: never
+    container_name: yixun-face-auth-p2-c
+    user: "10001:10001"
+    cpus: 2
+    mem_limit: 1536m
+    memswap_limit: 1536m
+    pids_limit: 128
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:8870:8870"
+    volumes:
+      - type: bind
+        source: /opt/yixun/face-auth/models
+        target: /models
+        read_only: true
+        bind:
+          create_host_path: false
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777
+    env_file:
+      - ./.env.runtime
+    environment:
+      FACE_AUTH_MODEL_DIR: /models
+      FACE_AUTH_MANIFEST_PATH: /models/manifest.json
+      FACE_AUTH_MODEL_BUNDLE_VERSION: r02-bundle-v1
+      FACE_AUTH_POLICY_VERSION: r02-policy-v1
+      FACE_AUTH_PREPROCESS_VERSION: r02-bgr112-sface-minifas80-v1
+      FACE_AUTH_ORT_INTRA_OP_THREADS: "2"
+      FACE_AUTH_ORT_INTER_OP_THREADS: "1"
+      FACE_AUTH_MAX_INFLIGHT: "2"
+      FACE_AUTH_ANALYZE_TIMEOUT_MS: "4500"
+      OMP_NUM_THREADS: "2"
+      OPENBLAS_NUM_THREADS: "2"
+      MKL_NUM_THREADS: "2"

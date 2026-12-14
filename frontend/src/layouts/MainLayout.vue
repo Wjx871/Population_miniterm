@@ -19,6 +19,9 @@
             {{ userStore.roleLabel }}
           </el-tag>
         </span>
+        <el-button class="logout-btn" text @click="router.push('/face/manage')">
+          <el-icon><UserFilled /></el-icon> 个人安全
+        </el-button>
         <el-button class="logout-btn" text @click="handleLogout">
           <el-icon class="logout-icon"><SwitchButton /></el-icon> 退出
         </el-button>
@@ -287,8 +290,9 @@ function getGroupIcon(groupName) {
     '业务办理': 'Switch',
     '扩展业务': 'StarFilled',
     '查询统计': 'DataAnalysis',
-    '系统管理': 'Setting'
-    ,'智能办理助手': 'ChatDotRound'
+    '系统管理': 'Setting',
+    '个人安全': 'UserFilled',
+    '智能办理助手': 'ChatDotRound'
   };
   return map[groupName] || 'Menu';
 }
@@ -365,6 +369,7 @@ export default {
 }
 
 .system-title {
+  white-space: nowrap;
   font-size: 21px;
   font-weight: 700;
   letter-spacing: .5px;
@@ -404,10 +409,11 @@ export default {
   border-radius: 4px;
 }
 
-.logout-btn {
+.user-area .logout-btn.is-text {
   color: rgba(255,255,255,0.85);
+  margin-left: 0;
 }
-.logout-btn:hover {
+.user-area .logout-btn.is-text:is(:hover, :focus, :active) {
   color: white;
   background-color: rgba(255, 255, 255, 0.1);
 }
@@ -510,6 +516,7 @@ export default {
   .navbar { padding-inline: 8px 12px; }
   .logo-area { gap: 6px; }
   .user-area { gap: 6px; }
+  .user-area .logout-btn.is-text { padding-inline: 5px; min-height: 40px; }
   .username { display: none; }
   .sidebar { position: absolute; inset: 0 auto 0 0; width: min(258px, 82vw); z-index: 101; }
   .nav-scrim { position: absolute; inset: 0; z-index: 100; background: rgb(10 27 51 / 38%); }

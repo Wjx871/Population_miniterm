@@ -1,0 +1,117 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.wjx871.population.faceauth.challenge.FaceAuthChallengeMapper">
+
+    <sql id="utcNow">
+        <choose>
+            <when test="_databaseId == 'h2'">
+                CAST(FORMATDATETIME(CURRENT_TIMESTAMP(3), 'yyyy-MM-dd HH:mm:ss.SSS', 'en', 'UTC') AS TIMESTAMP(3))
+            </when>
+            <otherwise>UTC_TIMESTAMP(3)</otherwise>
+        </choose>
+    </sql>
+
+    <resultMap id="consumedRow" type="com.wjx871.population.faceauth.challenge.FaceAuthChallengeMapper$ConsumedRow">
+        <constructor>
+            <arg column="purpose" javaType="java.lang.String"/>
+            <arg column="action" javaType="java.lang.String"/>
+            <arg column="capture_policy_json" javaType="java.lang.String"/>
+            <arg column="user_id" javaType="java.lang.Long"/>
+            <arg column="normalized_username" javaType="java.lang.String"/>
+            <arg column="session_jti_sha256" javaType="_byte[]"/>
+            <arg column="expected_template_version" javaType="java.lang.String"/>
+            <arg column="accepted_consent_version" javaType="java.lang.String"/>
+            <arg column="issued_at" javaType="java.time.LocalDateTime"/>
+            <arg column="expires_at" javaType="java.time.LocalDateTime"/>
+            <arg column="consumed_at" javaType="java.time.LocalDateTime"/>
+        </constructor>
+    </resultMap>
+
+    <insert id="insert">
+        INSERT INTO face_challenge (
+            challenge_id_hash, purpose, user_id, normalized_username, session_jti_sha256,
+            expected_template_version, accepted_consent_version, action, capture_policy_json,
+            issued_at, expires_at
+        ) VALUES (
+            #{hash}, #{purpose}, #{userId,jdbcType=BIGINT}, #{username,jdbcType=VARCHAR},
+            #{sessionHash,jdbcType=BINARY}, #{templateVersion,jdbcType=CHAR},
+            #{consentVersion,jdbcType=VARCHAR}, #{action}, #{policyJson}
+            <if test="_databaseId == 'h2'">FORMAT JSON</if>,
+            <include refid="utcNow"/>,
+            TIMESTAMPADD(SECOND, #{ttlSeconds}, <include refid="utcNow"/>)
+        )
+    </insert>
+
+    <select id="selectExpiresAt" resultType="java.time.LocalDateTime">
+        SELECT expires_at FROM face_challenge WHERE challenge_id_hash = #{hash}
+    </select>
+
+    <sql id="selfBinding">
+        challenge_id_hash = #{hash} AND purpose = #{purpose}
+          AND user_id = #{userId} AND session_jti_sha256 = #{sessionHash}
+    </sql>
+
+    <sql id="loginBinding">
+        challenge_id_hash = #{hash} AND purpose = 'LOGIN' AND normalized_username = #{username}
+    </sql>
+
+    <sql id="consume">
+        UPDATE face_challenge SET status = 'CONSUMED', consumed_at = <include refid="utcNow"/>
+        WHERE status = 'ISSUED' AND expires_at &gt; <include refid="utcNow"/>
+    </sql>
+
+    <update id="consumeSelf">
+        <include refid="consume"/> AND <include refid="selfBinding"/>
+    </update>
+
+    <update id="consumeLogin">
+        <include refid="consume"/> AND <include refid="loginBinding"/>
+    </update>
+
+    <sql id="expired">
+        (status = 'EXPIRED' OR (status = 'ISSUED' AND expires_at &lt;= <include refid="utcNow"/>))
+    </sql>
+
+    <select id="existsExpiredSelf" resultType="java.lang.Integer">
+        SELECT 1 FROM face_challenge
+        WHERE <include refid="selfBinding"/> AND <include refid="expired"/>
+        FOR UPDATE
+    </select>
+
+    <select id="existsExpiredLogin" resultType="java.lang.Integer">
+        SELECT 1 FROM face_challenge
+        WHERE <include refid="loginBinding"/> AND <include refid="expired"/>
+        FOR UPDATE
+    </select>
+
+    <select id="selectConsumed" resultMap="consumedRow">
+        SELECT purpose, action, capture_policy_json, user_id, normalized_username, session_jti_sha256,
+               expected_template_version, accepted_consent_version, issued_at, expires_at, consumed_at
+        FROM face_challenge
+        WHERE challenge_id_hash = #{hash} AND status = 'CONSUMED'
+    </select>
+
+    <update id="markExpired">
+        UPDATE face_challenge SET status = 'EXPIRED'
+        WHERE status = 'ISSUED' AND expires_at &lt;= <include refid="utcNow"/>
+        ORDER BY expires_at, challenge_id_hash LIMIT #{batchSize}
+    </update>
+
+    <sql id="purgePredicate">
+        status IN ('EXPIRED', 'CONSUMED')
+          AND expires_at &lt;= TIMESTAMPADD(SECOND, -#{retentionSeconds}, <include refid="utcNow"/>)
+    </sql>
+
+    <delete id="purgeRetained" databaseId="mysql">
+        DELETE FROM face_challenge WHERE <include refid="purgePredicate"/>
+        ORDER BY expires_at, challenge_id_hash LIMIT #{batchSize}
+    </delete>
+
+    <delete id="purgeRetained" databaseId="h2">
+        DELETE FROM face_challenge WHERE <include refid="purgePredicate"/>
+          AND challenge_id_hash IN (
+            SELECT challenge_id_hash FROM face_challenge WHERE <include refid="purgePredicate"/>
+            ORDER BY expires_at, challenge_id_hash LIMIT #{batchSize}
+          )
+    </delete>
+</mapper>

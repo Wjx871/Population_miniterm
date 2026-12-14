@@ -1,0 +1,17 @@
+# Supply the reviewed python:3.11-slim linux/amd64 digest as PYTHON_BASE.
+# The isolated build context holds this file, the actual lock, and wheelhouse.
+ARG PYTHON_BASE
+FROM $PYTHON_BASE
+ARG LOCK=requirements-convert.lock
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
+    OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 MKL_NUM_THREADS=2
+RUN --mount=type=bind,source=wheelhouse,target=/wheelhouse,readonly \
+    --mount=type=bind,source=.,target=/build,readonly \
+    python -m venv --without-pip /opt/venv \
+    && python -m pip --python /opt/venv/bin/python --disable-pip-version-check install --no-cache-dir --no-index \
+    --find-links=/wheelhouse --only-binary=:all: --require-hashes -r "/build/$LOCK" \
+    && python -m pip --python /opt/venv/bin/python check \
+    && chmod -R a+rX /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
+WORKDIR /tools
+USER 10001:10001
