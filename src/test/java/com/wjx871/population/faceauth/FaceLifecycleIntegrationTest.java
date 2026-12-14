@@ -88,6 +88,7 @@ class FaceLifecycleIntegrationTest {
         properties.setServiceAvailable(true);
         properties.setConsentVersion(CONSENT);
         when(inference.isConfigured()).thenReturn(true);
+        when(inference.isReady()).thenReturn(true);
         doAnswer(ignored -> inferenceSuccess()).when(inference).analyze(anyString(), anyString(), anyList());
     }
 

@@ -224,6 +224,7 @@ class FaceAuthSecurityDeclarationTest {
         properties.setEnabled(true);
         properties.setServiceAvailable(true);
         when(inference.isConfigured()).thenReturn(true);
+        when(inference.isReady()).thenReturn(true);
     }
 
     private String bearer(String username) {

@@ -763,6 +763,7 @@ class FaceP1WorkflowMySql84IT {
 
         InferenceFixture() throws IOException {
             server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            FixtureReadiness.install(server, INTERNAL_TOKEN);
             server.createContext(ANALYZE, this::analyze);
             server.start();
         }

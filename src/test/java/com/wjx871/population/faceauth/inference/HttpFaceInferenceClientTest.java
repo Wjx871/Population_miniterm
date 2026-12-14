@@ -135,6 +135,51 @@ class HttpFaceInferenceClientTest {
         }
     }
 
+    @Test
+    void readinessRequiresAuthenticatedExactReadyAndDetectsLostTunnel() {
+        var client = new HttpFaceInferenceClient(origin, TEST_TOKEN, "1500", "8000", "model", "prep", "policy");
+        var replies = new java.util.ArrayDeque<>(List.of(
+                "{\"status\":\"NOT_READY\"}", "{\"status\":\"READY\",\"mode\":\"diag\"}",
+                "{\"status\":\"READY\"} {}", "{\"status\":\"READY\"}"));
+        server.createContext("/internal/v1/ready", x -> {
+            try (x) {
+                if (!"GET".equals(x.getRequestMethod()) || !TEST_TOKEN.equals(x.getRequestHeaders().getFirst(TOKEN_HEADER))
+                        || x.getRequestHeaders().containsKey("Authorization") || x.getRequestBody().read() != -1) {
+                    x.sendResponseHeaders(401, -1);
+                    return;
+                }
+                respondJson(x, 200, replies.remove());
+            }
+        });
+        for (int i = 0; i < 3; i++) assertThat(client.isReady()).isFalse();
+        assertThat(client.isReady()).isTrue();
+        server.stop(0);
+        server = null;
+        assertThat(client.isReady()).isFalse();
+    }
+
+    @Test
+    void stalledReadyBodyCannotHoldAdmissionOpen() {
+        var client = new HttpFaceInferenceClient(origin, TEST_TOKEN, "1500", "500", "model", "prep", "policy");
+        var release = new java.util.concurrent.CountDownLatch(1);
+        server.createContext("/internal/v1/ready", x -> {
+            try (x) {
+                x.getResponseHeaders().set("Content-Type", "application/json");
+                x.sendResponseHeaders(200, 0);
+                release.await(5, java.util.concurrent.TimeUnit.SECONDS);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        long start = System.nanoTime();
+        try {
+            assertThat(client.isReady()).isFalse();
+            assertThat(System.nanoTime() - start).isLessThan(3_000_000_000L);
+        } finally {
+            release.countDown();
+        }
+    }
+
     @ParameterizedTest(name = "{0}")
     @MethodSource("fixtureCases")
     void enforcesR00FixturesOverHttp(WireCase fixture) throws IOException {

@@ -60,6 +60,7 @@ class FaceAuthHttpIntegrationTest {
     @BeforeEach
     void reset() {
         when(inference.isConfigured()).thenReturn(true);
+        when(inference.isReady()).thenReturn(true);
         db.update("DELETE FROM face_challenge");
         db.update("DELETE FROM face_template");
         db.update("DELETE FROM face_rate_limit");
@@ -70,6 +71,27 @@ class FaceAuthHttpIntegrationTest {
     void disable() {
         settings.setEnabled(false);
         settings.setServiceAvailable(false);
+    }
+
+    @Test
+    void liveOutageBlocksCaptureButPreservesStatusAndRevocationEligibility() throws Exception {
+        enable();
+        String viewer = token("viewer");
+        String version = seed(1, true, null);
+        when(inference.isReady()).thenReturn(false);
+        mvc.perform(get(BASE + "status").header("Authorization", viewer))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.templateVersion").value(version))
+                .andExpect(jsonPath("$.data.faceServiceAvailable").value(false))
+                .andExpect(jsonPath("$.data.canUpdate").value(false))
+                .andExpect(jsonPath("$.data.canRevoke").value(true));
+        error(reauth(viewer, "UPDATE", FIXTURE_PASSWORD, true, settings.getConsentVersion()),
+                503, "FACE_SERVICE_UNAVAILABLE");
+        error(reauth(token("approver"), "ENROLL", FIXTURE_PASSWORD, true, settings.getConsentVersion()),
+                503, "FACE_SERVICE_UNAVAILABLE");
+        assertThat(db.queryForObject("SELECT COUNT(*) FROM face_challenge", Integer.class)).isZero();
+        when(inference.isReady()).thenReturn(true);
+        mvc.perform(get(BASE + "status").header("Authorization", viewer))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.canUpdate").value(true));
     }
 
     @Test

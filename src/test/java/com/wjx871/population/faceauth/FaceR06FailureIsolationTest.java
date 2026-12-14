@@ -130,6 +130,7 @@ class FaceR06FailureIsolationTest {
         properties.setEnabled(true);
         properties.setServiceAvailable(true);
         when(inference.isConfigured()).thenReturn(true);
+        when(inference.isReady()).thenReturn(true);
     }
 
     @AfterEach

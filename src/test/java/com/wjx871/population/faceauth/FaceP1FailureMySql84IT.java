@@ -453,6 +453,7 @@ class FaceP1FailureMySql84IT {
         Provider() throws IOException {
             server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
             server.setExecutor(workers);
+            FixtureReadiness.install(server, INTERNAL_TOKEN);
             server.createContext("/internal/v1/face/analyze", this::respond);
             server.createContext("/unexpected-redirect", request -> {
                 try (request) { redirects.incrementAndGet(); request.sendResponseHeaders(401, -1); }

@@ -95,6 +95,7 @@ class FaceLoginIntegrationTest {
         properties.setEnabled(true);
         properties.setServiceAvailable(true);
         when(inference.isConfigured()).thenReturn(true);
+        when(inference.isReady()).thenReturn(true);
         doAnswer(call -> {
             assertNoTransaction();
             return result(0);

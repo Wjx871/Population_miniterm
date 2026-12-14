@@ -6,5 +6,8 @@ import java.util.List;
 public interface FaceInferenceClient {
     boolean isConfigured();
 
+    /** Authenticated, bounded readiness probe; never call from a database transaction. */
+    boolean isReady();
+
     FaceInferenceResult analyze(String purpose, String expectedAction, List<byte[]> frames);
 }

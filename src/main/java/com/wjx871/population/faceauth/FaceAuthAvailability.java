@@ -12,6 +12,10 @@ class FaceAuthAvailability {
     private final FaceTemplateCryptoService crypto;
     private final FaceInferenceClient inference;
 
+    boolean readyForCapture() {
+        return available() && inference.isReady();
+    }
+
     boolean available() {
         return properties.isEnabled() && properties.isServiceAvailable() && crypto.hasActiveKey()
                 && inference.isConfigured();

@@ -122,6 +122,7 @@ abstract class FaceTransactionRaceContract {
         baseConsent = properties.getConsentVersion();
         actors = prepareFixture();
         when(inference.isConfigured()).thenReturn(true);
+        when(inference.isReady()).thenReturn(true);
         doAnswer(call -> pass()).when(inference).analyze(anyString(), anyString(), anyList());
     }
 

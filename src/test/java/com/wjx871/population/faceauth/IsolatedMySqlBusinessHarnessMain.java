@@ -610,6 +610,7 @@ public final class IsolatedMySqlBusinessHarnessMain {
     private record TimedInferenceClient(FaceInferenceClient delegate, InferenceTimings timings)
             implements FaceInferenceClient {
         @Override public boolean isConfigured() { return delegate.isConfigured(); }
+        @Override public boolean isReady() { return delegate.isReady(); }
 
         @Override
         public FaceInferenceResult analyze(String purpose, String expectedAction, List<byte[]> frames) {

@@ -32,6 +32,7 @@ class FaceLoginChallengeService {
                     || snapshot.templateVersion() == null || snapshot.templateVersion().isBlank()) {
                 throw new FaceAuthException(FaceErrorCode.FACE_LOGIN_INELIGIBLE);
             }
+            if (!availability.readyForCapture()) throw unavailable();
             return challenges.issueLoginChallenge(normalizedUsername, snapshot.userId(),
                     snapshot.templateVersion());
         } catch (DataAccessException | TransactionException ex) {

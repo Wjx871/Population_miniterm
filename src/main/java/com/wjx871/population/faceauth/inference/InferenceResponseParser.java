@@ -42,6 +42,16 @@ final class InferenceResponseParser {
     private InferenceResponseParser() {
     }
 
+    static boolean ready(byte[] body, int length) throws IOException {
+        try (var reader = new InputStreamReader(new ByteArrayInputStream(body, 0, length),
+                StandardCharsets.UTF_8.newDecoder()); JsonParser parser = JSON.createParser(reader)) {
+            return parser.nextToken() == JsonToken.START_OBJECT
+                    && parser.nextToken() == JsonToken.FIELD_NAME && "status".equals(parser.currentName())
+                    && parser.nextToken() == JsonToken.VALUE_STRING && "READY".equals(parser.getText())
+                    && parser.nextToken() == JsonToken.END_OBJECT && parser.nextToken() == null;
+        }
+    }
+
     static FaceInferenceResult parse(int http, byte[] body, int length, String requestId, int frameCount,
                                      String model, String preprocess, String policy) throws IOException {
         float[] vector = http == 200 ? new float[DIMENSIONS] : null;

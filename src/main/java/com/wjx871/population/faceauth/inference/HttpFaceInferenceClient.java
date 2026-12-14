@@ -76,6 +76,33 @@ public final class HttpFaceInferenceClient implements FaceInferenceClient {
     }
 
     @Override
+    public boolean isReady() {
+        if (!isConfigured()) return false;
+        // A listening SSH socket alone does not establish that its remote target is ready.
+        long budget = Math.min(readTimeout.toNanos(), TimeUnit.SECONDS.toNanos(2));
+        long deadline = System.nanoTime() + budget;
+        BoundedInferenceResponse body = new BoundedInferenceResponse();
+        CompletableFuture<HttpResponse<BoundedInferenceResponse>> exchange = null;
+        try {
+            HttpRequest probe = HttpRequest.newBuilder(endpoint.resolve("/internal/v1/ready"))
+                    .timeout(Duration.ofNanos(budget))
+                    .header("X-Face-Internal-Token", token).GET().build();
+            exchange = http.sendAsync(probe, body::handle);
+            var response = exchange.get(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
+            return response.statusCode() == 200 && System.nanoTime() - deadline < 0
+                    && InferenceResponseParser.ready(body.bytes(), body.size());
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            return false;
+        } catch (IOException | ExecutionException | TimeoutException | RuntimeException ex) {
+            return false;
+        } finally {
+            if (exchange != null && !exchange.isDone()) exchange.cancel(true);
+            body.close();
+        }
+    }
+
+    @Override
     public FaceInferenceResult analyze(String purpose, String expectedAction, List<byte[]> frames) {
         if (!isConfigured()) {
             throw unavailable();

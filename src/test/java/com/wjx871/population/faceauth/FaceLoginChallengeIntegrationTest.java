@@ -70,6 +70,18 @@ class FaceLoginChallengeIntegrationTest {
         properties.setEnabled(true);
         properties.setServiceAvailable(true);
         when(inference.isConfigured()).thenReturn(true);
+        when(inference.isReady()).thenReturn(true);
+    }
+
+    @Test
+    void eligibleLoginNeedsLiveReadinessAndRecoversWithoutRestart() throws Exception {
+        active(1);
+        when(inference.isReady()).thenReturn(false, true);
+        mvc.perform(challenge("viewer", REMOTE)).andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.data.errorCode").value("FACE_SERVICE_UNAVAILABLE"));
+        assertThat(countChallenges()).isZero();
+        mvc.perform(challenge("viewer", REMOTE)).andExpect(status().isOk());
+        assertThat(countChallenges()).isEqualTo(1);
     }
 
     @Test

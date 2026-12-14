@@ -695,6 +695,7 @@ class FaceR06DualJvmTest {
             http = HttpServer.create(new InetSocketAddress(InetAddress.getByName(LOOPBACK), 0), 0);
             port = http.getAddress().getPort();
             http.setExecutor(executor);
+            FixtureReadiness.install(http, token);
             http.createContext("/internal/v1/face/analyze", exchange -> analyze(exchange, token));
             http.start();
         }

@@ -111,6 +111,7 @@ class FaceR06AccountConsistencyTest {
     void prepareInferenceAndRateBuckets() {
         resetRateBuckets();
         when(inference.isConfigured()).thenReturn(true);
+        when(inference.isReady()).thenReturn(true);
     }
 
     @Test

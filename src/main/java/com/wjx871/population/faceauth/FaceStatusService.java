@@ -15,12 +15,16 @@ class FaceStatusService {
     private final FaceAuthAvailability availability;
 
     FaceStatus status(AuthenticatedUser user) {
-        return status(user.userId(), user.roleCode());
+        return status(user.userId(), user.roleCode(), availability.readyForCapture());
     }
 
     FaceStatus status(long userId, String roleCode) {
+        // Transactional write receipts, including revocation, must not call the inference service.
+        return status(userId, roleCode, availability.available());
+    }
+
+    private FaceStatus status(long userId, String roleCode, boolean available) {
         boolean restricted = restricted(roleCode);
-        boolean available = availability.available();
         try {
             var row = templates.selectStatus(userId);
             if (row == null) {

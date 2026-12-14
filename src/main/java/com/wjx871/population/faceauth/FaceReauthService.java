@@ -51,6 +51,9 @@ class FaceReauthService {
             if (revocations.isRevoked(session.jti(), session.issuedAt(), session.expiresAt())) {
                 throw new FaceAuthException(FaceErrorCode.AUTH_REQUIRED);
             }
+            if (!availability.readyForCapture()) {
+                throw new FaceAuthException(FaceErrorCode.FACE_SERVICE_UNAVAILABLE);
+            }
             return issuer.issue(user.userId(), FaceSessionBinding.hashJti(session), body.purpose(), body.consentVersion());
         } catch (DataAccessException | TransactionException | RevocationStoreUnavailableException | StrictRedisException e) {
             throw new FaceAuthException(FaceErrorCode.FACE_SERVICE_UNAVAILABLE);
