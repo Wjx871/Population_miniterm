@@ -64,3 +64,5 @@ frontend/test-results/
 
 # User assets
 /ppt素材/
+
+scripts/demo/__pycache__/

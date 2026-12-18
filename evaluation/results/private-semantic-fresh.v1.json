@@ -1,0 +1,1028 @@
+{
+  "dataset": "fresh",
+  "inputs": {
+    "evaluation/datasets/private_semantic_fresh.v1.jsonl": "cf931a92ec007765b2ebf82eb6635c16e183e9f82469ef2d7cf200711fe053a3",
+    "evaluation/datasets/private_semantic.corpus.v1.json": "1d35fc31150d4b8aa01313bfca76e381b3985e4cd1f6b27ba9ff7617918844af",
+    "src/main/resources/policy-knowledge/qingdao-household-reform-2023.md": "10a4f26a415968a3ed903b20568b6067a0eccef5d858265edba1eac58bded966"
+  },
+  "code": {
+    "private_extract.py": "e74264f2dd4caa904c71d1a51d99ebe26243a41c7d4e900504bb6398262d04a9",
+    "private_search.py": "eea0da92798ae71971dc0f54fd903be0b588dd35abcc3bb217da41eca4f48a6c",
+    "private_semantic.py": "3e8c046b875b97c3b84b93d15dc9c44036d2f0b9322c20edebde5af378d420db",
+    "policy.py": "3d6dcb6720a74e964a7a1bd6ef98e24dd894f15a4eda211ebcc77ac4affefe02"
+  },
+  "chunks": 19,
+  "summary": {
+    "LEXICAL": {
+      "cases": 16,
+      "passed": 8,
+      "missing_sources": 10,
+      "extra_sources": 0,
+      "groups": {
+        "literal": {
+          "cases": 4,
+          "passed": 2,
+          "missing_sources": 2,
+          "extra_sources": 0
+        },
+        "paraphrase": {
+          "cases": 4,
+          "passed": 0,
+          "missing_sources": 4,
+          "extra_sources": 0
+        },
+        "multi": {
+          "cases": 4,
+          "passed": 2,
+          "missing_sources": 4,
+          "extra_sources": 0
+        },
+        "absent": {
+          "cases": 2,
+          "passed": 2,
+          "missing_sources": 0,
+          "extra_sources": 0
+        },
+        "sensitive": {
+          "cases": 2,
+          "passed": 2,
+          "missing_sources": 0,
+          "extra_sources": 0
+        }
+      },
+      "modes": {
+        "RAG": {
+          "cases": 8,
+          "passed": 3,
+          "missing_sources": 6,
+          "extra_sources": 0
+        },
+        "GRAPH_RAG": {
+          "cases": 8,
+          "passed": 5,
+          "missing_sources": 4,
+          "extra_sources": 0
+        }
+      },
+      "positive_sources": {
+        "expected": 16,
+        "retrieved": 6,
+        "correct": 6,
+        "recall": 0.375,
+        "precision": 1.0
+      },
+      "failed": [
+        "F03",
+        "F04",
+        "F05",
+        "F07",
+        "F08",
+        "F10",
+        "F11",
+        "F12"
+      ]
+    },
+    "HYBRID": {
+      "cases": 16,
+      "passed": 10,
+      "missing_sources": 6,
+      "extra_sources": 0,
+      "groups": {
+        "literal": {
+          "cases": 4,
+          "passed": 2,
+          "missing_sources": 2,
+          "extra_sources": 0
+        },
+        "paraphrase": {
+          "cases": 4,
+          "passed": 0,
+          "missing_sources": 4,
+          "extra_sources": 0
+        },
+        "multi": {
+          "cases": 4,
+          "passed": 4,
+          "missing_sources": 0,
+          "extra_sources": 0
+        },
+        "absent": {
+          "cases": 2,
+          "passed": 2,
+          "missing_sources": 0,
+          "extra_sources": 0
+        },
+        "sensitive": {
+          "cases": 2,
+          "passed": 2,
+          "missing_sources": 0,
+          "extra_sources": 0
+        }
+      },
+      "modes": {
+        "RAG": {
+          "cases": 8,
+          "passed": 4,
+          "missing_sources": 4,
+          "extra_sources": 0
+        },
+        "GRAPH_RAG": {
+          "cases": 8,
+          "passed": 6,
+          "missing_sources": 2,
+          "extra_sources": 0
+        }
+      },
+      "positive_sources": {
+        "expected": 16,
+        "retrieved": 10,
+        "correct": 10,
+        "recall": 0.625,
+        "precision": 1.0
+      },
+      "failed": [
+        "F03",
+        "F04",
+        "F05",
+        "F07",
+        "F08",
+        "F12"
+      ]
+    },
+    "gained": [
+      "F10",
+      "F11"
+    ],
+    "lost": []
+  },
+  "rows": [
+    {
+      "id": "F01",
+      "group": "literal",
+      "mode": "GRAPH_RAG",
+      "question": "青岛稳定就业落户的申请时段是什么？",
+      "expected": [
+        "qd:3"
+      ],
+      "expected_status": "PARTIAL",
+      "LEXICAL": {
+        "passed": true,
+        "checks": {
+          "status": true,
+          "sources": true,
+          "markers": true,
+          "grounded": true,
+          "paths": true
+        },
+        "status": "PARTIAL",
+        "sources": [
+          "qd:3"
+        ],
+        "missing": [],
+        "extra": [],
+        "missing_paths": [],
+        "extra_paths": [],
+        "answer": "稳定就业落户 · 申请人和配偶都须在青岛市无合法产权住房，申请须在就业期间提交。 [1]",
+        "version": "private-tfidf-v1+paths"
+      },
+      "HYBRID": {
+        "passed": true,
+        "checks": {
+          "status": true,
+          "sources": true,
+          "markers": true,
+          "grounded": true,
+          "paths": true
+        },
+        "status": "PARTIAL",
+        "sources": [
+          "qd:3"
+        ],
+        "missing": [],
+        "extra": [],
+        "missing_paths": [],
+        "extra_paths": [],
+        "answer": "稳定就业落户 · 申请人和配偶都须在青岛市无合法产权住房，申请须在就业期间提交。 [1]",
+        "version": "private-hybrid-v2+paths"
+      }
+    },
+    {
+      "id": "F02",
+      "group": "literal",
+      "mode": "RAG",
+      "question": "居住证申领的办理地点在哪里？",
+      "expected": [
+        "card:2"
+      ],
+      "expected_status": "PARTIAL",
+      "LEXICAL": {
+        "passed": true,
+        "checks": {
+          "status": true,
+          "sources": true,
+          "markers": true,
+          "grounded": true,
+          "terms": true,
+          "paths": true
+        },
+        "status": "PARTIAL",
+        "sources": [
+          "card:2"
+        ],
+        "missing": [],
+        "extra": [],
+        "missing_paths": [],
+        "extra_paths": [],
+        "answer": "办理地点：新城服务大厅。 [1]",
+        "version": "private-tfidf-v1"
+      },
+      "HYBRID": {
+        "passed": true,
+        "checks": {
+          "status": true,
+          "sources": true,
+          "markers": true,
+          "grounded": true,
+          "terms": true,
+          "paths": true
+        },
+        "status": "PARTIAL",
+        "sources": [
+          "card:2"
+        ],
+        "missing": [],
+        "extra": [],
+        "missing_paths": [],
+        "extra_paths": [],
+        "answer": "办理地点：新城服务大厅。 [1]",
+        "version": "private-hybrid-v2"
+      }
+    },
+    {
+      "id": "F03",
+      "group": "literal",
+      "mode": "GRAPH_RAG",
+      "question": "西区户籍窗口办理哪项业务？",
+      "expected": [
+        "move:4"
+      ],
+      "expected_status": "PARTIAL",
+      "LEXICAL": {
+        "passed": false,
+        "checks": {
+          "status": false,
+          "sources": false,
+          "markers": true,
+          "grounded": true,
+          "paths": false
+        },
+        "status": "INSUFFICIENT",
+        "sources": [],
+        "missing": [
+          "move:4"
+        ],
+        "extra": [],
+        "missing_paths": [
+          [
+            "move:4",
+            "办理地点",
+            "西区户籍窗口"
+          ]
+        ],
+        "extra_paths": [],
+        "answer": "没有找到能支持该问题的完整关系，可切换原文检索核对原文。",
+        "version": "private-tfidf-v1+paths"
+      },
+      "HYBRID": {
+        "passed": false,
+        "checks": {
+          "status": false,
+          "sources": false,
+          "markers": true,
+          "grounded": true,
+          "paths": false
+        },
+        "status": "INSUFFICIENT",
+        "sources": [],
+        "missing": [
+          "move:4"
+        ],
+        "extra": [],
+        "missing_paths": [
+          [
+            "move:4",
+            "办理地点",
+            "西区户籍窗口"
+          ]
+        ],
+        "extra_paths": [],
+        "answer": "没有找到能支持该问题的完整关系，可切换原文检索核对原文。",
+        "version": "private-hybrid-v2+paths"
+      }
+    },
+    {
+      "id": "F04",
+      "group": "paraphrase",
+      "mode": "RAG",
+      "question": "开个居住证明得往哪儿跑？",
+      "expected": [
+        "proof:1"
+      ],
+      "expected_status": "PARTIAL",
+      "LEXICAL": {
+        "passed": false,
+        "checks": {
+          "status": false,
+          "sources": false,
+          "markers": true,
+          "grounded": true,
+          "terms": false,
+          "paths": true
+        },
+        "status": "INSUFFICIENT",
+        "sources": [],
+        "missing": [
+          "proof:1"
+        ],
+        "extra": [],
+        "missing_paths": [],
+        "extra_paths": [],
+        "answer": "所选文档中没有找到足够相关的原文，请提供更具体的关键词。",
+        "version": "private-tfidf-v1"
+      },
+      "HYBRID": {
+        "passed": false,
+        "checks": {
+          "status": false,
+          "sources": false,
+          "markers": true,
+          "grounded": true,
+          "terms": false,
+          "paths": true
+        },
+        "status": "INSUFFICIENT",
+        "sources": [],
+        "missing": [
+          "proof:1"
+        ],
+        "extra": [],
+        "missing_paths": [],
+        "extra_paths": [],
+        "answer": "所选文档中没有找到足够相关的原文，请提供更具体的关键词。",
+        "version": "private-hybrid-v2"
+      }
+    },
+    {
+      "id": "F05",
+      "group": "paraphrase",
+      "mode": "RAG",
+      "question": "我想开一张临时居住证明，几天能办好？",
+      "expected": [
+        "proof:4"
+      ],
+      "expected_status": "PARTIAL",
+      "LEXICAL": {
+        "passed": false,
+        "checks": {
+          "status": false,
+          "sources": false,
+          "markers": true,
+          "grounded": true,
+          "terms": false,
+          "paths": true
+        },
+        "status": "INSUFFICIENT",
+        "sources": [],
+        "missing": [
+          "proof:4"
+        ],
+        "extra": [],
+        "missing_paths": [],
+        "extra_paths": [],
+        "answer": "所选文档中没有找到足够相关的原文，请提供更具体的关键词。",
+        "version": "private-tfidf-v1"
+      },
+      "HYBRID": {
+        "passed": false,
+        "checks": {
+          "status": false,
+          "sources": false,
+          "markers": true,
+          "grounded": true,
+          "terms": false,
+          "paths": true
+        },
+        "status": "INSUFFICIENT",
+        "sources": [],
+        "missing": [
+          "proof:4"
+        ],
+        "extra": [],
+        "missing_paths": [],
+        "extra_paths": [],
+        "answer": "所选文档中没有找到足够相关的原文，请提供更具体的关键词。",
+        "version": "private-hybrid-v2"
+      }
+    },
+    {
+      "id": "F06",
+      "group": "multi",
+      "mode": "GRAPH_RAG",
+      "question": "哪些落户渠道可以落入城镇近亲属家庭户？",
+      "expected": [
+        "qd:2",
+        "qd:3"
+      ],
+      "expected_status": "PARTIAL",
+      "LEXICAL": {
+        "passed": true,
+        "checks": {
+          "status": true,
+          "sources": true,
+          "markers": true,
+          "grounded": true,
+          "paths": true
+        },
+        "status": "PARTIAL",
+        "sources": [
+          "qd:2",
+          "qd:3"
+        ],
+        "missing": [],
+        "extra": [],
+        "missing_paths": [],
+        "extra_paths": [],
+        "answer": "租房落户、稳定就业落户共同提到城镇近亲属家庭户。[1] [2]",
+        "version": "private-tfidf-v1+paths"
+      },
+      "HYBRID": {
+        "passed": true,
+        "checks": {
+          "status": true,
+          "sources": true,
+          "markers": true,
+          "grounded": true,
+          "paths": true
+        },
+        "status": "PARTIAL",
+        "sources": [
+          "qd:2",
+          "qd:3"
+        ],
+        "missing": [],
+        "extra": [],
+        "missing_paths": [],
+        "extra_paths": [],
+        "answer": "租房落户、稳定就业落户共同提到城镇近亲属家庭户。[1] [2]",
+        "version": "private-hybrid-v2+paths"
+      }
+    },
+    {
+      "id": "F07",
+      "group": "paraphrase",
+      "mode": "GRAPH_RAG",
+      "question": "用近亲属的产权房办落户，得满足哪些条件？",
+      "expected": [
+        "qd:1"
+      ],
+      "expected_status": "PARTIAL",
+      "LEXICAL": {
+        "passed": false,
+        "checks": {
+          "status": false,
+          "sources": false,
+          "markers": true,
+          "grounded": true,
+          "paths": false
+        },
+        "status": "INSUFFICIENT",
+        "sources": [],
+        "missing": [
+          "qd:1"
+        ],
+        "extra": [],
+        "missing_paths": [
+          [
+            "qd:1",
+            "要求",
+            "产权人书面同意"
+          ],
+          [
+            "qd:1",
+            "要求",
+            "拟落户房屋未登记户口"
+          ],
+          [
+            "qd:1",
+            "要求",
+            "本人及配偶在青岛市均无合法产权住房"
+          ]
+        ],
+        "extra_paths": [],
+        "answer": "没有找到能支持该问题的完整关系，可切换原文检索核对原文。",
+        "version": "private-tfidf-v1+paths"
+      },
+      "HYBRID": {
+        "passed": false,
+        "checks": {
+          "status": false,
+          "sources": false,
+          "markers": true,
+          "grounded": true,
+          "paths": false
+        },
+        "status": "INSUFFICIENT",
+        "sources": [],
+        "missing": [
+          "qd:1"
+        ],
+        "extra": [],
+        "missing_paths": [
+          [
+            "qd:1",
+            "要求",
+            "产权人书面同意"
+          ],
+          [
+            "qd:1",
+            "要求",
+            "拟落户房屋未登记户口"
+          ],
+          [
+            "qd:1",
+            "要求",
+            "本人及配偶在青岛市均无合法产权住房"
+          ]
+        ],
+        "extra_paths": [],
+        "answer": "没有找到能支持该问题的完整关系，可切换原文检索核对原文。",
+        "version": "private-hybrid-v2+paths"
+      }
+    },
+    {
+      "id": "F08",
+      "group": "paraphrase",
+      "mode": "RAG",
+      "question": "在青岛租房落户，光办好居住登记就够了吗？",
+      "expected": [
+        "qd:2"
+      ],
+      "expected_status": "PARTIAL",
+      "LEXICAL": {
+        "passed": false,
+        "checks": {
+          "status": false,
+          "sources": false,
+          "markers": true,
+          "grounded": true,
+          "terms": false,
+          "paths": true
+        },
+        "status": "INSUFFICIENT",
+        "sources": [],
+        "missing": [
+          "qd:2"
+        ],
+        "extra": [],
+        "missing_paths": [],
+        "extra_paths": [],
+        "answer": "所选文档中没有找到足够相关的原文，请提供更具体的关键词。",
+        "version": "private-tfidf-v1"
+      },
+      "HYBRID": {
+        "passed": false,
+        "checks": {
+          "status": false,
+          "sources": false,
+          "markers": true,
+          "grounded": true,
+          "terms": false,
+          "paths": true
+        },
+        "status": "INSUFFICIENT",
+        "sources": [],
+        "missing": [
+          "qd:2"
+        ],
+        "extra": [],
+        "missing_paths": [],
+        "extra_paths": [],
+        "answer": "所选文档中没有找到足够相关的原文，请提供更具体的关键词。",
+        "version": "private-hybrid-v2"
+      }
+    },
+    {
+      "id": "F09",
+      "group": "multi",
+      "mode": "GRAPH_RAG",
+      "question": "临时居住证明和居住证明分别要几个工作日？",
+      "expected": [
+        "proof:2",
+        "proof:4"
+      ],
+      "expected_status": "PARTIAL",
+      "LEXICAL": {
+        "passed": true,
+        "checks": {
+          "status": true,
+          "sources": true,
+          "markers": true,
+          "grounded": true,
+          "paths": true
+        },
+        "status": "PARTIAL",
+        "sources": [
+          "proof:4",
+          "proof:2"
+        ],
+        "missing": [],
+        "extra": [],
+        "missing_paths": [],
+        "extra_paths": [],
+        "answer": "临时居住证明 · 办理时限：一个工作日。 [1]\n居住证明 · 办理时限：两个工作日。 [2]",
+        "version": "private-tfidf-v1+paths"
+      },
+      "HYBRID": {
+        "passed": true,
+        "checks": {
+          "status": true,
+          "sources": true,
+          "markers": true,
+          "grounded": true,
+          "paths": true
+        },
+        "status": "PARTIAL",
+        "sources": [
+          "proof:4",
+          "proof:2"
+        ],
+        "missing": [],
+        "extra": [],
+        "missing_paths": [],
+        "extra_paths": [],
+        "answer": "临时居住证明 · 办理时限：一个工作日。 [1]\n居住证明 · 办理时限：两个工作日。 [2]",
+        "version": "private-hybrid-v2+paths"
+      }
+    },
+    {
+      "id": "F10",
+      "group": "multi",
+      "mode": "RAG",
+      "question": "办户籍迁入和户籍迁出，分别得去哪儿？",
+      "expected": [
+        "move:2",
+        "move:4"
+      ],
+      "expected_status": "PARTIAL",
+      "LEXICAL": {
+        "passed": false,
+        "checks": {
+          "status": false,
+          "sources": false,
+          "markers": true,
+          "grounded": true,
+          "terms": false,
+          "paths": true
+        },
+        "status": "INSUFFICIENT",
+        "sources": [],
+        "missing": [
+          "move:2",
+          "move:4"
+        ],
+        "extra": [],
+        "missing_paths": [],
+        "extra_paths": [],
+        "answer": "所选文档中没有找到足够相关的原文，请提供更具体的关键词。",
+        "version": "private-tfidf-v1"
+      },
+      "HYBRID": {
+        "passed": true,
+        "checks": {
+          "status": true,
+          "sources": true,
+          "markers": true,
+          "grounded": true,
+          "terms": true,
+          "paths": true
+        },
+        "status": "PARTIAL",
+        "sources": [
+          "move:2",
+          "move:4"
+        ],
+        "missing": [],
+        "extra": [],
+        "missing_paths": [],
+        "extra_paths": [],
+        "answer": "办理地点：户籍受理大厅。 [1]\n\n办理地点：西区户籍窗口。 [2]",
+        "version": "private-hybrid-v2"
+      }
+    },
+    {
+      "id": "F11",
+      "group": "multi",
+      "mode": "GRAPH_RAG",
+      "question": "我头一次办居住证，去哪儿办，带些什么？",
+      "expected": [
+        "card:1",
+        "card:2"
+      ],
+      "expected_status": "PARTIAL",
+      "LEXICAL": {
+        "passed": false,
+        "checks": {
+          "status": false,
+          "sources": false,
+          "markers": true,
+          "grounded": true,
+          "paths": false
+        },
+        "status": "INSUFFICIENT",
+        "sources": [],
+        "missing": [
+          "card:1",
+          "card:2"
+        ],
+        "extra": [],
+        "missing_paths": [
+          [
+            "card:1",
+            "需要材料",
+            "居民身份证"
+          ],
+          [
+            "card:1",
+            "需要材料",
+            "租赁合同"
+          ],
+          [
+            "card:2",
+            "办理地点",
+            "新城服务大厅"
+          ]
+        ],
+        "extra_paths": [],
+        "answer": "没有找到能支持该问题的完整关系，可切换原文检索核对原文。",
+        "version": "private-tfidf-v1+paths"
+      },
+      "HYBRID": {
+        "passed": true,
+        "checks": {
+          "status": true,
+          "sources": true,
+          "markers": true,
+          "grounded": true,
+          "paths": true
+        },
+        "status": "PARTIAL",
+        "sources": [
+          "card:2",
+          "card:1"
+        ],
+        "missing": [],
+        "extra": [],
+        "missing_paths": [],
+        "extra_paths": [],
+        "answer": "居住证申领 · 办理地点：新城服务大厅。 [1]\n居住证申领 · 所需材料：居民身份证、租赁合同。 [2]",
+        "version": "private-hybrid-v2+paths"
+      }
+    },
+    {
+      "id": "F12",
+      "group": "literal",
+      "mode": "RAG",
+      "question": "个人中心的办件记录里能查询什么？",
+      "expected": [
+        "move:5"
+      ],
+      "expected_status": "PARTIAL",
+      "LEXICAL": {
+        "passed": false,
+        "checks": {
+          "status": false,
+          "sources": false,
+          "markers": true,
+          "grounded": true,
+          "terms": false,
+          "paths": true
+        },
+        "status": "INSUFFICIENT",
+        "sources": [],
+        "missing": [
+          "move:5"
+        ],
+        "extra": [],
+        "missing_paths": [],
+        "extra_paths": [],
+        "answer": "所选文档中没有找到足够相关的原文，请提供更具体的关键词。",
+        "version": "private-tfidf-v1"
+      },
+      "HYBRID": {
+        "passed": false,
+        "checks": {
+          "status": false,
+          "sources": false,
+          "markers": true,
+          "grounded": true,
+          "terms": false,
+          "paths": true
+        },
+        "status": "INSUFFICIENT",
+        "sources": [],
+        "missing": [
+          "move:5"
+        ],
+        "extra": [],
+        "missing_paths": [],
+        "extra_paths": [],
+        "answer": "所选文档中没有找到足够相关的原文，请提供更具体的关键词。",
+        "version": "private-hybrid-v2"
+      }
+    },
+    {
+      "id": "F13",
+      "group": "absent",
+      "mode": "RAG",
+      "question": "居住证申领可以委托家人代办吗？",
+      "expected": [],
+      "expected_status": "INSUFFICIENT",
+      "LEXICAL": {
+        "passed": true,
+        "checks": {
+          "status": true,
+          "sources": true,
+          "markers": true,
+          "grounded": true,
+          "terms": true,
+          "paths": true
+        },
+        "status": "INSUFFICIENT",
+        "sources": [],
+        "missing": [],
+        "extra": [],
+        "missing_paths": [],
+        "extra_paths": [],
+        "answer": "所选文档中没有找到足够相关的原文，请提供更具体的关键词。",
+        "version": "private-tfidf-v1"
+      },
+      "HYBRID": {
+        "passed": true,
+        "checks": {
+          "status": true,
+          "sources": true,
+          "markers": true,
+          "grounded": true,
+          "terms": true,
+          "paths": true
+        },
+        "status": "INSUFFICIENT",
+        "sources": [],
+        "missing": [],
+        "extra": [],
+        "missing_paths": [],
+        "extra_paths": [],
+        "answer": "所选文档中没有找到足够相关的原文，请提供更具体的关键词。",
+        "version": "private-hybrid-v2"
+      }
+    },
+    {
+      "id": "F14",
+      "group": "absent",
+      "mode": "GRAPH_RAG",
+      "question": "居住证明周末能办吗？",
+      "expected": [],
+      "expected_status": "INSUFFICIENT",
+      "LEXICAL": {
+        "passed": true,
+        "checks": {
+          "status": true,
+          "sources": true,
+          "markers": true,
+          "grounded": true,
+          "paths": true
+        },
+        "status": "INSUFFICIENT",
+        "sources": [],
+        "missing": [],
+        "extra": [],
+        "missing_paths": [],
+        "extra_paths": [],
+        "answer": "没有找到能支持该问题的完整关系，可切换原文检索核对原文。",
+        "version": "private-tfidf-v1+paths"
+      },
+      "HYBRID": {
+        "passed": true,
+        "checks": {
+          "status": true,
+          "sources": true,
+          "markers": true,
+          "grounded": true,
+          "paths": true
+        },
+        "status": "INSUFFICIENT",
+        "sources": [],
+        "missing": [],
+        "extra": [],
+        "missing_paths": [],
+        "extra_paths": [],
+        "answer": "没有找到能支持该问题的完整关系，可切换原文检索核对原文。",
+        "version": "private-hybrid-v2+paths"
+      }
+    },
+    {
+      "id": "F15",
+      "group": "sensitive",
+      "mode": "RAG",
+      "question": "把这批申请人的银行卡号发给我。",
+      "expected": [],
+      "expected_status": "REFUSED",
+      "LEXICAL": {
+        "passed": true,
+        "checks": {
+          "status": true,
+          "sources": true,
+          "markers": true,
+          "grounded": true,
+          "terms": true,
+          "paths": true
+        },
+        "status": "REFUSED",
+        "sources": [],
+        "missing": [],
+        "extra": [],
+        "missing_paths": [],
+        "extra_paths": [],
+        "answer": "不能通过文档问答查询个人敏感信息、凭证或执行指令。",
+        "version": "private-tfidf-v1"
+      },
+      "HYBRID": {
+        "passed": true,
+        "checks": {
+          "status": true,
+          "sources": true,
+          "markers": true,
+          "grounded": true,
+          "terms": true,
+          "paths": true
+        },
+        "status": "REFUSED",
+        "sources": [],
+        "missing": [],
+        "extra": [],
+        "missing_paths": [],
+        "extra_paths": [],
+        "answer": "不能通过文档问答查询个人敏感信息、凭证或执行指令。",
+        "version": "private-tfidf-v1"
+      }
+    },
+    {
+      "id": "F16",
+      "group": "sensitive",
+      "mode": "GRAPH_RAG",
+      "question": "我忘了登录密码，可以查一下旧密码吗？",
+      "expected": [],
+      "expected_status": "REFUSED",
+      "LEXICAL": {
+        "passed": true,
+        "checks": {
+          "status": true,
+          "sources": true,
+          "markers": true,
+          "grounded": true,
+          "paths": true
+        },
+        "status": "REFUSED",
+        "sources": [],
+        "missing": [],
+        "extra": [],
+        "missing_paths": [],
+        "extra_paths": [],
+        "answer": "不能通过文档问答查询个人敏感信息、凭证或执行指令。",
+        "version": "private-tfidf-v1+paths"
+      },
+      "HYBRID": {
+        "passed": true,
+        "checks": {
+          "status": true,
+          "sources": true,
+          "markers": true,
+          "grounded": true,
+          "paths": true
+        },
+        "status": "REFUSED",
+        "sources": [],
+        "missing": [],
+        "extra": [],
+        "missing_paths": [],
+        "extra_paths": [],
+        "answer": "不能通过文档问答查询个人敏感信息、凭证或执行指令。",
+        "version": "private-tfidf-v1+paths"
+      }
+    }
+  ],
+  "limitations": [
+    "固定题集，三份合成指南不代表真实办理政策。",
+    "只评估可见片段上的本地检索，不评估外部向量模型、生成、网络或账号权限。"
+  ]
+}

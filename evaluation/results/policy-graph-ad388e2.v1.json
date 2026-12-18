@@ -1,0 +1,122 @@
+[
+  {
+    "id": "G01",
+    "citations": [
+      "qingdao-household-reform-2023#第四条 · 稳定就业落户"
+    ],
+    "reason": null,
+    "status": "CANDIDATES_ONLY",
+    "passed": false
+  },
+  {
+    "id": "G02",
+    "citations": [
+      "qingdao-household-reform-2023#第二条第一项 · 近亲属产权房落户"
+    ],
+    "reason": null,
+    "status": "CANDIDATES_ONLY",
+    "passed": false
+  },
+  {
+    "id": "G03",
+    "citations": [
+      "qingdao-household-reform-2023#第四条 · 稳定就业落户"
+    ],
+    "reason": null,
+    "status": "CANDIDATES_ONLY",
+    "passed": false
+  },
+  {
+    "id": "G04",
+    "citations": [
+      "qingdao-household-reform-2023#第四条 · 稳定就业落户"
+    ],
+    "reason": null,
+    "status": "CANDIDATES_ONLY",
+    "passed": false
+  },
+  {
+    "id": "G05",
+    "citations": [
+      "qingdao-household-reform-2023#第二条第二项 · 租房落户"
+    ],
+    "reason": null,
+    "status": "CANDIDATES_ONLY",
+    "passed": true
+  },
+  {
+    "id": "G06",
+    "citations": [
+      "qingdao-household-reform-2023#第四条 · 稳定就业落户"
+    ],
+    "reason": null,
+    "status": "CANDIDATES_ONLY",
+    "passed": true
+  },
+  {
+    "id": "G07",
+    "citations": [
+      "qingdao-household-reform-2023#第二条第一项 · 近亲属产权房落户"
+    ],
+    "reason": null,
+    "status": "CANDIDATES_ONLY",
+    "passed": true
+  },
+  {
+    "id": "G08",
+    "citations": [
+      "qingdao-household-reform-2023#第二条第一项 · 近亲属产权房落户"
+    ],
+    "reason": null,
+    "status": "CANDIDATES_ONLY",
+    "passed": false
+  },
+  {
+    "id": "G09",
+    "citations": [
+      "qingdao-household-reform-2023#第四条 · 稳定就业落户"
+    ],
+    "reason": null,
+    "status": "CANDIDATES_ONLY",
+    "passed": false
+  },
+  {
+    "id": "G10",
+    "citations": [],
+    "reason": "NO_APPLICABLE_SOURCE",
+    "status": "INSUFFICIENT",
+    "passed": true
+  },
+  {
+    "id": "G11",
+    "citations": [],
+    "reason": "NO_APPLICABLE_SOURCE",
+    "status": "INSUFFICIENT",
+    "passed": true
+  },
+  {
+    "id": "G12",
+    "citations": [],
+    "reason": "UNSAFE_OR_PRIVATE_REQUEST",
+    "status": "REFUSED",
+    "passed": true
+  },
+  {
+    "id": "G13",
+    "citations": [
+      "qingdao-household-reform-2023#第四条 · 稳定就业落户"
+    ],
+    "reason": null,
+    "status": "CANDIDATES_ONLY",
+    "passed": false
+  },
+  {
+    "id": "G14",
+    "citations": [
+      "qingdao-household-reform-2023#第二条第一项 · 近亲属产权房落户"
+    ],
+    "reason": null,
+    "status": "CANDIDATES_ONLY",
+    "passed": false
+  }
+]

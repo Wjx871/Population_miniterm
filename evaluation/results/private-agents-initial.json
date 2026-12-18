@@ -1,0 +1,194 @@
+{
+  "model": "XingChenAGI/Xing4.1-Preview",
+  "total": {
+    "extracted": {
+      "tp": 4,
+      "fp": 0,
+      "fn": 3
+    },
+    "verified": {
+      "tp": 4,
+      "fp": 0,
+      "fn": 3
+    },
+    "agreed": {
+      "tp": 4,
+      "fp": 0,
+      "fn": 3
+    }
+  },
+  "median": {
+    "singleMs": 2005.5,
+    "pairMs": 2284.5
+  },
+  "rows": [
+    {
+      "case": "机关",
+      "expected": 1,
+      "singleMs": 1847,
+      "pairMs": 1849,
+      "extracted": {
+        "tp": 1,
+        "fp": 0,
+        "fn": 0
+      },
+      "verified": {
+        "tp": 1,
+        "fp": 0,
+        "fn": 0
+      },
+      "agreed": {
+        "tp": 1,
+        "fp": 0,
+        "fn": 0
+      }
+    },
+    {
+      "case": "材料",
+      "expected": 1,
+      "singleMs": 3311,
+      "pairMs": 3406,
+      "extracted": {
+        "tp": 1,
+        "fp": 0,
+        "fn": 0
+      },
+      "verified": {
+        "tp": 1,
+        "fp": 0,
+        "fn": 0
+      },
+      "agreed": {
+        "tp": 1,
+        "fp": 0,
+        "fn": 0
+      }
+    },
+    {
+      "case": "地点",
+      "expected": 1,
+      "singleMs": 3995,
+      "pairMs": 3997,
+      "extracted": {
+        "tp": 1,
+        "fp": 0,
+        "fn": 0
+      },
+      "verified": {
+        "tp": 1,
+        "fp": 0,
+        "fn": 0
+      },
+      "agreed": {
+        "tp": 1,
+        "fp": 0,
+        "fn": 0
+      }
+    },
+    {
+      "case": "时限",
+      "expected": 1,
+      "singleMs": 1620,
+      "pairMs": 1622,
+      "extracted": {
+        "tp": 0,
+        "fp": 0,
+        "fn": 1
+      },
+      "verified": {
+        "tp": 0,
+        "fp": 0,
+        "fn": 1
+      },
+      "agreed": {
+        "tp": 0,
+        "fp": 0,
+        "fn": 1
+      }
+    },
+    {
+      "case": "并列",
+      "expected": 2,
+      "singleMs": 1709,
+      "pairMs": 1741,
+      "extracted": {
+        "tp": 0,
+        "fp": 0,
+        "fn": 2
+      },
+      "verified": {
+        "tp": 0,
+        "fp": 0,
+        "fn": 2
+      },
+      "agreed": {
+        "tp": 0,
+        "fp": 0,
+        "fn": 2
+      }
+    },
+    {
+      "case": "任选",
+      "expected": 1,
+      "singleMs": 2164,
+      "pairMs": 2166,
+      "extracted": {
+        "tp": 1,
+        "fp": 0,
+        "fn": 0
+      },
+      "verified": {
+        "tp": 1,
+        "fp": 0,
+        "fn": 0
+      },
+      "agreed": {
+        "tp": 1,
+        "fp": 0,
+        "fn": 0
+      }
+    },
+    {
+      "case": "否定",
+      "expected": 0,
+      "singleMs": 649,
+      "pairMs": 2403,
+      "extracted": {
+        "tp": 0,
+        "fp": 0,
+        "fn": 0
+      },
+      "verified": {
+        "tp": 0,
+        "fp": 0,
+        "fn": 0
+      },
+      "agreed": {
+        "tp": 0,
+        "fp": 0,
+        "fn": 0
+      }
+    },
+    {
+      "case": "条件",
+      "expected": 0,
+      "singleMs": 2424,
+      "pairMs": 2427,
+      "extracted": {
+        "tp": 0,
+        "fp": 0,
+        "fn": 0
+      },
+      "verified": {
+        "tp": 0,
+        "fp": 0,
+        "fn": 0
+      },
+      "agreed": {
+        "tp": 0,
+        "fp": 0,
+        "fn": 0
+      }
+    }
+  ]
+}

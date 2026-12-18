@@ -2,3 +2,7 @@
 *.cmd text eol=crlf
 *.bat text eol=crlf
 *.sh text eol=lf
+/evaluation/datasets/*.json* text eol=lf
+/src/main/resources/policy-knowledge/*.md text eol=lf
+/docs/demo/材料/*.md text eol=lf
+/docs/assistant/samples/*.md text eol=lf

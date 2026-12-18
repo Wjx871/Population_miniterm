@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -58,8 +59,12 @@ def now():
 
 def parse_file(name, data):
     # 单独进程限制解析时间并隔离异常文件，命令行和日志不含文档与凭证。
+    env = {"PYTHONUTF8": "1"}
+    if sys.platform == "win32":
+        # Windows 加载系统 DLL 需要 SystemRoot，不把父进程的业务密钥带给解析器。
+        env["SystemRoot"] = os.environ["SystemRoot"]
     result = subprocess.run([sys.executable, "-B", "-m", "yixun_ai.private_parser"],
-                            cwd=Path(__file__).resolve().parents[1], env={"PYTHONUTF8": "1"},
+                            cwd=Path(__file__).resolve().parents[1], env=env,
                             input=name.encode() + b"\n" + data, timeout=35,
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     if result.returncode:

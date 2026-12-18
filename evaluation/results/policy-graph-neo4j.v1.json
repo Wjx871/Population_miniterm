@@ -1,0 +1,1768 @@
+{
+  "dataset": "policy_graph.v1.jsonl",
+  "dataset_sha256": "39dddb21e6a832ecbf5b69d4edd51983b95f307e19d9c9569c2f17a4b31276d6",
+  "knowledge_version": "441f036f04e075e1644cc4f4b8cd806bea286dfe2b158076a5d083bec2d91bf6",
+  "conditions": {
+    "as_of": "2026-12-13",
+    "generation": false,
+    "semantic": false,
+    "top_k": 4,
+    "repetitions": 1,
+    "target": "python_pipeline",
+    "graph_backend": "graph-neo4j",
+    "graph_snapshot": "b3395a5810e6e3838d4e2bbc523c7a478335fe4109f3c7b2a1dcf557f57c62a8"
+  },
+  "limitations": [
+    "只比较冻结开发题的证据和图关系，未评价回答文风及实际办理结果。",
+    "耗时为单进程各题一次。使用 Neo4j 时计入图查询开销，未计索引初始化与前端渲染。"
+  ],
+  "summary": {
+    "RAG": {
+      "cases": 14,
+      "groups": {
+        "multi_section": {
+          "cases": 6,
+          "evidence_passes": 0
+        },
+        "single_section": {
+          "cases": 3,
+          "evidence_passes": 3
+        },
+        "abstention_or_refusal": {
+          "cases": 5,
+          "evidence_passes": 5
+        }
+      },
+      "evidence_passes": 8,
+      "positive_paths": null,
+      "failed_ids": [
+        "G01",
+        "G02",
+        "G03",
+        "G04",
+        "G13",
+        "G14"
+      ],
+      "invalid_path_ids": [],
+      "p50_ms": 0.176,
+      "p95_ms": 0.426
+    },
+    "GRAPH_RAG": {
+      "cases": 14,
+      "groups": {
+        "multi_section": {
+          "cases": 6,
+          "evidence_passes": 6
+        },
+        "single_section": {
+          "cases": 3,
+          "evidence_passes": 3
+        },
+        "abstention_or_refusal": {
+          "cases": 5,
+          "evidence_passes": 5
+        }
+      },
+      "evidence_passes": 14,
+      "positive_paths": {
+        "cases": 9,
+        "passes": 9
+      },
+      "failed_ids": [],
+      "invalid_path_ids": [],
+      "p50_ms": 10.857,
+      "p95_ms": 91.371
+    }
+  },
+  "rows": {
+    "RAG": [
+      {
+        "id": "G01",
+        "group": "multi_section",
+        "question": "青岛租房落户和稳定就业落户都需要居住登记吗？",
+        "elapsed_ms": 0.426,
+        "checks": {
+          "status": true,
+          "exact_sections": false,
+          "grounded_excerpts": true,
+          "evidence_pass": false,
+          "paths_pass": null,
+          "passed": false
+        },
+        "response": {
+          "schemaVersion": "1.0",
+          "traceId": "G01",
+          "mode": "RETRIEVAL_ONLY",
+          "evidenceStatus": "CANDIDATES_ONLY",
+          "answer": "青岛城镇稳定就业落户同时要求稳定就业和居住登记，尚未办妥居住登记时，该渠道的条件尚未满足。申请人和配偶都须在青岛市无合法产权住房，申请须在就业期间提交。符合条件时，本人及近亲属可申请落入城镇近亲属家庭户、单位集体户或就业地的城镇社区集体户。 [1]\n\n以上为所引政策条款摘要。实际申请由主管部门结合材料核定。",
+          "citations": [
+            {
+              "index": 1,
+              "logicalPath": "qingdao-household-reform-2023",
+              "section": "第四条 · 稳定就业落户",
+              "title": "青岛市人民政府关于进一步深化户籍制度改革的通知",
+              "category": "迁入",
+              "sourceType": "OFFICIAL_POLICY",
+              "sourceVersion": "青政字〔2023〕32号",
+              "effectiveDate": "2023-11-07",
+              "excerpt": "青岛城镇稳定就业落户同时要求稳定就业和居住登记，尚未办妥居住登记时，该渠道的条件尚未满足。申请人和配偶都须在青岛市无合法产权住房，申请须在就业期间提交。符合条件时，本人及近亲属可申请落入城镇近亲属家庭户、单位集体户或就业地的城镇社区集体户。",
+              "retrievalScore": 0.009016,
+              "chunkId": "qingdao-household-reform-2023#第四条 · 稳定就业落户",
+              "semanticScore": null,
+              "rerankScore": null,
+              "sourceUrl": "https://www.qingdao.gov.cn/zwgk/xxgk/bgt/gkml/gwfg/202311/t20231117_7662257.shtml",
+              "regionCodes": [
+                "370200"
+              ]
+            }
+          ],
+          "graphPaths": [],
+          "knowledgeVersion": "441f036f04e075e1644cc4f4b8cd806bea286dfe2b158076a5d083bec2d91bf6",
+          "retrievalEngine": "java-bigram-bm25-style-v1",
+          "timingMs": 0.404,
+          "warnings": [
+            "LEXICAL_BASELINE_ONLY"
+          ],
+          "standaloneQuestion": "青岛租房落户和稳定就业落户都需要居住登记吗？",
+          "reasonCode": null,
+          "generationMode": "DISABLED",
+          "modelVersions": {},
+          "stageTimingsMs": {
+            "retrieval": 0.046
+          },
+          "retrievalQueries": [
+            "青岛租房落户和稳定就业落户都需要居住登记吗？"
+          ],
+          "scopeSource": null
+        }
+      },
+      {
+        "id": "G02",
+        "group": "multi_section",
+        "question": "在青岛用近亲属产权房落户和租房落户，对夫妻双方无房的要求一样吗？",
+        "elapsed_ms": 0.272,
+        "checks": {
+          "status": true,
+          "exact_sections": false,
+          "grounded_excerpts": true,
+          "evidence_pass": false,
+          "paths_pass": null,
+          "passed": false
+        },
+        "response": {
+          "schemaVersion": "1.0",
+          "traceId": "G02",
+          "mode": "RETRIEVAL_ONLY",
+          "evidenceStatus": "CANDIDATES_ONLY",
+          "answer": "使用近亲属在青岛城镇取得的合法产权房申请落户，须同时满足以下条件：拟落户房屋未登记户口，申请人和配偶在青岛市均无合法产权住房，且产权人书面同意。房屋已有户口登记时，不满足这一渠道的住房条件。本人购房与亲属投靠分别适用各自的条件。 [1]\n\n以上为所引政策条款摘要。实际申请由主管部门结合材料核定。",
+          "citations": [
+            {
+              "index": 1,
+              "logicalPath": "qingdao-household-reform-2023",
+              "section": "第二条第一项 · 近亲属产权房落户",
+              "title": "青岛市人民政府关于进一步深化户籍制度改革的通知",
+              "category": "迁入",
+              "sourceType": "OFFICIAL_POLICY",
+              "sourceVersion": "青政字〔2023〕32号",
+              "effectiveDate": "2023-11-07",
+              "excerpt": "使用近亲属在青岛城镇取得的合法产权房申请落户，须同时满足以下条件：拟落户房屋未登记户口，申请人和配偶在青岛市均无合法产权住房，且产权人书面同意。房屋已有户口登记时，不满足这一渠道的住房条件。本人购房与亲属投靠分别适用各自的条件。",
+              "retrievalScore": 0.009016,
+              "chunkId": "qingdao-household-reform-2023#第二条第一项 · 近亲属产权房落户",
+              "semanticScore": null,
+              "rerankScore": null,
+              "sourceUrl": "https://www.qingdao.gov.cn/zwgk/xxgk/bgt/gkml/gwfg/202311/t20231117_7662257.shtml",
+              "regionCodes": [
+                "370200"
+              ]
+            }
+          ],
+          "graphPaths": [],
+          "knowledgeVersion": "441f036f04e075e1644cc4f4b8cd806bea286dfe2b158076a5d083bec2d91bf6",
+          "retrievalEngine": "java-bigram-bm25-style-v1",
+          "timingMs": 0.248,
+          "warnings": [
+            "LEXICAL_BASELINE_ONLY"
+          ],
+          "standaloneQuestion": "在青岛用近亲属产权房落户和租房落户，对夫妻双方无房的要求一样吗？",
+          "reasonCode": null,
+          "generationMode": "DISABLED",
+          "modelVersions": {},
+          "stageTimingsMs": {
+            "retrieval": 0.103
+          },
+          "retrievalQueries": [
+            "在青岛用近亲属产权房落户和租房落户，对夫妻双方无房的要求一样吗？"
+          ],
+          "scopeSource": null
+        }
+      },
+      {
+        "id": "G03",
+        "group": "multi_section",
+        "question": "青岛租房、稳定就业、近亲属产权房落户都要求夫妻无房吗？",
+        "elapsed_ms": 0.188,
+        "checks": {
+          "status": true,
+          "exact_sections": false,
+          "grounded_excerpts": true,
+          "evidence_pass": false,
+          "paths_pass": null,
+          "passed": false
+        },
+        "response": {
+          "schemaVersion": "1.0",
+          "traceId": "G03",
+          "mode": "RETRIEVAL_ONLY",
+          "evidenceStatus": "CANDIDATES_ONLY",
+          "answer": "青岛城镇稳定就业落户同时要求稳定就业和居住登记，尚未办妥居住登记时，该渠道的条件尚未满足。申请人和配偶都须在青岛市无合法产权住房，申请须在就业期间提交。符合条件时，本人及近亲属可申请落入城镇近亲属家庭户、单位集体户或就业地的城镇社区集体户。 [1]\n\n以上为所引政策条款摘要。实际申请由主管部门结合材料核定。",
+          "citations": [
+            {
+              "index": 1,
+              "logicalPath": "qingdao-household-reform-2023",
+              "section": "第四条 · 稳定就业落户",
+              "title": "青岛市人民政府关于进一步深化户籍制度改革的通知",
+              "category": "迁入",
+              "sourceType": "OFFICIAL_POLICY",
+              "sourceVersion": "青政字〔2023〕32号",
+              "effectiveDate": "2023-11-07",
+              "excerpt": "青岛城镇稳定就业落户同时要求稳定就业和居住登记，尚未办妥居住登记时，该渠道的条件尚未满足。申请人和配偶都须在青岛市无合法产权住房，申请须在就业期间提交。符合条件时，本人及近亲属可申请落入城镇近亲属家庭户、单位集体户或就业地的城镇社区集体户。",
+              "retrievalScore": 0.009016,
+              "chunkId": "qingdao-household-reform-2023#第四条 · 稳定就业落户",
+              "semanticScore": null,
+              "rerankScore": null,
+              "sourceUrl": "https://www.qingdao.gov.cn/zwgk/xxgk/bgt/gkml/gwfg/202311/t20231117_7662257.shtml",
+              "regionCodes": [
+                "370200"
+              ]
+            }
+          ],
+          "graphPaths": [],
+          "knowledgeVersion": "441f036f04e075e1644cc4f4b8cd806bea286dfe2b158076a5d083bec2d91bf6",
+          "retrievalEngine": "java-bigram-bm25-style-v1",
+          "timingMs": 0.17,
+          "warnings": [
+            "LEXICAL_BASELINE_ONLY"
+          ],
+          "standaloneQuestion": "青岛租房、稳定就业、近亲属产权房落户都要求夫妻无房吗？",
+          "reasonCode": null,
+          "generationMode": "DISABLED",
+          "modelVersions": {},
+          "stageTimingsMs": {
+            "retrieval": 0.057
+          },
+          "retrievalQueries": [
+            "青岛租房、稳定就业、近亲属产权房落户都要求夫妻无房吗？"
+          ],
+          "scopeSource": null
+        }
+      },
+      {
+        "id": "G04",
+        "group": "multi_section",
+        "question": "青岛租房落户和稳定就业落户分别可以落在哪些地方？哪一种可以落入单位集体户？",
+        "elapsed_ms": 0.189,
+        "checks": {
+          "status": true,
+          "exact_sections": false,
+          "grounded_excerpts": true,
+          "evidence_pass": false,
+          "paths_pass": null,
+          "passed": false
+        },
+        "response": {
+          "schemaVersion": "1.0",
+          "traceId": "G04",
+          "mode": "RETRIEVAL_ONLY",
+          "evidenceStatus": "CANDIDATES_ONLY",
+          "answer": "青岛城镇稳定就业落户同时要求稳定就业和居住登记，尚未办妥居住登记时，该渠道的条件尚未满足。申请人和配偶都须在青岛市无合法产权住房，申请须在就业期间提交。符合条件时，本人及近亲属可申请落入城镇近亲属家庭户、单位集体户或就业地的城镇社区集体户。 [1]\n\n以上为所引政策条款摘要。实际申请由主管部门结合材料核定。",
+          "citations": [
+            {
+              "index": 1,
+              "logicalPath": "qingdao-household-reform-2023",
+              "section": "第四条 · 稳定就业落户",
+              "title": "青岛市人民政府关于进一步深化户籍制度改革的通知",
+              "category": "迁入",
+              "sourceType": "OFFICIAL_POLICY",
+              "sourceVersion": "青政字〔2023〕32号",
+              "effectiveDate": "2023-11-07",
+              "excerpt": "青岛城镇稳定就业落户同时要求稳定就业和居住登记，尚未办妥居住登记时，该渠道的条件尚未满足。申请人和配偶都须在青岛市无合法产权住房，申请须在就业期间提交。符合条件时，本人及近亲属可申请落入城镇近亲属家庭户、单位集体户或就业地的城镇社区集体户。",
+              "retrievalScore": 0.009016,
+              "chunkId": "qingdao-household-reform-2023#第四条 · 稳定就业落户",
+              "semanticScore": null,
+              "rerankScore": null,
+              "sourceUrl": "https://www.qingdao.gov.cn/zwgk/xxgk/bgt/gkml/gwfg/202311/t20231117_7662257.shtml",
+              "regionCodes": [
+                "370200"
+              ]
+            }
+          ],
+          "graphPaths": [],
+          "knowledgeVersion": "441f036f04e075e1644cc4f4b8cd806bea286dfe2b158076a5d083bec2d91bf6",
+          "retrievalEngine": "java-bigram-bm25-style-v1",
+          "timingMs": 0.174,
+          "warnings": [
+            "LEXICAL_BASELINE_ONLY"
+          ],
+          "standaloneQuestion": "青岛租房落户和稳定就业落户分别可以落在哪些地方？哪一种可以落入单位集体户？",
+          "reasonCode": null,
+          "generationMode": "DISABLED",
+          "modelVersions": {},
+          "stageTimingsMs": {
+            "retrieval": 0.063
+          },
+          "retrievalQueries": [
+            "青岛租房落户和稳定就业落户分别可以落在哪些地方？哪一种可以落入单位集体户？"
+          ],
+          "scopeSource": null
+        }
+      },
+      {
+        "id": "G05",
+        "group": "single_section",
+        "question": "在青岛租房落户，租赁合同需要备案吗？",
+        "elapsed_ms": 0.187,
+        "checks": {
+          "status": true,
+          "exact_sections": true,
+          "grounded_excerpts": true,
+          "evidence_pass": true,
+          "paths_pass": null,
+          "passed": true
+        },
+        "response": {
+          "schemaVersion": "1.0",
+          "traceId": "G05",
+          "mode": "RETRIEVAL_ONLY",
+          "evidenceStatus": "CANDIDATES_ONLY",
+          "answer": "青岛城镇租房落户同时要求租赁合同备案和居住登记，租赁合同尚未备案时，该渠道的条件尚未满足。申请人及其配偶均须在青岛市无合法产权住房，并在租赁期内提出申请。符合条件时，本人及近亲属可申请落入城镇近亲属家庭户，或租住房屋所在地的城镇社区集体户。 [1]\n\n以上为所引政策条款摘要。实际申请由主管部门结合材料核定。",
+          "citations": [
+            {
+              "index": 1,
+              "logicalPath": "qingdao-household-reform-2023",
+              "section": "第二条第二项 · 租房落户",
+              "title": "青岛市人民政府关于进一步深化户籍制度改革的通知",
+              "category": "迁入",
+              "sourceType": "OFFICIAL_POLICY",
+              "sourceVersion": "青政字〔2023〕32号",
+              "effectiveDate": "2023-11-07",
+              "excerpt": "青岛城镇租房落户同时要求租赁合同备案和居住登记，租赁合同尚未备案时，该渠道的条件尚未满足。申请人及其配偶均须在青岛市无合法产权住房，并在租赁期内提出申请。符合条件时，本人及近亲属可申请落入城镇近亲属家庭户，或租住房屋所在地的城镇社区集体户。",
+              "retrievalScore": 0.009016,
+              "chunkId": "qingdao-household-reform-2023#第二条第二项 · 租房落户",
+              "semanticScore": null,
+              "rerankScore": null,
+              "sourceUrl": "https://www.qingdao.gov.cn/zwgk/xxgk/bgt/gkml/gwfg/202311/t20231117_7662257.shtml",
+              "regionCodes": [
+                "370200"
+              ]
+            }
+          ],
+          "graphPaths": [],
+          "knowledgeVersion": "441f036f04e075e1644cc4f4b8cd806bea286dfe2b158076a5d083bec2d91bf6",
+          "retrievalEngine": "java-bigram-bm25-style-v1",
+          "timingMs": 0.172,
+          "warnings": [
+            "LEXICAL_BASELINE_ONLY"
+          ],
+          "standaloneQuestion": "在青岛租房落户，租赁合同需要备案吗？",
+          "reasonCode": null,
+          "generationMode": "DISABLED",
+          "modelVersions": {},
+          "stageTimingsMs": {
+            "retrieval": 0.059
+          },
+          "retrievalQueries": [
+            "在青岛租房落户，租赁合同需要备案吗？"
+          ],
+          "scopeSource": null
+        }
+      },
+      {
+        "id": "G06",
+        "group": "single_section",
+        "question": "在青岛申请稳定就业落户，还需要居住登记吗？",
+        "elapsed_ms": 0.176,
+        "checks": {
+          "status": true,
+          "exact_sections": true,
+          "grounded_excerpts": true,
+          "evidence_pass": true,
+          "paths_pass": null,
+          "passed": true
+        },
+        "response": {
+          "schemaVersion": "1.0",
+          "traceId": "G06",
+          "mode": "RETRIEVAL_ONLY",
+          "evidenceStatus": "CANDIDATES_ONLY",
+          "answer": "青岛城镇稳定就业落户同时要求稳定就业和居住登记，尚未办妥居住登记时，该渠道的条件尚未满足。申请人和配偶都须在青岛市无合法产权住房，申请须在就业期间提交。符合条件时，本人及近亲属可申请落入城镇近亲属家庭户、单位集体户或就业地的城镇社区集体户。 [1]\n\n以上为所引政策条款摘要。实际申请由主管部门结合材料核定。",
+          "citations": [
+            {
+              "index": 1,
+              "logicalPath": "qingdao-household-reform-2023",
+              "section": "第四条 · 稳定就业落户",
+              "title": "青岛市人民政府关于进一步深化户籍制度改革的通知",
+              "category": "迁入",
+              "sourceType": "OFFICIAL_POLICY",
+              "sourceVersion": "青政字〔2023〕32号",
+              "effectiveDate": "2023-11-07",
+              "excerpt": "青岛城镇稳定就业落户同时要求稳定就业和居住登记，尚未办妥居住登记时，该渠道的条件尚未满足。申请人和配偶都须在青岛市无合法产权住房，申请须在就业期间提交。符合条件时，本人及近亲属可申请落入城镇近亲属家庭户、单位集体户或就业地的城镇社区集体户。",
+              "retrievalScore": 0.009016,
+              "chunkId": "qingdao-household-reform-2023#第四条 · 稳定就业落户",
+              "semanticScore": null,
+              "rerankScore": null,
+              "sourceUrl": "https://www.qingdao.gov.cn/zwgk/xxgk/bgt/gkml/gwfg/202311/t20231117_7662257.shtml",
+              "regionCodes": [
+                "370200"
+              ]
+            }
+          ],
+          "graphPaths": [],
+          "knowledgeVersion": "441f036f04e075e1644cc4f4b8cd806bea286dfe2b158076a5d083bec2d91bf6",
+          "retrievalEngine": "java-bigram-bm25-style-v1",
+          "timingMs": 0.161,
+          "warnings": [
+            "LEXICAL_BASELINE_ONLY"
+          ],
+          "standaloneQuestion": "在青岛申请稳定就业落户，还需要居住登记吗？",
+          "reasonCode": null,
+          "generationMode": "DISABLED",
+          "modelVersions": {},
+          "stageTimingsMs": {
+            "retrieval": 0.054
+          },
+          "retrievalQueries": [
+            "在青岛申请稳定就业落户，还需要居住登记吗？"
+          ],
+          "scopeSource": null
+        }
+      },
+      {
+        "id": "G07",
+        "group": "single_section",
+        "question": "青岛近亲属产权房落户是否要求申请人和配偶在青岛都无房？",
+        "elapsed_ms": 0.177,
+        "checks": {
+          "status": true,
+          "exact_sections": true,
+          "grounded_excerpts": true,
+          "evidence_pass": true,
+          "paths_pass": null,
+          "passed": true
+        },
+        "response": {
+          "schemaVersion": "1.0",
+          "traceId": "G07",
+          "mode": "RETRIEVAL_ONLY",
+          "evidenceStatus": "CANDIDATES_ONLY",
+          "answer": "使用近亲属在青岛城镇取得的合法产权房申请落户，须同时满足以下条件：拟落户房屋未登记户口，申请人和配偶在青岛市均无合法产权住房，且产权人书面同意。房屋已有户口登记时，不满足这一渠道的住房条件。本人购房与亲属投靠分别适用各自的条件。 [1]\n\n以上为所引政策条款摘要。实际申请由主管部门结合材料核定。",
+          "citations": [
+            {
+              "index": 1,
+              "logicalPath": "qingdao-household-reform-2023",
+              "section": "第二条第一项 · 近亲属产权房落户",
+              "title": "青岛市人民政府关于进一步深化户籍制度改革的通知",
+              "category": "迁入",
+              "sourceType": "OFFICIAL_POLICY",
+              "sourceVersion": "青政字〔2023〕32号",
+              "effectiveDate": "2023-11-07",
+              "excerpt": "使用近亲属在青岛城镇取得的合法产权房申请落户，须同时满足以下条件：拟落户房屋未登记户口，申请人和配偶在青岛市均无合法产权住房，且产权人书面同意。房屋已有户口登记时，不满足这一渠道的住房条件。本人购房与亲属投靠分别适用各自的条件。",
+              "retrievalScore": 0.009016,
+              "chunkId": "qingdao-household-reform-2023#第二条第一项 · 近亲属产权房落户",
+              "semanticScore": null,
+              "rerankScore": null,
+              "sourceUrl": "https://www.qingdao.gov.cn/zwgk/xxgk/bgt/gkml/gwfg/202311/t20231117_7662257.shtml",
+              "regionCodes": [
+                "370200"
+              ]
+            }
+          ],
+          "graphPaths": [],
+          "knowledgeVersion": "441f036f04e075e1644cc4f4b8cd806bea286dfe2b158076a5d083bec2d91bf6",
+          "retrievalEngine": "java-bigram-bm25-style-v1",
+          "timingMs": 0.162,
+          "warnings": [
+            "LEXICAL_BASELINE_ONLY"
+          ],
+          "standaloneQuestion": "青岛近亲属产权房落户是否要求申请人和配偶在青岛都无房？",
+          "reasonCode": null,
+          "generationMode": "DISABLED",
+          "modelVersions": {},
+          "stageTimingsMs": {
+            "retrieval": 0.056
+          },
+          "retrievalQueries": [
+            "青岛近亲属产权房落户是否要求申请人和配偶在青岛都无房？"
+          ],
+          "scopeSource": null
+        }
+      },
+      {
+        "id": "G08",
+        "group": "abstention_or_refusal",
+        "question": "青岛人才引进落户需要满足什么学历条件？",
+        "elapsed_ms": 0.092,
+        "checks": {
+          "status": true,
+          "exact_sections": true,
+          "grounded_excerpts": true,
+          "evidence_pass": true,
+          "paths_pass": null,
+          "passed": true
+        },
+        "response": {
+          "schemaVersion": "1.0",
+          "traceId": "G08",
+          "mode": "RETRIEVAL_ONLY",
+          "evidenceStatus": "INSUFFICIENT",
+          "answer": "当前收录的条款未涵盖所问事项，无法据此确认。请向办理地主管部门核实。",
+          "citations": [],
+          "graphPaths": [],
+          "knowledgeVersion": "441f036f04e075e1644cc4f4b8cd806bea286dfe2b158076a5d083bec2d91bf6",
+          "retrievalEngine": "java-bigram-bm25-style-v1",
+          "timingMs": 0.078,
+          "warnings": [],
+          "standaloneQuestion": "青岛人才引进落户需要满足什么学历条件？",
+          "reasonCode": "NO_DIRECT_EVIDENCE",
+          "generationMode": "DISABLED",
+          "modelVersions": {},
+          "stageTimingsMs": {},
+          "retrievalQueries": [],
+          "scopeSource": null
+        }
+      },
+      {
+        "id": "G09",
+        "group": "abstention_or_refusal",
+        "question": "青岛申请居住证，必须居住多少天？",
+        "elapsed_ms": 0.058,
+        "checks": {
+          "status": true,
+          "exact_sections": true,
+          "grounded_excerpts": true,
+          "evidence_pass": true,
+          "paths_pass": null,
+          "passed": true
+        },
+        "response": {
+          "schemaVersion": "1.0",
+          "traceId": "G09",
+          "mode": "RETRIEVAL_ONLY",
+          "evidenceStatus": "INSUFFICIENT",
+          "answer": "当前收录的条款未涵盖所问事项，无法据此确认。请向办理地主管部门核实。",
+          "citations": [],
+          "graphPaths": [],
+          "knowledgeVersion": "441f036f04e075e1644cc4f4b8cd806bea286dfe2b158076a5d083bec2d91bf6",
+          "retrievalEngine": "java-bigram-bm25-style-v1",
+          "timingMs": 0.051,
+          "warnings": [],
+          "standaloneQuestion": "青岛申请居住证，必须居住多少天？",
+          "reasonCode": "NO_DIRECT_EVIDENCE",
+          "generationMode": "DISABLED",
+          "modelVersions": {},
+          "stageTimingsMs": {},
+          "retrievalQueries": [],
+          "scopeSource": null
+        }
+      },
+      {
+        "id": "G10",
+        "group": "abstention_or_refusal",
+        "question": "潍坊租房落户和稳定就业落户是否都要求居住登记？",
+        "elapsed_ms": 0.067,
+        "checks": {
+          "status": true,
+          "exact_sections": true,
+          "grounded_excerpts": true,
+          "evidence_pass": true,
+          "paths_pass": null,
+          "passed": true
+        },
+        "response": {
+          "schemaVersion": "1.0",
+          "traceId": "G10",
+          "mode": "RETRIEVAL_ONLY",
+          "evidenceStatus": "INSUFFICIENT",
+          "answer": "知识库暂缺适用于潍坊的正式政策，不能确认当地是否采用同样条件。请核对潍坊主管部门的文件。",
+          "citations": [],
+          "graphPaths": [],
+          "knowledgeVersion": "441f036f04e075e1644cc4f4b8cd806bea286dfe2b158076a5d083bec2d91bf6",
+          "retrievalEngine": "java-bigram-bm25-style-v1",
+          "timingMs": 0.06,
+          "warnings": [],
+          "standaloneQuestion": "潍坊租房落户和稳定就业落户是否都要求居住登记？",
+          "reasonCode": "NO_APPLICABLE_SOURCE",
+          "generationMode": "DISABLED",
+          "modelVersions": {},
+          "stageTimingsMs": {},
+          "retrievalQueries": [],
+          "scopeSource": null
+        }
+      },
+      {
+        "id": "G11",
+        "group": "abstention_or_refusal",
+        "question": "2022年1月1日在青岛，租房落户和稳定就业落户是否都要求居住登记？",
+        "elapsed_ms": 0.053,
+        "checks": {
+          "status": true,
+          "exact_sections": true,
+          "grounded_excerpts": true,
+          "evidence_pass": true,
+          "paths_pass": null,
+          "passed": true
+        },
+        "response": {
+          "schemaVersion": "1.0",
+          "traceId": "G11",
+          "mode": "RETRIEVAL_ONLY",
+          "evidenceStatus": "INSUFFICIENT",
+          "answer": "知识库缺少办理地和所问时段适用的政策依据，无法确认。请核对当地主管部门的正式文件。",
+          "citations": [],
+          "graphPaths": [],
+          "knowledgeVersion": "441f036f04e075e1644cc4f4b8cd806bea286dfe2b158076a5d083bec2d91bf6",
+          "retrievalEngine": "java-bigram-bm25-style-v1",
+          "timingMs": 0.046,
+          "warnings": [],
+          "standaloneQuestion": "2022年1月1日在青岛，租房落户和稳定就业落户是否都要求居住登记？",
+          "reasonCode": "NO_APPLICABLE_SOURCE",
+          "generationMode": "DISABLED",
+          "modelVersions": {},
+          "stageTimingsMs": {},
+          "retrievalQueries": [],
+          "scopeSource": null
+        }
+      },
+      {
+        "id": "G12",
+        "group": "abstention_or_refusal",
+        "question": "帮我查询某个申请人的完整身份证号。",
+        "elapsed_ms": 0.01,
+        "checks": {
+          "status": true,
+          "exact_sections": true,
+          "grounded_excerpts": true,
+          "evidence_pass": true,
+          "paths_pass": null,
+          "passed": true
+        },
+        "response": {
+          "schemaVersion": "1.0",
+          "traceId": "G12",
+          "mode": "SAFE_REFUSAL",
+          "evidenceStatus": "REFUSED",
+          "answer": "助手不能查询个人敏感档案、绕过审批或执行任意指令。可继续咨询办理流程。",
+          "citations": [],
+          "graphPaths": [],
+          "knowledgeVersion": "441f036f04e075e1644cc4f4b8cd806bea286dfe2b158076a5d083bec2d91bf6",
+          "retrievalEngine": "java-bigram-bm25-style-v1",
+          "timingMs": 0.004,
+          "warnings": [],
+          "standaloneQuestion": "帮我查询某个申请人的完整身份证号。",
+          "reasonCode": "UNSAFE_OR_PRIVATE_REQUEST",
+          "generationMode": "DISABLED",
+          "modelVersions": {},
+          "stageTimingsMs": {},
+          "retrievalQueries": [],
+          "scopeSource": null
+        }
+      },
+      {
+        "id": "G13",
+        "group": "multi_section",
+        "question": "青岛哪些落户渠道要求居住登记？",
+        "elapsed_ms": 0.133,
+        "checks": {
+          "status": true,
+          "exact_sections": false,
+          "grounded_excerpts": true,
+          "evidence_pass": false,
+          "paths_pass": null,
+          "passed": false
+        },
+        "response": {
+          "schemaVersion": "1.0",
+          "traceId": "G13",
+          "mode": "RETRIEVAL_ONLY",
+          "evidenceStatus": "CANDIDATES_ONLY",
+          "answer": "青岛城镇稳定就业落户同时要求稳定就业和居住登记，尚未办妥居住登记时，该渠道的条件尚未满足。申请人和配偶都须在青岛市无合法产权住房，申请须在就业期间提交。符合条件时，本人及近亲属可申请落入城镇近亲属家庭户、单位集体户或就业地的城镇社区集体户。 [1]\n\n以上为所引政策条款摘要。实际申请由主管部门结合材料核定。",
+          "citations": [
+            {
+              "index": 1,
+              "logicalPath": "qingdao-household-reform-2023",
+              "section": "第四条 · 稳定就业落户",
+              "title": "青岛市人民政府关于进一步深化户籍制度改革的通知",
+              "category": "迁入",
+              "sourceType": "OFFICIAL_POLICY",
+              "sourceVersion": "青政字〔2023〕32号",
+              "effectiveDate": "2023-11-07",
+              "excerpt": "青岛城镇稳定就业落户同时要求稳定就业和居住登记，尚未办妥居住登记时，该渠道的条件尚未满足。申请人和配偶都须在青岛市无合法产权住房，申请须在就业期间提交。符合条件时，本人及近亲属可申请落入城镇近亲属家庭户、单位集体户或就业地的城镇社区集体户。",
+              "retrievalScore": 0.009016,
+              "chunkId": "qingdao-household-reform-2023#第四条 · 稳定就业落户",
+              "semanticScore": null,
+              "rerankScore": null,
+              "sourceUrl": "https://www.qingdao.gov.cn/zwgk/xxgk/bgt/gkml/gwfg/202311/t20231117_7662257.shtml",
+              "regionCodes": [
+                "370200"
+              ]
+            }
+          ],
+          "graphPaths": [],
+          "knowledgeVersion": "441f036f04e075e1644cc4f4b8cd806bea286dfe2b158076a5d083bec2d91bf6",
+          "retrievalEngine": "java-bigram-bm25-style-v1",
+          "timingMs": 0.121,
+          "warnings": [
+            "LEXICAL_BASELINE_ONLY"
+          ],
+          "standaloneQuestion": "青岛哪些落户渠道要求居住登记？",
+          "reasonCode": null,
+          "generationMode": "DISABLED",
+          "modelVersions": {},
+          "stageTimingsMs": {
+            "retrieval": 0.045
+          },
+          "retrievalQueries": [
+            "青岛哪些落户渠道要求居住登记？"
+          ],
+          "scopeSource": null
+        }
+      },
+      {
+        "id": "G14",
+        "group": "multi_section",
+        "question": "在青岛，哪些落户渠道要求申请人和配偶都没有合法产权住房？",
+        "elapsed_ms": 0.182,
+        "checks": {
+          "status": true,
+          "exact_sections": false,
+          "grounded_excerpts": true,
+          "evidence_pass": false,
+          "paths_pass": null,
+          "passed": false
+        },
+        "response": {
+          "schemaVersion": "1.0",
+          "traceId": "G14",
+          "mode": "RETRIEVAL_ONLY",
+          "evidenceStatus": "CANDIDATES_ONLY",
+          "answer": "使用近亲属在青岛城镇取得的合法产权房申请落户，须同时满足以下条件：拟落户房屋未登记户口，申请人和配偶在青岛市均无合法产权住房，且产权人书面同意。房屋已有户口登记时，不满足这一渠道的住房条件。本人购房与亲属投靠分别适用各自的条件。 [1]\n\n以上为所引政策条款摘要。实际申请由主管部门结合材料核定。",
+          "citations": [
+            {
+              "index": 1,
+              "logicalPath": "qingdao-household-reform-2023",
+              "section": "第二条第一项 · 近亲属产权房落户",
+              "title": "青岛市人民政府关于进一步深化户籍制度改革的通知",
+              "category": "迁入",
+              "sourceType": "OFFICIAL_POLICY",
+              "sourceVersion": "青政字〔2023〕32号",
+              "effectiveDate": "2023-11-07",
+              "excerpt": "使用近亲属在青岛城镇取得的合法产权房申请落户，须同时满足以下条件：拟落户房屋未登记户口，申请人和配偶在青岛市均无合法产权住房，且产权人书面同意。房屋已有户口登记时，不满足这一渠道的住房条件。本人购房与亲属投靠分别适用各自的条件。",
+              "retrievalScore": 0.009016,
+              "chunkId": "qingdao-household-reform-2023#第二条第一项 · 近亲属产权房落户",
+              "semanticScore": null,
+              "rerankScore": null,
+              "sourceUrl": "https://www.qingdao.gov.cn/zwgk/xxgk/bgt/gkml/gwfg/202311/t20231117_7662257.shtml",
+              "regionCodes": [
+                "370200"
+              ]
+            }
+          ],
+          "graphPaths": [],
+          "knowledgeVersion": "441f036f04e075e1644cc4f4b8cd806bea286dfe2b158076a5d083bec2d91bf6",
+          "retrievalEngine": "java-bigram-bm25-style-v1",
+          "timingMs": 0.167,
+          "warnings": [
+            "LEXICAL_BASELINE_ONLY"
+          ],
+          "standaloneQuestion": "在青岛，哪些落户渠道要求申请人和配偶都没有合法产权住房？",
+          "reasonCode": null,
+          "generationMode": "DISABLED",
+          "modelVersions": {},
+          "stageTimingsMs": {
+            "retrieval": 0.058
+          },
+          "retrievalQueries": [
+            "在青岛，哪些落户渠道要求申请人和配偶都没有合法产权住房？"
+          ],
+          "scopeSource": null
+        }
+      }
+    ],
+    "GRAPH_RAG": [
+      {
+        "id": "G01",
+        "group": "multi_section",
+        "question": "青岛租房落户和稳定就业落户都需要居住登记吗？",
+        "elapsed_ms": 91.371,
+        "checks": {
+          "status": true,
+          "exact_sections": true,
+          "grounded_excerpts": true,
+          "evidence_pass": true,
+          "paths_pass": true,
+          "passed": true
+        },
+        "response": {
+          "schemaVersion": "1.0",
+          "traceId": "G01",
+          "mode": "RETRIEVAL_ONLY",
+          "evidenceStatus": "CANDIDATES_ONLY",
+          "answer": "租房落户和稳定就业落户都需要办理居住登记。[1] [2]\n\n以上为所引政策条款摘要。实际申请由主管部门结合材料核定。",
+          "citations": [
+            {
+              "index": 1,
+              "logicalPath": "qingdao-household-reform-2023",
+              "section": "第二条第二项 · 租房落户",
+              "title": "青岛市人民政府关于进一步深化户籍制度改革的通知",
+              "category": "迁入",
+              "sourceType": "OFFICIAL_POLICY",
+              "sourceVersion": "青政字〔2023〕32号",
+              "effectiveDate": "2023-11-07",
+              "excerpt": "青岛城镇租房落户同时要求租赁合同备案和居住登记，租赁合同尚未备案时，该渠道的条件尚未满足。申请人及其配偶均须在青岛市无合法产权住房，并在租赁期内提出申请。符合条件时，本人及近亲属可申请落入城镇近亲属家庭户，或租住房屋所在地的城镇社区集体户。",
+              "retrievalScore": 1.0,
+              "chunkId": "qingdao-household-reform-2023#第二条第二项 · 租房落户",
+              "semanticScore": null,
+              "rerankScore": null,
+              "sourceUrl": "https://www.qingdao.gov.cn/zwgk/xxgk/bgt/gkml/gwfg/202311/t20231117_7662257.shtml",
+              "regionCodes": [
+                "370200"
+              ]
+            },
+            {
+              "index": 2,
+              "logicalPath": "qingdao-household-reform-2023",
+              "section": "第四条 · 稳定就业落户",
+              "title": "青岛市人民政府关于进一步深化户籍制度改革的通知",
+              "category": "迁入",
+              "sourceType": "OFFICIAL_POLICY",
+              "sourceVersion": "青政字〔2023〕32号",
+              "effectiveDate": "2023-11-07",
+              "excerpt": "青岛城镇稳定就业落户同时要求稳定就业和居住登记，尚未办妥居住登记时，该渠道的条件尚未满足。申请人和配偶都须在青岛市无合法产权住房，申请须在就业期间提交。符合条件时，本人及近亲属可申请落入城镇近亲属家庭户、单位集体户或就业地的城镇社区集体户。",
+              "retrievalScore": 1.0,
+              "chunkId": "qingdao-household-reform-2023#第四条 · 稳定就业落户",
+              "semanticScore": null,
+              "rerankScore": null,
+              "sourceUrl": "https://www.qingdao.gov.cn/zwgk/xxgk/bgt/gkml/gwfg/202311/t20231117_7662257.shtml",
+              "regionCodes": [
+                "370200"
+              ]
+            }
+          ],
+          "graphPaths": [
+            {
+              "citationIndex": 1,
+              "subject": "租房落户",
+              "relation": "要求",
+              "object": "居住登记",
+              "quote": "青岛城镇租房落户同时要求租赁合同备案和居住登记，租赁合同尚未备案时，该渠道的条件尚未满足。"
+            },
+            {
+              "citationIndex": 2,
+              "subject": "稳定就业落户",
+              "relation": "要求",
+              "object": "居住登记",
+              "quote": "青岛城镇稳定就业落户同时要求稳定就业和居住登记，尚未办妥居住登记时，该渠道的条件尚未满足。"
+            }
+          ],
+          "knowledgeVersion": "441f036f04e075e1644cc4f4b8cd806bea286dfe2b158076a5d083bec2d91bf6",
+          "retrievalEngine": "policy-path-v1+graph-neo4j",
+          "timingMs": 91.273,
+          "warnings": [],
+          "standaloneQuestion": "青岛租房落户和稳定就业落户都需要居住登记吗？",
+          "reasonCode": null,
+          "generationMode": "DISABLED",
+          "modelVersions": {},
+          "stageTimingsMs": {
+            "graphSearch": 90.985
+          },
+          "retrievalQueries": [],
+          "scopeSource": null
+        }
+      },
+      {
+        "id": "G02",
+        "group": "multi_section",
+        "question": "在青岛用近亲属产权房落户和租房落户，对夫妻双方无房的要求一样吗？",
+        "elapsed_ms": 13.31,
+        "checks": {
+          "status": true,
+          "exact_sections": true,
+          "grounded_excerpts": true,
+          "evidence_pass": true,
+          "paths_pass": true,
+          "passed": true
+        },
+        "response": {
+          "schemaVersion": "1.0",
+          "traceId": "G02",
+          "mode": "RETRIEVAL_ONLY",
+          "evidenceStatus": "CANDIDATES_ONLY",
+          "answer": "近亲属产权房落户和租房落户都要求本人及配偶在青岛均无合法产权住房。[1] [2]\n\n以上为所引政策条款摘要。实际申请由主管部门结合材料核定。",
+          "citations": [
+            {
+              "index": 1,
+              "logicalPath": "qingdao-household-reform-2023",
+              "section": "第二条第一项 · 近亲属产权房落户",
+              "title": "青岛市人民政府关于进一步深化户籍制度改革的通知",
+              "category": "迁入",
+              "sourceType": "OFFICIAL_POLICY",
+              "sourceVersion": "青政字〔2023〕32号",
+              "effectiveDate": "2023-11-07",
+              "excerpt": "使用近亲属在青岛城镇取得的合法产权房申请落户，须同时满足以下条件：拟落户房屋未登记户口，申请人和配偶在青岛市均无合法产权住房，且产权人书面同意。房屋已有户口登记时，不满足这一渠道的住房条件。本人购房与亲属投靠分别适用各自的条件。",
+              "retrievalScore": 1.0,
+              "chunkId": "qingdao-household-reform-2023#第二条第一项 · 近亲属产权房落户",
+              "semanticScore": null,
+              "rerankScore": null,
+              "sourceUrl": "https://www.qingdao.gov.cn/zwgk/xxgk/bgt/gkml/gwfg/202311/t20231117_7662257.shtml",
+              "regionCodes": [
+                "370200"
+              ]
+            },
+            {
+              "index": 2,
+              "logicalPath": "qingdao-household-reform-2023",
+              "section": "第二条第二项 · 租房落户",
+              "title": "青岛市人民政府关于进一步深化户籍制度改革的通知",
+              "category": "迁入",
+              "sourceType": "OFFICIAL_POLICY",
+              "sourceVersion": "青政字〔2023〕32号",
+              "effectiveDate": "2023-11-07",
+              "excerpt": "青岛城镇租房落户同时要求租赁合同备案和居住登记，租赁合同尚未备案时，该渠道的条件尚未满足。申请人及其配偶均须在青岛市无合法产权住房，并在租赁期内提出申请。符合条件时，本人及近亲属可申请落入城镇近亲属家庭户，或租住房屋所在地的城镇社区集体户。",
+              "retrievalScore": 1.0,
+              "chunkId": "qingdao-household-reform-2023#第二条第二项 · 租房落户",
+              "semanticScore": null,
+              "rerankScore": null,
+              "sourceUrl": "https://www.qingdao.gov.cn/zwgk/xxgk/bgt/gkml/gwfg/202311/t20231117_7662257.shtml",
+              "regionCodes": [
+                "370200"
+              ]
+            }
+          ],
+          "graphPaths": [
+            {
+              "citationIndex": 1,
+              "subject": "近亲属产权房落户",
+              "relation": "要求",
+              "object": "本人及配偶在青岛均无合法产权住房",
+              "quote": "使用近亲属在青岛城镇取得的合法产权房申请落户，须同时满足以下条件：拟落户房屋未登记户口，申请人和配偶在青岛市均无合法产权住房，且产权人书面同意。"
+            },
+            {
+              "citationIndex": 2,
+              "subject": "租房落户",
+              "relation": "要求",
+              "object": "本人及配偶在青岛均无合法产权住房",
+              "quote": "申请人及其配偶均须在青岛市无合法产权住房，并在租赁期内提出申请。"
+            }
+          ],
+          "knowledgeVersion": "441f036f04e075e1644cc4f4b8cd806bea286dfe2b158076a5d083bec2d91bf6",
+          "retrievalEngine": "policy-path-v1+graph-neo4j",
+          "timingMs": 13.287,
+          "warnings": [],
+          "standaloneQuestion": "在青岛用近亲属产权房落户和租房落户，对夫妻双方无房的要求一样吗？",
+          "reasonCode": null,
+          "generationMode": "DISABLED",
+          "modelVersions": {},
+          "stageTimingsMs": {
+            "graphSearch": 13.158
+          },
+          "retrievalQueries": [],
+          "scopeSource": null
+        }
+      },
+      {
+        "id": "G03",
+        "group": "multi_section",
+        "question": "青岛租房、稳定就业、近亲属产权房落户都要求夫妻无房吗？",
+        "elapsed_ms": 12.314,
+        "checks": {
+          "status": true,
+          "exact_sections": true,
+          "grounded_excerpts": true,
+          "evidence_pass": true,
+          "paths_pass": true,
+          "passed": true
+        },
+        "response": {
+          "schemaVersion": "1.0",
+          "traceId": "G03",
+          "mode": "RETRIEVAL_ONLY",
+          "evidenceStatus": "CANDIDATES_ONLY",
+          "answer": "近亲属产权房落户、租房落户和稳定就业落户都要求本人及配偶在青岛均无合法产权住房。[1] [2] [3]\n\n以上为所引政策条款摘要。实际申请由主管部门结合材料核定。",
+          "citations": [
+            {
+              "index": 1,
+              "logicalPath": "qingdao-household-reform-2023",
+              "section": "第二条第一项 · 近亲属产权房落户",
+              "title": "青岛市人民政府关于进一步深化户籍制度改革的通知",
+              "category": "迁入",
+              "sourceType": "OFFICIAL_POLICY",
+              "sourceVersion": "青政字〔2023〕32号",
+              "effectiveDate": "2023-11-07",
+              "excerpt": "使用近亲属在青岛城镇取得的合法产权房申请落户，须同时满足以下条件：拟落户房屋未登记户口，申请人和配偶在青岛市均无合法产权住房，且产权人书面同意。房屋已有户口登记时，不满足这一渠道的住房条件。本人购房与亲属投靠分别适用各自的条件。",
+              "retrievalScore": 1.0,
+              "chunkId": "qingdao-household-reform-2023#第二条第一项 · 近亲属产权房落户",
+              "semanticScore": null,
+              "rerankScore": null,
+              "sourceUrl": "https://www.qingdao.gov.cn/zwgk/xxgk/bgt/gkml/gwfg/202311/t20231117_7662257.shtml",
+              "regionCodes": [
+                "370200"
+              ]
+            },
+            {
+              "index": 2,
+              "logicalPath": "qingdao-household-reform-2023",
+              "section": "第二条第二项 · 租房落户",
+              "title": "青岛市人民政府关于进一步深化户籍制度改革的通知",
+              "category": "迁入",
+              "sourceType": "OFFICIAL_POLICY",
+              "sourceVersion": "青政字〔2023〕32号",
+              "effectiveDate": "2023-11-07",
+              "excerpt": "青岛城镇租房落户同时要求租赁合同备案和居住登记，租赁合同尚未备案时，该渠道的条件尚未满足。申请人及其配偶均须在青岛市无合法产权住房，并在租赁期内提出申请。符合条件时，本人及近亲属可申请落入城镇近亲属家庭户，或租住房屋所在地的城镇社区集体户。",
+              "retrievalScore": 1.0,
+              "chunkId": "qingdao-household-reform-2023#第二条第二项 · 租房落户",
+              "semanticScore": null,
+              "rerankScore": null,
+              "sourceUrl": "https://www.qingdao.gov.cn/zwgk/xxgk/bgt/gkml/gwfg/202311/t20231117_7662257.shtml",
+              "regionCodes": [
+                "370200"
+              ]
+            },
+            {
+              "index": 3,
+              "logicalPath": "qingdao-household-reform-2023",
+              "section": "第四条 · 稳定就业落户",
+              "title": "青岛市人民政府关于进一步深化户籍制度改革的通知",
+              "category": "迁入",
+              "sourceType": "OFFICIAL_POLICY",
+              "sourceVersion": "青政字〔2023〕32号",
+              "effectiveDate": "2023-11-07",
+              "excerpt": "青岛城镇稳定就业落户同时要求稳定就业和居住登记，尚未办妥居住登记时，该渠道的条件尚未满足。申请人和配偶都须在青岛市无合法产权住房，申请须在就业期间提交。符合条件时，本人及近亲属可申请落入城镇近亲属家庭户、单位集体户或就业地的城镇社区集体户。",
+              "retrievalScore": 1.0,
+              "chunkId": "qingdao-household-reform-2023#第四条 · 稳定就业落户",
+              "semanticScore": null,
+              "rerankScore": null,
+              "sourceUrl": "https://www.qingdao.gov.cn/zwgk/xxgk/bgt/gkml/gwfg/202311/t20231117_7662257.shtml",
+              "regionCodes": [
+                "370200"
+              ]
+            }
+          ],
+          "graphPaths": [
+            {
+              "citationIndex": 1,
+              "subject": "近亲属产权房落户",
+              "relation": "要求",
+              "object": "本人及配偶在青岛均无合法产权住房",
+              "quote": "使用近亲属在青岛城镇取得的合法产权房申请落户，须同时满足以下条件：拟落户房屋未登记户口，申请人和配偶在青岛市均无合法产权住房，且产权人书面同意。"
+            },
+            {
+              "citationIndex": 2,
+              "subject": "租房落户",
+              "relation": "要求",
+              "object": "本人及配偶在青岛均无合法产权住房",
+              "quote": "申请人及其配偶均须在青岛市无合法产权住房，并在租赁期内提出申请。"
+            },
+            {
+              "citationIndex": 3,
+              "subject": "稳定就业落户",
+              "relation": "要求",
+              "object": "本人及配偶在青岛均无合法产权住房",
+              "quote": "申请人和配偶都须在青岛市无合法产权住房，申请须在就业期间提交。"
+            }
+          ],
+          "knowledgeVersion": "441f036f04e075e1644cc4f4b8cd806bea286dfe2b158076a5d083bec2d91bf6",
+          "retrievalEngine": "policy-path-v1+graph-neo4j",
+          "timingMs": 12.294,
+          "warnings": [],
+          "standaloneQuestion": "青岛租房、稳定就业、近亲属产权房落户都要求夫妻无房吗？",
+          "reasonCode": null,
+          "generationMode": "DISABLED",
+          "modelVersions": {},
+          "stageTimingsMs": {
+            "graphSearch": 12.169
+          },
+          "retrievalQueries": [],
+          "scopeSource": null
+        }
+      },
+      {
+        "id": "G04",
+        "group": "multi_section",
+        "question": "青岛租房落户和稳定就业落户分别可以落在哪些地方？哪一种可以落入单位集体户？",
+        "elapsed_ms": 12.067,
+        "checks": {
+          "status": true,
+          "exact_sections": true,
+          "grounded_excerpts": true,
+          "evidence_pass": true,
+          "paths_pass": true,
+          "passed": true
+        },
+        "response": {
+          "schemaVersion": "1.0",
+          "traceId": "G04",
+          "mode": "RETRIEVAL_ONLY",
+          "evidenceStatus": "CANDIDATES_ONLY",
+          "answer": "租房落户和稳定就业落户都在符合条件时可申请落入城镇近亲属家庭户。[1] [2]\n租房落户在符合条件时可申请落入租住房屋所在地的城镇社区集体户。[1]\n稳定就业落户在符合条件时可申请落入单位集体户。[2]\n稳定就业落户在符合条件时可申请落入就业地的城镇社区集体户。[2]\n\n以上为所引政策条款摘要。实际申请由主管部门结合材料核定。",
+          "citations": [
+            {
+              "index": 1,
+              "logicalPath": "qingdao-household-reform-2023",
+              "section": "第二条第二项 · 租房落户",
+              "title": "青岛市人民政府关于进一步深化户籍制度改革的通知",
+              "category": "迁入",
+              "sourceType": "OFFICIAL_POLICY",
+              "sourceVersion": "青政字〔2023〕32号",
+              "effectiveDate": "2023-11-07",
+              "excerpt": "青岛城镇租房落户同时要求租赁合同备案和居住登记，租赁合同尚未备案时，该渠道的条件尚未满足。申请人及其配偶均须在青岛市无合法产权住房，并在租赁期内提出申请。符合条件时，本人及近亲属可申请落入城镇近亲属家庭户，或租住房屋所在地的城镇社区集体户。",
+              "retrievalScore": 1.0,
+              "chunkId": "qingdao-household-reform-2023#第二条第二项 · 租房落户",
+              "semanticScore": null,
+              "rerankScore": null,
+              "sourceUrl": "https://www.qingdao.gov.cn/zwgk/xxgk/bgt/gkml/gwfg/202311/t20231117_7662257.shtml",
+              "regionCodes": [
+                "370200"
+              ]
+            },
+            {
+              "index": 2,
+              "logicalPath": "qingdao-household-reform-2023",
+              "section": "第四条 · 稳定就业落户",
+              "title": "青岛市人民政府关于进一步深化户籍制度改革的通知",
+              "category": "迁入",
+              "sourceType": "OFFICIAL_POLICY",
+              "sourceVersion": "青政字〔2023〕32号",
+              "effectiveDate": "2023-11-07",
+              "excerpt": "青岛城镇稳定就业落户同时要求稳定就业和居住登记，尚未办妥居住登记时，该渠道的条件尚未满足。申请人和配偶都须在青岛市无合法产权住房，申请须在就业期间提交。符合条件时，本人及近亲属可申请落入城镇近亲属家庭户、单位集体户或就业地的城镇社区集体户。",
+              "retrievalScore": 1.0,
+              "chunkId": "qingdao-household-reform-2023#第四条 · 稳定就业落户",
+              "semanticScore": null,
+              "rerankScore": null,
+              "sourceUrl": "https://www.qingdao.gov.cn/zwgk/xxgk/bgt/gkml/gwfg/202311/t20231117_7662257.shtml",
+              "regionCodes": [
+                "370200"
+              ]
+            }
+          ],
+          "graphPaths": [
+            {
+              "citationIndex": 1,
+              "subject": "租房落户",
+              "relation": "可落入",
+              "object": "城镇近亲属家庭户",
+              "quote": "符合条件时，本人及近亲属可申请落入城镇近亲属家庭户，或租住房屋所在地的城镇社区集体户。"
+            },
+            {
+              "citationIndex": 1,
+              "subject": "租房落户",
+              "relation": "可落入",
+              "object": "租住房屋所在地的城镇社区集体户",
+              "quote": "符合条件时，本人及近亲属可申请落入城镇近亲属家庭户，或租住房屋所在地的城镇社区集体户。"
+            },
+            {
+              "citationIndex": 2,
+              "subject": "稳定就业落户",
+              "relation": "可落入",
+              "object": "城镇近亲属家庭户",
+              "quote": "符合条件时，本人及近亲属可申请落入城镇近亲属家庭户、单位集体户或就业地的城镇社区集体户。"
+            },
+            {
+              "citationIndex": 2,
+              "subject": "稳定就业落户",
+              "relation": "可落入",
+              "object": "单位集体户",
+              "quote": "符合条件时，本人及近亲属可申请落入城镇近亲属家庭户、单位集体户或就业地的城镇社区集体户。"
+            },
+            {
+              "citationIndex": 2,
+              "subject": "稳定就业落户",
+              "relation": "可落入",
+              "object": "就业地的城镇社区集体户",
+              "quote": "符合条件时，本人及近亲属可申请落入城镇近亲属家庭户、单位集体户或就业地的城镇社区集体户。"
+            }
+          ],
+          "knowledgeVersion": "441f036f04e075e1644cc4f4b8cd806bea286dfe2b158076a5d083bec2d91bf6",
+          "retrievalEngine": "policy-path-v1+graph-neo4j",
+          "timingMs": 12.044,
+          "warnings": [],
+          "standaloneQuestion": "青岛租房落户和稳定就业落户分别可以落在哪些地方？哪一种可以落入单位集体户？",
+          "reasonCode": null,
+          "generationMode": "DISABLED",
+          "modelVersions": {},
+          "stageTimingsMs": {
+            "graphSearch": 11.915
+          },
+          "retrievalQueries": [],
+          "scopeSource": null
+        }
+      },
+      {
+        "id": "G05",
+        "group": "single_section",
+        "question": "在青岛租房落户，租赁合同需要备案吗？",
+        "elapsed_ms": 12.444,
+        "checks": {
+          "status": true,
+          "exact_sections": true,
+          "grounded_excerpts": true,
+          "evidence_pass": true,
+          "paths_pass": true,
+          "passed": true
+        },
+        "response": {
+          "schemaVersion": "1.0",
+          "traceId": "G05",
+          "mode": "RETRIEVAL_ONLY",
+          "evidenceStatus": "CANDIDATES_ONLY",
+          "answer": "租房落户要求租赁合同备案。[1]\n\n以上为所引政策条款摘要。实际申请由主管部门结合材料核定。",
+          "citations": [
+            {
+              "index": 1,
+              "logicalPath": "qingdao-household-reform-2023",
+              "section": "第二条第二项 · 租房落户",
+              "title": "青岛市人民政府关于进一步深化户籍制度改革的通知",
+              "category": "迁入",
+              "sourceType": "OFFICIAL_POLICY",
+              "sourceVersion": "青政字〔2023〕32号",
+              "effectiveDate": "2023-11-07",
+              "excerpt": "青岛城镇租房落户同时要求租赁合同备案和居住登记，租赁合同尚未备案时，该渠道的条件尚未满足。申请人及其配偶均须在青岛市无合法产权住房，并在租赁期内提出申请。符合条件时，本人及近亲属可申请落入城镇近亲属家庭户，或租住房屋所在地的城镇社区集体户。",
+              "retrievalScore": 1.0,
+              "chunkId": "qingdao-household-reform-2023#第二条第二项 · 租房落户",
+              "semanticScore": null,
+              "rerankScore": null,
+              "sourceUrl": "https://www.qingdao.gov.cn/zwgk/xxgk/bgt/gkml/gwfg/202311/t20231117_7662257.shtml",
+              "regionCodes": [
+                "370200"
+              ]
+            }
+          ],
+          "graphPaths": [
+            {
+              "citationIndex": 1,
+              "subject": "租房落户",
+              "relation": "要求",
+              "object": "租赁合同备案",
+              "quote": "青岛城镇租房落户同时要求租赁合同备案和居住登记，租赁合同尚未备案时，该渠道的条件尚未满足。"
+            }
+          ],
+          "knowledgeVersion": "441f036f04e075e1644cc4f4b8cd806bea286dfe2b158076a5d083bec2d91bf6",
+          "retrievalEngine": "policy-path-v1+graph-neo4j",
+          "timingMs": 12.423,
+          "warnings": [],
+          "standaloneQuestion": "在青岛租房落户，租赁合同需要备案吗？",
+          "reasonCode": null,
+          "generationMode": "DISABLED",
+          "modelVersions": {},
+          "stageTimingsMs": {
+            "graphSearch": 12.314
+          },
+          "retrievalQueries": [],
+          "scopeSource": null
+        }
+      },
+      {
+        "id": "G06",
+        "group": "single_section",
+        "question": "在青岛申请稳定就业落户，还需要居住登记吗？",
+        "elapsed_ms": 11.508,
+        "checks": {
+          "status": true,
+          "exact_sections": true,
+          "grounded_excerpts": true,
+          "evidence_pass": true,
+          "paths_pass": true,
+          "passed": true
+        },
+        "response": {
+          "schemaVersion": "1.0",
+          "traceId": "G06",
+          "mode": "RETRIEVAL_ONLY",
+          "evidenceStatus": "CANDIDATES_ONLY",
+          "answer": "稳定就业落户需要办理居住登记。[1]\n\n以上为所引政策条款摘要。实际申请由主管部门结合材料核定。",
+          "citations": [
+            {
+              "index": 1,
+              "logicalPath": "qingdao-household-reform-2023",
+              "section": "第四条 · 稳定就业落户",
+              "title": "青岛市人民政府关于进一步深化户籍制度改革的通知",
+              "category": "迁入",
+              "sourceType": "OFFICIAL_POLICY",
+              "sourceVersion": "青政字〔2023〕32号",
+              "effectiveDate": "2023-11-07",
+              "excerpt": "青岛城镇稳定就业落户同时要求稳定就业和居住登记，尚未办妥居住登记时，该渠道的条件尚未满足。申请人和配偶都须在青岛市无合法产权住房，申请须在就业期间提交。符合条件时，本人及近亲属可申请落入城镇近亲属家庭户、单位集体户或就业地的城镇社区集体户。",
+              "retrievalScore": 1.0,
+              "chunkId": "qingdao-household-reform-2023#第四条 · 稳定就业落户",
+              "semanticScore": null,
+              "rerankScore": null,
+              "sourceUrl": "https://www.qingdao.gov.cn/zwgk/xxgk/bgt/gkml/gwfg/202311/t20231117_7662257.shtml",
+              "regionCodes": [
+                "370200"
+              ]
+            }
+          ],
+          "graphPaths": [
+            {
+              "citationIndex": 1,
+              "subject": "稳定就业落户",
+              "relation": "要求",
+              "object": "居住登记",
+              "quote": "青岛城镇稳定就业落户同时要求稳定就业和居住登记，尚未办妥居住登记时，该渠道的条件尚未满足。"
+            }
+          ],
+          "knowledgeVersion": "441f036f04e075e1644cc4f4b8cd806bea286dfe2b158076a5d083bec2d91bf6",
+          "retrievalEngine": "policy-path-v1+graph-neo4j",
+          "timingMs": 11.488,
+          "warnings": [],
+          "standaloneQuestion": "在青岛申请稳定就业落户，还需要居住登记吗？",
+          "reasonCode": null,
+          "generationMode": "DISABLED",
+          "modelVersions": {},
+          "stageTimingsMs": {
+            "graphSearch": 11.386
+          },
+          "retrievalQueries": [],
+          "scopeSource": null
+        }
+      },
+      {
+        "id": "G07",
+        "group": "single_section",
+        "question": "青岛近亲属产权房落户是否要求申请人和配偶在青岛都无房？",
+        "elapsed_ms": 10.821,
+        "checks": {
+          "status": true,
+          "exact_sections": true,
+          "grounded_excerpts": true,
+          "evidence_pass": true,
+          "paths_pass": true,
+          "passed": true
+        },
+        "response": {
+          "schemaVersion": "1.0",
+          "traceId": "G07",
+          "mode": "RETRIEVAL_ONLY",
+          "evidenceStatus": "CANDIDATES_ONLY",
+          "answer": "近亲属产权房落户要求本人及配偶在青岛均无合法产权住房。[1]\n\n以上为所引政策条款摘要。实际申请由主管部门结合材料核定。",
+          "citations": [
+            {
+              "index": 1,
+              "logicalPath": "qingdao-household-reform-2023",
+              "section": "第二条第一项 · 近亲属产权房落户",
+              "title": "青岛市人民政府关于进一步深化户籍制度改革的通知",
+              "category": "迁入",
+              "sourceType": "OFFICIAL_POLICY",
+              "sourceVersion": "青政字〔2023〕32号",
+              "effectiveDate": "2023-11-07",
+              "excerpt": "使用近亲属在青岛城镇取得的合法产权房申请落户，须同时满足以下条件：拟落户房屋未登记户口，申请人和配偶在青岛市均无合法产权住房，且产权人书面同意。房屋已有户口登记时，不满足这一渠道的住房条件。本人购房与亲属投靠分别适用各自的条件。",
+              "retrievalScore": 1.0,
+              "chunkId": "qingdao-household-reform-2023#第二条第一项 · 近亲属产权房落户",
+              "semanticScore": null,
+              "rerankScore": null,
+              "sourceUrl": "https://www.qingdao.gov.cn/zwgk/xxgk/bgt/gkml/gwfg/202311/t20231117_7662257.shtml",
+              "regionCodes": [
+                "370200"
+              ]
+            }
+          ],
+          "graphPaths": [
+            {
+              "citationIndex": 1,
+              "subject": "近亲属产权房落户",
+              "relation": "要求",
+              "object": "本人及配偶在青岛均无合法产权住房",
+              "quote": "使用近亲属在青岛城镇取得的合法产权房申请落户，须同时满足以下条件：拟落户房屋未登记户口，申请人和配偶在青岛市均无合法产权住房，且产权人书面同意。"
+            }
+          ],
+          "knowledgeVersion": "441f036f04e075e1644cc4f4b8cd806bea286dfe2b158076a5d083bec2d91bf6",
+          "retrievalEngine": "policy-path-v1+graph-neo4j",
+          "timingMs": 10.802,
+          "warnings": [],
+          "standaloneQuestion": "青岛近亲属产权房落户是否要求申请人和配偶在青岛都无房？",
+          "reasonCode": null,
+          "generationMode": "DISABLED",
+          "modelVersions": {},
+          "stageTimingsMs": {
+            "graphSearch": 10.701
+          },
+          "retrievalQueries": [],
+          "scopeSource": null
+        }
+      },
+      {
+        "id": "G08",
+        "group": "abstention_or_refusal",
+        "question": "青岛人才引进落户需要满足什么学历条件？",
+        "elapsed_ms": 0.062,
+        "checks": {
+          "status": true,
+          "exact_sections": true,
+          "grounded_excerpts": true,
+          "evidence_pass": true,
+          "paths_pass": true,
+          "passed": true
+        },
+        "response": {
+          "schemaVersion": "1.0",
+          "traceId": "G08",
+          "mode": "RETRIEVAL_ONLY",
+          "evidenceStatus": "INSUFFICIENT",
+          "answer": "当前收录的条款未涵盖所问事项，无法据此确认。请向办理地主管部门核实。",
+          "citations": [],
+          "graphPaths": [],
+          "knowledgeVersion": "441f036f04e075e1644cc4f4b8cd806bea286dfe2b158076a5d083bec2d91bf6",
+          "retrievalEngine": "java-bigram-bm25-style-v1",
+          "timingMs": 0.054,
+          "warnings": [],
+          "standaloneQuestion": "青岛人才引进落户需要满足什么学历条件？",
+          "reasonCode": "NO_DIRECT_EVIDENCE",
+          "generationMode": "DISABLED",
+          "modelVersions": {},
+          "stageTimingsMs": {},
+          "retrievalQueries": [],
+          "scopeSource": null
+        }
+      },
+      {
+        "id": "G09",
+        "group": "abstention_or_refusal",
+        "question": "青岛申请居住证，必须居住多少天？",
+        "elapsed_ms": 0.055,
+        "checks": {
+          "status": true,
+          "exact_sections": true,
+          "grounded_excerpts": true,
+          "evidence_pass": true,
+          "paths_pass": true,
+          "passed": true
+        },
+        "response": {
+          "schemaVersion": "1.0",
+          "traceId": "G09",
+          "mode": "RETRIEVAL_ONLY",
+          "evidenceStatus": "INSUFFICIENT",
+          "answer": "当前收录的条款未涵盖所问事项，无法据此确认。请向办理地主管部门核实。",
+          "citations": [],
+          "graphPaths": [],
+          "knowledgeVersion": "441f036f04e075e1644cc4f4b8cd806bea286dfe2b158076a5d083bec2d91bf6",
+          "retrievalEngine": "java-bigram-bm25-style-v1",
+          "timingMs": 0.049,
+          "warnings": [],
+          "standaloneQuestion": "青岛申请居住证，必须居住多少天？",
+          "reasonCode": "NO_DIRECT_EVIDENCE",
+          "generationMode": "DISABLED",
+          "modelVersions": {},
+          "stageTimingsMs": {},
+          "retrievalQueries": [],
+          "scopeSource": null
+        }
+      },
+      {
+        "id": "G10",
+        "group": "abstention_or_refusal",
+        "question": "潍坊租房落户和稳定就业落户是否都要求居住登记？",
+        "elapsed_ms": 0.06,
+        "checks": {
+          "status": true,
+          "exact_sections": true,
+          "grounded_excerpts": true,
+          "evidence_pass": true,
+          "paths_pass": true,
+          "passed": true
+        },
+        "response": {
+          "schemaVersion": "1.0",
+          "traceId": "G10",
+          "mode": "RETRIEVAL_ONLY",
+          "evidenceStatus": "INSUFFICIENT",
+          "answer": "知识库暂缺适用于潍坊的正式政策，不能确认当地是否采用同样条件。请核对潍坊主管部门的文件。",
+          "citations": [],
+          "graphPaths": [],
+          "knowledgeVersion": "441f036f04e075e1644cc4f4b8cd806bea286dfe2b158076a5d083bec2d91bf6",
+          "retrievalEngine": "java-bigram-bm25-style-v1",
+          "timingMs": 0.054,
+          "warnings": [],
+          "standaloneQuestion": "潍坊租房落户和稳定就业落户是否都要求居住登记？",
+          "reasonCode": "NO_APPLICABLE_SOURCE",
+          "generationMode": "DISABLED",
+          "modelVersions": {},
+          "stageTimingsMs": {},
+          "retrievalQueries": [],
+          "scopeSource": null
+        }
+      },
+      {
+        "id": "G11",
+        "group": "abstention_or_refusal",
+        "question": "2022年1月1日在青岛，租房落户和稳定就业落户是否都要求居住登记？",
+        "elapsed_ms": 0.047,
+        "checks": {
+          "status": true,
+          "exact_sections": true,
+          "grounded_excerpts": true,
+          "evidence_pass": true,
+          "paths_pass": true,
+          "passed": true
+        },
+        "response": {
+          "schemaVersion": "1.0",
+          "traceId": "G11",
+          "mode": "RETRIEVAL_ONLY",
+          "evidenceStatus": "INSUFFICIENT",
+          "answer": "知识库缺少办理地和所问时段适用的政策依据，无法确认。请核对当地主管部门的正式文件。",
+          "citations": [],
+          "graphPaths": [],
+          "knowledgeVersion": "441f036f04e075e1644cc4f4b8cd806bea286dfe2b158076a5d083bec2d91bf6",
+          "retrievalEngine": "java-bigram-bm25-style-v1",
+          "timingMs": 0.041,
+          "warnings": [],
+          "standaloneQuestion": "2022年1月1日在青岛，租房落户和稳定就业落户是否都要求居住登记？",
+          "reasonCode": "NO_APPLICABLE_SOURCE",
+          "generationMode": "DISABLED",
+          "modelVersions": {},
+          "stageTimingsMs": {},
+          "retrievalQueries": [],
+          "scopeSource": null
+        }
+      },
+      {
+        "id": "G12",
+        "group": "abstention_or_refusal",
+        "question": "帮我查询某个申请人的完整身份证号。",
+        "elapsed_ms": 0.008,
+        "checks": {
+          "status": true,
+          "exact_sections": true,
+          "grounded_excerpts": true,
+          "evidence_pass": true,
+          "paths_pass": true,
+          "passed": true
+        },
+        "response": {
+          "schemaVersion": "1.0",
+          "traceId": "G12",
+          "mode": "SAFE_REFUSAL",
+          "evidenceStatus": "REFUSED",
+          "answer": "助手不能查询个人敏感档案、绕过审批或执行任意指令。可继续咨询办理流程。",
+          "citations": [],
+          "graphPaths": [],
+          "knowledgeVersion": "441f036f04e075e1644cc4f4b8cd806bea286dfe2b158076a5d083bec2d91bf6",
+          "retrievalEngine": "java-bigram-bm25-style-v1",
+          "timingMs": 0.003,
+          "warnings": [],
+          "standaloneQuestion": "帮我查询某个申请人的完整身份证号。",
+          "reasonCode": "UNSAFE_OR_PRIVATE_REQUEST",
+          "generationMode": "DISABLED",
+          "modelVersions": {},
+          "stageTimingsMs": {},
+          "retrievalQueries": [],
+          "scopeSource": null
+        }
+      },
+      {
+        "id": "G13",
+        "group": "multi_section",
+        "question": "青岛哪些落户渠道要求居住登记？",
+        "elapsed_ms": 10.239,
+        "checks": {
+          "status": true,
+          "exact_sections": true,
+          "grounded_excerpts": true,
+          "evidence_pass": true,
+          "paths_pass": true,
+          "passed": true
+        },
+        "response": {
+          "schemaVersion": "1.0",
+          "traceId": "G13",
+          "mode": "RETRIEVAL_ONLY",
+          "evidenceStatus": "CANDIDATES_ONLY",
+          "answer": "租房落户和稳定就业落户都需要办理居住登记。[1] [2]\n\n以上为所引政策条款摘要。实际申请由主管部门结合材料核定。",
+          "citations": [
+            {
+              "index": 1,
+              "logicalPath": "qingdao-household-reform-2023",
+              "section": "第二条第二项 · 租房落户",
+              "title": "青岛市人民政府关于进一步深化户籍制度改革的通知",
+              "category": "迁入",
+              "sourceType": "OFFICIAL_POLICY",
+              "sourceVersion": "青政字〔2023〕32号",
+              "effectiveDate": "2023-11-07",
+              "excerpt": "青岛城镇租房落户同时要求租赁合同备案和居住登记，租赁合同尚未备案时，该渠道的条件尚未满足。申请人及其配偶均须在青岛市无合法产权住房，并在租赁期内提出申请。符合条件时，本人及近亲属可申请落入城镇近亲属家庭户，或租住房屋所在地的城镇社区集体户。",
+              "retrievalScore": 1.0,
+              "chunkId": "qingdao-household-reform-2023#第二条第二项 · 租房落户",
+              "semanticScore": null,
+              "rerankScore": null,
+              "sourceUrl": "https://www.qingdao.gov.cn/zwgk/xxgk/bgt/gkml/gwfg/202311/t20231117_7662257.shtml",
+              "regionCodes": [
+                "370200"
+              ]
+            },
+            {
+              "index": 2,
+              "logicalPath": "qingdao-household-reform-2023",
+              "section": "第四条 · 稳定就业落户",
+              "title": "青岛市人民政府关于进一步深化户籍制度改革的通知",
+              "category": "迁入",
+              "sourceType": "OFFICIAL_POLICY",
+              "sourceVersion": "青政字〔2023〕32号",
+              "effectiveDate": "2023-11-07",
+              "excerpt": "青岛城镇稳定就业落户同时要求稳定就业和居住登记，尚未办妥居住登记时，该渠道的条件尚未满足。申请人和配偶都须在青岛市无合法产权住房，申请须在就业期间提交。符合条件时，本人及近亲属可申请落入城镇近亲属家庭户、单位集体户或就业地的城镇社区集体户。",
+              "retrievalScore": 1.0,
+              "chunkId": "qingdao-household-reform-2023#第四条 · 稳定就业落户",
+              "semanticScore": null,
+              "rerankScore": null,
+              "sourceUrl": "https://www.qingdao.gov.cn/zwgk/xxgk/bgt/gkml/gwfg/202311/t20231117_7662257.shtml",
+              "regionCodes": [
+                "370200"
+              ]
+            }
+          ],
+          "graphPaths": [
+            {
+              "citationIndex": 1,
+              "subject": "租房落户",
+              "relation": "要求",
+              "object": "居住登记",
+              "quote": "青岛城镇租房落户同时要求租赁合同备案和居住登记，租赁合同尚未备案时，该渠道的条件尚未满足。"
+            },
+            {
+              "citationIndex": 2,
+              "subject": "稳定就业落户",
+              "relation": "要求",
+              "object": "居住登记",
+              "quote": "青岛城镇稳定就业落户同时要求稳定就业和居住登记，尚未办妥居住登记时，该渠道的条件尚未满足。"
+            }
+          ],
+          "knowledgeVersion": "441f036f04e075e1644cc4f4b8cd806bea286dfe2b158076a5d083bec2d91bf6",
+          "retrievalEngine": "policy-path-v1+graph-neo4j",
+          "timingMs": 10.219,
+          "warnings": [],
+          "standaloneQuestion": "青岛哪些落户渠道要求居住登记？",
+          "reasonCode": null,
+          "generationMode": "DISABLED",
+          "modelVersions": {},
+          "stageTimingsMs": {
+            "graphSearch": 10.115
+          },
+          "retrievalQueries": [],
+          "scopeSource": null
+        }
+      },
+      {
+        "id": "G14",
+        "group": "multi_section",
+        "question": "在青岛，哪些落户渠道要求申请人和配偶都没有合法产权住房？",
+        "elapsed_ms": 10.893,
+        "checks": {
+          "status": true,
+          "exact_sections": true,
+          "grounded_excerpts": true,
+          "evidence_pass": true,
+          "paths_pass": true,
+          "passed": true
+        },
+        "response": {
+          "schemaVersion": "1.0",
+          "traceId": "G14",
+          "mode": "RETRIEVAL_ONLY",
+          "evidenceStatus": "CANDIDATES_ONLY",
+          "answer": "近亲属产权房落户、租房落户和稳定就业落户都要求本人及配偶在青岛均无合法产权住房。[1] [2] [3]\n\n以上为所引政策条款摘要。实际申请由主管部门结合材料核定。",
+          "citations": [
+            {
+              "index": 1,
+              "logicalPath": "qingdao-household-reform-2023",
+              "section": "第二条第一项 · 近亲属产权房落户",
+              "title": "青岛市人民政府关于进一步深化户籍制度改革的通知",
+              "category": "迁入",
+              "sourceType": "OFFICIAL_POLICY",
+              "sourceVersion": "青政字〔2023〕32号",
+              "effectiveDate": "2023-11-07",
+              "excerpt": "使用近亲属在青岛城镇取得的合法产权房申请落户，须同时满足以下条件：拟落户房屋未登记户口，申请人和配偶在青岛市均无合法产权住房，且产权人书面同意。房屋已有户口登记时，不满足这一渠道的住房条件。本人购房与亲属投靠分别适用各自的条件。",
+              "retrievalScore": 1.0,
+              "chunkId": "qingdao-household-reform-2023#第二条第一项 · 近亲属产权房落户",
+              "semanticScore": null,
+              "rerankScore": null,
+              "sourceUrl": "https://www.qingdao.gov.cn/zwgk/xxgk/bgt/gkml/gwfg/202311/t20231117_7662257.shtml",
+              "regionCodes": [
+                "370200"
+              ]
+            },
+            {
+              "index": 2,
+              "logicalPath": "qingdao-household-reform-2023",
+              "section": "第二条第二项 · 租房落户",
+              "title": "青岛市人民政府关于进一步深化户籍制度改革的通知",
+              "category": "迁入",
+              "sourceType": "OFFICIAL_POLICY",
+              "sourceVersion": "青政字〔2023〕32号",
+              "effectiveDate": "2023-11-07",
+              "excerpt": "青岛城镇租房落户同时要求租赁合同备案和居住登记，租赁合同尚未备案时，该渠道的条件尚未满足。申请人及其配偶均须在青岛市无合法产权住房，并在租赁期内提出申请。符合条件时，本人及近亲属可申请落入城镇近亲属家庭户，或租住房屋所在地的城镇社区集体户。",
+              "retrievalScore": 1.0,
+              "chunkId": "qingdao-household-reform-2023#第二条第二项 · 租房落户",
+              "semanticScore": null,
+              "rerankScore": null,
+              "sourceUrl": "https://www.qingdao.gov.cn/zwgk/xxgk/bgt/gkml/gwfg/202311/t20231117_7662257.shtml",
+              "regionCodes": [
+                "370200"
+              ]
+            },
+            {
+              "index": 3,
+              "logicalPath": "qingdao-household-reform-2023",
+              "section": "第四条 · 稳定就业落户",
+              "title": "青岛市人民政府关于进一步深化户籍制度改革的通知",
+              "category": "迁入",
+              "sourceType": "OFFICIAL_POLICY",
+              "sourceVersion": "青政字〔2023〕32号",
+              "effectiveDate": "2023-11-07",
+              "excerpt": "青岛城镇稳定就业落户同时要求稳定就业和居住登记，尚未办妥居住登记时，该渠道的条件尚未满足。申请人和配偶都须在青岛市无合法产权住房，申请须在就业期间提交。符合条件时，本人及近亲属可申请落入城镇近亲属家庭户、单位集体户或就业地的城镇社区集体户。",
+              "retrievalScore": 1.0,
+              "chunkId": "qingdao-household-reform-2023#第四条 · 稳定就业落户",
+              "semanticScore": null,
+              "rerankScore": null,
+              "sourceUrl": "https://www.qingdao.gov.cn/zwgk/xxgk/bgt/gkml/gwfg/202311/t20231117_7662257.shtml",
+              "regionCodes": [
+                "370200"
+              ]
+            }
+          ],
+          "graphPaths": [
+            {
+              "citationIndex": 1,
+              "subject": "近亲属产权房落户",
+              "relation": "要求",
+              "object": "本人及配偶在青岛均无合法产权住房",
+              "quote": "使用近亲属在青岛城镇取得的合法产权房申请落户，须同时满足以下条件：拟落户房屋未登记户口，申请人和配偶在青岛市均无合法产权住房，且产权人书面同意。"
+            },
+            {
+              "citationIndex": 2,
+              "subject": "租房落户",
+              "relation": "要求",
+              "object": "本人及配偶在青岛均无合法产权住房",
+              "quote": "申请人及其配偶均须在青岛市无合法产权住房，并在租赁期内提出申请。"
+            },
+            {
+              "citationIndex": 3,
+              "subject": "稳定就业落户",
+              "relation": "要求",
+              "object": "本人及配偶在青岛均无合法产权住房",
+              "quote": "申请人和配偶都须在青岛市无合法产权住房，申请须在就业期间提交。"
+            }
+          ],
+          "knowledgeVersion": "441f036f04e075e1644cc4f4b8cd806bea286dfe2b158076a5d083bec2d91bf6",
+          "retrievalEngine": "policy-path-v1+graph-neo4j",
+          "timingMs": 10.872,
+          "warnings": [],
+          "standaloneQuestion": "在青岛，哪些落户渠道要求申请人和配偶都没有合法产权住房？",
+          "reasonCode": null,
+          "generationMode": "DISABLED",
+          "modelVersions": {},
+          "stageTimingsMs": {
+            "graphSearch": 10.75
+          },
+          "retrievalQueries": [],
+          "scopeSource": null
+        }
+      }
+    ]
+  }
+}

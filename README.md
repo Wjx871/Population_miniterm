@@ -1,5 +1,7 @@
 # 邑循 YIXUN
 
+> **第二阶段独立启动**　请先看 [Windows 交接说明](docs/demo/README.md)。在新目录双击 `start-yixun.bat`，用 `check-yixun.bat` 复查。[讲解与操作手册](docs/demo/讲解与操作手册.md) 和离线讲解台位于 `docs/demo/`。本入口使用独立的本机环境，原人脸项目可继续单独运行。
+
 **邑循——基于检索增强生成与多模态文档理解的人口治理平台**
 
 人口有迹，治理有序。品牌规范与素材说明见 [BRAND.md](BRAND.md)，本地品牌预览见 `/brand/index.html`。
