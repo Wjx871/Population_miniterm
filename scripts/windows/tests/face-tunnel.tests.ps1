@@ -217,6 +217,14 @@ try {
         } finally { $current.Dispose() }
     }
 
+    Test-Case 'unreadable or exited process start time is treated as stale ownership' {
+        $unreadable = [pscustomobject]@{ HasExited = $false; StartTime = $null }
+        $exited = [pscustomobject]@{ HasExited = $true; StartTime = [DateTime]::UtcNow }
+        Assert-Case ($null -eq (Get-FaceProcessStartTicks $null)) 'A null process was not rejected.'
+        Assert-Case ($null -eq (Get-FaceProcessStartTicks $unreadable)) 'An unreadable StartTime was not rejected.'
+        Assert-Case ($null -eq (Get-FaceProcessStartTicks $exited)) 'An exited process was not rejected.'
+    }
+
     Test-Case 'ready tunnel publishes only the expected runtime values; failed readiness preserves live ownership state' {
         $expectedToken = 'a' * 64
         function Get-FaceStateProcess { [pscustomobject]@{ Process = [Diagnostics.Process]::GetCurrentProcess(); HostIp = '100.105.79.96' } }

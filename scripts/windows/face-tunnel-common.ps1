@@ -345,6 +345,18 @@ function Get-FaceOwnedHost($Paths, [string]$Executable, [string]$CommandLine) {
     }
 }
 
+function Get-FaceProcessStartTicks($Process) {
+    # A stale PID can be reused by a protected Windows process whose StartTime
+    # is unavailable. Treat every unreadable/terminated process as unowned so
+    # the caller can safely establish a fresh tunnel.
+    try {
+        if (!$Process -or $Process.HasExited) { return }
+        $start = $Process.StartTime
+        if ($null -eq $start) { return }
+        return $start.ToUniversalTime().Ticks
+    } catch { return }
+}
+
 function Get-FaceStateProcess($Paths) {
     if (!(Test-Path -LiteralPath $Paths.State)) { return }
     $state = Read-FacePrivateFile $Paths.State
@@ -356,7 +368,8 @@ function Get-FaceStateProcess($Paths) {
     try {
         # Keep the process handle open across the CIM comparison and any stop operation.
         $null = $proc.Handle
-        if ($proc.HasExited -or $proc.StartTime.ToUniversalTime().Ticks -ne $ticks) { return }
+        $startTicks = Get-FaceProcessStartTicks $proc
+        if ($null -eq $startTicks -or $startTicks -ne $ticks) { return }
         $cim = Get-CimInstance Win32_Process -Filter "ProcessId=$processId" -ErrorAction Stop
         if ($proc.HasExited) { return }
         $ownedHost = Get-FaceOwnedHost $Paths $cim.ExecutablePath $cim.CommandLine
@@ -374,7 +387,9 @@ function Start-FaceSshTunnel($Paths, [string]$ServerIp) {
     try {
         $proc = [Diagnostics.Process]::Start($info)
         $null = $proc.Handle
-        $content = $proc.Id.ToString() + "`n" + $proc.StartTime.ToUniversalTime().Ticks.ToString() + "`n"
+        $startTicks = Get-FaceProcessStartTicks $proc
+        if ($null -eq $startTicks) { throw 'SSH_TUNNEL_FAILED' }
+        $content = $proc.Id.ToString() + "`n" + $startTicks.ToString() + "`n"
         $bytes = [Text.Encoding]::ASCII.GetBytes($content)
         $writer.SetLength(0)
         $writer.Write($bytes, 0, $bytes.Length)
